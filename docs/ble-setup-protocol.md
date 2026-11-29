@@ -178,7 +178,11 @@ display's saved network. Firmware replies `staged`. On `apply`, it connects to
 Wi-Fi and sends `testing_cloud` before calling `POST /api/v1/device/register`
 against its fixed HTTPS origin. It passes the credential as `X-Pairing-Code`.
 It sends `cloud_registered` only after saving the returned token and local
-settings, then restarts. `cloud_failed` carries a recoverable failure message.
+settings, then restarts. `cloud_failed` carries a failure message. A new Wi-Fi
+network is saved before the Cloud settings, so a failed save leaves the previous
+connection in place. When Cloud accepted the registration and the display could
+not save it, the message says to remove the display in Cloud before trying again:
+the credential is spent and Cloud refuses a second registration of a display it holds.
 The credential and resulting device token never appear in BLE events.
 
 The setup hotspot remains available to pair with an eight-digit Cloud code.
