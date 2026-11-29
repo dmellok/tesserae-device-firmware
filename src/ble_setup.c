@@ -512,10 +512,16 @@ static void stage_config(auth_mode_t auth, const cJSON *root)
 static void stage_cloud(auth_mode_t auth, const cJSON *root)
 {
     staged_config_t next = {0};
+    /* A request the app built wrongly is not something the person can fix by choosing Wi-Fi. */
     if (s_mode != BLE_SETUP_MODE_MAINTENANCE ||
         !copy_json_string(root, "cloud_code", next.cloud_code, sizeof next.cloud_code, true) ||
         strlen(next.cloud_code) != 32 ||
-        strspn(next.cloud_code, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") != 32 ||
+        strspn(next.cloud_code, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") != 32) {
+        memset(&s_staged, 0, sizeof s_staged);
+        send_simple(auth, "cloud_failed", "Cloud pairing request was not valid. Try again from the app");
+        return;
+    }
+    if (
         !copy_json_string(root, "ssid", next.ssid, sizeof next.ssid, false) ||
         !copy_json_string(root, "password", next.password, sizeof next.password, false) ||
         (!next.ssid[0] && (next.password[0] || !wifi_creds_present()))) {
@@ -527,6 +533,11 @@ static void stage_cloud(auth_mode_t auth, const cJSON *root)
     s_staged = next;
     send_simple(auth, "staged", NULL);
 }
+
+/* Cloud holds the display by now and the pairing credential is spent, so trying again is refused
+ * as already registered until the entry is removed. Say so, because nothing else will. */
+#define CLOUD_UNSAVED_MESSAGE \
+    "Cloud registered the display, but it could not save the result. Remove it in Tesserae Cloud, then try again"
 
 static void apply_cloud(auth_mode_t auth)
 {
@@ -564,13 +575,23 @@ static void apply_cloud(auth_mode_t auth)
     if (status != 200) {
         wifi_sta_stop();
         send_simple(auth, "cloud_failed", status == 402 ? "Cloud refused this display under the current plan" :
-                    status == 409 ? "Display is already registered in this workspace" :
+                    status == 409 ? "Display is already in this workspace. Remove it in Tesserae Cloud, then try again" :
                     status == 403 ? "Cloud authorization expired or was refused. Try again" :
                     "Could not confirm registration with Tesserae Cloud");
         return;
     }
 
-    /* Once Cloud commits registration, save its reply even if the phone has disconnected. */
+    /* Once Cloud commits registration, save its reply even if the phone has disconnected.
+     * The Wi-Fi network goes first, as in apply_config: if it cannot be saved, the display's
+     * connection settings are left exactly as they were, in memory and in flash. */
+    err = config.ssid[0] ? wifi_creds_save(config.ssid, config.password) : ESP_OK;
+    memset(config.password, 0, sizeof config.password);
+    if (err != ESP_OK) {
+        memset(&paired, 0, sizeof paired);
+        wifi_sta_stop();
+        send_simple(auth, "cloud_failed", CLOUD_UNSAVED_MESSAGE);
+        return;
+    }
     rest_config_set_server(TESSERAE_BLE_CLOUD_URL);
     rest_config_set_device_id(paired.device_id);
     rest_config_set_device_token(paired.token);
@@ -581,11 +602,12 @@ static void apply_cloud(auth_mode_t auth)
     if (paired.sleep_interval_s > 0) rest_config_set_sleep_s(paired.sleep_interval_s);
     if (paired.button_wake_s >= 0) rest_config_set_button_wake_s(paired.button_wake_s);
     memset(&paired, 0, sizeof paired);
+    /* The credential is spent and the token exists nowhere else, so a failed write is tried again. */
     err = rest_config_save();
-    if (err == ESP_OK && config.ssid[0]) err = wifi_creds_save(config.ssid, config.password);
-    memset(config.password, 0, sizeof config.password);
+    if (err != ESP_OK) err = rest_config_save();
     if (err != ESP_OK) {
-        send_simple(auth, "cloud_failed", "Cloud registered the display, but the display could not save all settings");
+        wifi_sta_stop();
+        send_simple(auth, "cloud_failed", CLOUD_UNSAVED_MESSAGE);
         return;
     }
     send_simple(auth, "cloud_registered", NULL);
