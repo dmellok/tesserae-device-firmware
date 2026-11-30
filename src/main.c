@@ -2383,6 +2383,9 @@ void app_main(void)
      * held, so every line below would be racing the user's thumb. No-op
      * elsewhere. See power_latch.h. */
     power_latch_hold();
+    /* Charger enable line, where the board has one: without this the Sticky
+     * does not charge while it is awake (#93). */
+    battery_charger_enable();
     /* Rails the panel path needs, switched on before anything behind them
      * runs: the M5Paper's 5 V boost, which sleep entry switches off. */
     rails_wake();

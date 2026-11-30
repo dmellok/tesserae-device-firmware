@@ -73,6 +73,11 @@ bool power_can_stay_awake(void);
  * dropping out, and so the threshold has exactly one definition. */
 bool power_battery_critical(void);
 
+/* Let the board's charger charge while the MCU is running. On boards whose
+ * charger has an enable line on a GPIO (BOARD_CHARGE_ENABLE_N_PIN, active
+ * low) this drives it; a no-op everywhere else. Call once, early in boot. */
+void battery_charger_enable(void);
+
 #ifdef BATTERY_DEBUG_SWEEP
 /* Diagnostic: loop forever logging raw + calibrated mV across every ADC1
  * channel (with the board's load switch enabled), to identify the real

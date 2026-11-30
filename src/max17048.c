@@ -10,6 +10,7 @@
 #include "driver/i2c_master.h"
 #include "esp_attr.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "i2c_bus.h"
 
 #define MAX_REG_VCELL     0x02
@@ -40,7 +41,14 @@ RTC_DATA_ATTR static uint8_t  s_pct;
 RTC_DATA_ATTR static bool     s_valid;
 RTC_DATA_ATTR static uint8_t  s_misses;
 
-static bool s_tried;                       /* per boot: read at most once a wake */
+/* When the gauge was last asked, this boot (0 = not yet). A reading is reused
+ * for MAX_SAMPLE_MAX_AGE_S so one status report is one sample; it used to be
+ * reused for the whole boot, which froze the reading on a panel held awake
+ * (see bq27220.c, #93). The gauge is optional here, so only a gauge that has
+ * answered is asked again: a board without one is still probed once a boot,
+ * not once a minute. */
+#define MAX_SAMPLE_MAX_AGE_S 60
+static int64_t s_tried_us;
 static i2c_master_dev_handle_t s_dev;
 
 static bool gauge_open(void)
@@ -91,8 +99,11 @@ static void gauge_miss(void)
 
 static void gauge_refresh(void)
 {
-    if (s_tried) return;
-    s_tried = true;
+    int64_t now = esp_timer_get_time();
+    if (s_tried_us &&
+        (!s_valid || now - s_tried_us < (int64_t)MAX_SAMPLE_MAX_AGE_S * 1000000))
+        return;
+    s_tried_us = now ? now : 1;
 
     if (!gauge_open()) {
         if (s_valid) ESP_LOGW(TAG, "no answer at 0x%02x (keeping the last reading)",

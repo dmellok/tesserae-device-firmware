@@ -480,3 +480,26 @@ void battery_debug_sweep(void)
     }
 }
 #endif
+
+#ifdef BOARD_CHARGE_ENABLE_N_PIN
+#include "driver/gpio.h"
+
+void battery_charger_enable(void)
+{
+    /* Level first, so the pin never drives the wrong way as it becomes an
+     * output. No deep-sleep hold: the board's own pull-down enables the
+     * charger once the pad is unpowered (see the board header). */
+    gpio_set_level((gpio_num_t)BOARD_CHARGE_ENABLE_N_PIN, 0);
+    const gpio_config_t cfg = {
+        .pin_bit_mask = 1ULL << BOARD_CHARGE_ENABLE_N_PIN,
+        .mode         = GPIO_MODE_OUTPUT,
+        .pull_up_en   = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&cfg);
+    gpio_set_level((gpio_num_t)BOARD_CHARGE_ENABLE_N_PIN, 0);
+}
+#else
+void battery_charger_enable(void) { }
+#endif
