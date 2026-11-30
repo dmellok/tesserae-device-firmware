@@ -1571,6 +1571,66 @@ static void mono_display_gray(const uint8_t *image)
     s_panel_powered   = false;
     s_last_paint_gray = true;
 }
+
+/* The same paint for a caller that cannot hold the 2bpp frame (gray_stream_*
+ * in epd_panel.h). The command sequence on the wire is mono_display_gray()'s,
+ * byte for byte: same reset and init, DTM1 with plane 1, DTM2 with plane 2,
+ * refresh. The only difference is where plane 2 comes from. Plane 1 is derived
+ * and sent a row at a time as the frame downloads, so CS stays low with DTM1
+ * open between rows; plane 2 is derived in the same pass into the caller's
+ * buffer and sent once the last row is in. */
+static bool mono_gray_stream_begin(void)
+{
+    mono_glass_probe_once();
+    hw_reset();
+    gray_init_panel();
+    gray_frame_setup();
+    gpio_set_level(EPD_PIN_CS, 0);
+    send_cmd(0x10);
+    return true;
+}
+
+static void mono_gray_stream_row(const uint8_t *row2bpp, uint8_t *plane2_row)
+{
+    uint8_t p1[EPD_WIDTH / 8];
+    const uint8_t *in = row2bpp;
+
+    for (int b = 0; b < EPD_WIDTH / 8; b++) {
+        uint8_t o1 = 0, o2 = 0;
+        for (int k = 0; k < 2; k++) {               /* 2 input bytes -> 8 px */
+            uint8_t v = *in++;
+            for (int p = 0; p < 4; p++) {
+                uint8_t g = (uint8_t)((v >> (6 - 2 * p)) & 0x3);
+                o1 = (uint8_t)((o1 << 1) | (GRAY_P1_BIT(g) & 1));
+                o2 = (uint8_t)((o2 << 1) | (GRAY_P2_BIT(g) & 1));
+            }
+        }
+        p1[b]         = o1;
+        plane2_row[b] = o2;
+    }
+    send_data(p1, sizeof p1);
+}
+
+static void mono_gray_stream_end(const uint8_t *plane2)
+{
+    gpio_set_level(EPD_PIN_CS, 1);                  /* close DTM1 */
+    if (plane2) {
+        gpio_set_level(EPD_PIN_CS, 0);
+        send_cmd(DTM2);
+        for (int y = 0; y < EPD_HEIGHT; y++)
+            send_data(plane2 + (size_t)y * (EPD_WIDTH / 8), EPD_WIDTH / 8);
+        gpio_set_level(EPD_PIN_CS, 1);
+        refresh_power_off(true);
+        s_last_paint_gray = true;
+    } else {
+        /* Abandoned part-way: no refresh was issued, so the glass still shows
+         * the previous image. Reset so the half-written RAM and the open
+         * partial window cannot leak into whatever paints next. */
+        hw_reset();
+    }
+    s_panel_mode    = PANEL_UNINIT;
+    s_panel_powered = false;
+}
 #endif /* DUAL_DEPTH */
 
 #if MONO_1BPP && defined(EPD_MONO_PARTIAL)
@@ -1988,6 +2048,9 @@ const epd_driver_t mono_spi_driver = {
     .display            = mono_display,
 #if DUAL_DEPTH
     .display_gray       = mono_display_gray,
+    .gray_stream_begin  = mono_gray_stream_begin,
+    .gray_stream_row    = mono_gray_stream_row,
+    .gray_stream_end    = mono_gray_stream_end,
 #endif
     .show_color_bars    = mono_show_color_bars,
     .show_palette_sweep = mono_show_palette_sweep,

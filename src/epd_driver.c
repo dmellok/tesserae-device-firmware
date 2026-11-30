@@ -91,6 +91,35 @@ bool epd_partial_is_rect_safe(epd_refresh_t mode)
     return d->partial_rect_safe ? d->partial_rect_safe(mode) : true;
 }
 
+/* Streamed grey (see epd_panel.h gray_stream_*). All three or none. */
+bool epd_supports_gray_stream(void)
+{
+#ifdef EPD_GRAY_BUF_BYTES
+    const epd_driver_t *d = epd_active_driver();
+    return d->gray_stream_begin && d->gray_stream_row && d->gray_stream_end;
+#else
+    return false;
+#endif
+}
+
+bool epd_gray_stream_begin(void)
+{
+    const epd_driver_t *d = epd_active_driver();
+    return d->gray_stream_begin ? d->gray_stream_begin() : false;
+}
+
+void epd_gray_stream_row(const uint8_t *row2bpp, uint8_t *plane2_row)
+{
+    const epd_driver_t *d = epd_active_driver();
+    if (d->gray_stream_row) d->gray_stream_row(row2bpp, plane2_row);
+}
+
+void epd_gray_stream_end(const uint8_t *plane2)
+{
+    const epd_driver_t *d = epd_active_driver();
+    if (d->gray_stream_end) d->gray_stream_end(plane2);
+}
+
 /* Row streaming (see epd_panel.h). All three are present or none is. */
 bool epd_supports_stream(void)
 {
