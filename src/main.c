@@ -258,6 +258,17 @@ typedef struct {
     rest_frame_out_t  fo;
 } pending_frame_t;
 
+/* Streamed grey: a dual-depth board with no PSRAM holds a mono frame easily
+ * and cannot hold a grey one beside a TLS session (96000 bytes on the XIAO
+ * 7.5" C3 left the download about 16 KB short). Where the driver can take a
+ * grey frame a row at a time, the download goes straight to the panel and only
+ * the second bit plane is kept: see frame_fetch_gray_aware(). */
+#if defined(EPD_GRAY_BUF_BYTES) && !CONFIG_SPIRAM && !defined(TESSERAE_STREAM_FRAMES)
+#define TESSERAE_GRAY_STREAM 1
+#else
+#define TESSERAE_GRAY_STREAM 0
+#endif
+
 /* ---------- deep sleep ---------- */
 
 /* Always-on mode (server config always_on): never deep-sleep, hold the Wi-Fi
@@ -291,7 +302,7 @@ static bool fetch_and_paint_current(const char *server_url);
 static bool openpaper_l_paint_cached_frame_if_pending(void);
 #endif
 static bool frame_fetch(const char *server_url, const char *held_etag,
-                        pending_frame_t *out);
+                        pending_frame_t *out, bool may_paint, bool *painted);
 static void frame_paint(pending_frame_t *p);
 static void frame_discard(pending_frame_t *p);
 
@@ -541,8 +552,15 @@ static void always_on_loop(void)
         now = esp_timer_get_time();
         if (now >= next_poll_us) {
             pending_frame_t fresh;
+            /* A streamed grey frame is painted by the fetch itself, so the
+             * floor has to be consulted before the request rather than after
+             * it, and a frame already held goes to the glass first. */
+            bool may_paint = !pending.frame &&
+                             now - last_paint_us >= (int64_t)AWAKE_MIN_REPAINT_S * US;
+            bool painted_in_fetch = false;
             if (frame_fetch(c->server_url,
-                            pending.frame ? pending.fo.etag : NULL, &fresh)) {
+                            pending.frame ? pending.fo.etag : NULL, &fresh,
+                            may_paint, &painted_in_fetch)) {
                 if (pending.frame) {
                     /* Superseded before it ever reached the glass. Replace
                      * rather than keep the older one: the floor is about how
@@ -554,6 +572,10 @@ static void always_on_loop(void)
                     frame_discard(&pending);
                 }
                 pending = fresh;
+            }
+            if (painted_in_fetch) {
+                rest_config_save();
+                last_paint_us = esp_timer_get_time();
             }
             next_poll_us = esp_timer_get_time() +
                            (int64_t)awake_poll_s(server_next_poll_s) * US;
@@ -1193,6 +1215,136 @@ static bootstrap_res_t rest_bootstrap(uint16_t pw, uint16_t ph, const char *mac,
     return res;
 }
 
+#if TESSERAE_GRAY_STREAM
+/* ---------- streamed grey (dual-depth boards with no PSRAM) ----------
+ *
+ * One request, two outcomes, chosen from the Content-Length the server sends:
+ * a mono frame is buffered exactly as before, and a grey frame is painted as
+ * it arrives. The driver wants a grey frame as two 1bpp planes in turn, so
+ * each 2bpp row is split on arrival: plane 1 goes straight into the panel and
+ * plane 2 is kept, EPD_BUF_BYTES in all, the same block a mono frame needs.
+ *
+ * Fetch and paint are therefore one step for grey here, which the buffered
+ * path's hold-then-paint cannot be. A caller that may not paint yet (the
+ * always-on refresh floor) says so with may_paint = false: the body is dropped
+ * at its first chunk, nothing is stored, and since the ETag is only saved by a
+ * paint, the next poll is offered the same frame again.
+ *
+ * A short or failed body abandons without a refresh, so the glass keeps its
+ * previous image. */
+typedef enum {
+    GRAY_FETCH_BUFFERED,   /* not a streamed frame: `img` holds the body */
+    GRAY_FETCH_PAINTED,    /* grey frame streamed and refreshed */
+    GRAY_FETCH_DEFERRED,   /* grey frame offered while painting was not allowed */
+    GRAY_FETCH_FAILED,
+} gray_fetch_t;
+
+#define GRAY_ROW_IN_BYTES   ((size_t)EPD_WIDTH / 4)   /* one 2bpp frame row */
+#define GRAY_ROW_OUT_BYTES  ((size_t)EPD_WIDTH / 8)   /* one 1bpp plane row */
+
+typedef struct {
+    bool     may_paint;
+    bool     deferred;
+    bool     begun;      /* the panel is inside the grey transfer */
+    bool     bad;
+    uint8_t *plane2;     /* EPD_BUF_BYTES: plane 2, sent after the last row */
+    size_t   total;      /* body bytes accepted so far */
+    size_t   fill;       /* bytes of the current row collected */
+    int      y;          /* rows handed to the panel */
+    uint8_t  row[GRAY_ROW_IN_BYTES];
+} gray_stream_t;
+
+static esp_err_t gray_stream_sink(void *user, const uint8_t *data, size_t len,
+                                  int64_t content_length)
+{
+    gray_stream_t *c = user;
+    (void)content_length;   /* image_fetch_split() only splits an exact match */
+    if (c->bad || c->deferred) return ESP_FAIL;
+    if (!c->begun) {
+        if (!c->may_paint) {
+            c->deferred = true;
+            return ESP_FAIL;
+        }
+        c->plane2 = heap_caps_malloc(EPD_BUF_BYTES, TESSERAE_FB_CAPS);
+        if (!c->plane2) {
+            ESP_LOGE(TAG, "grey stream: no %u B for the second plane "
+                     "(free %u B, largest block %u B)", (unsigned)EPD_BUF_BYTES,
+                     (unsigned)heap_caps_get_free_size(TESSERAE_FB_CAPS),
+                     (unsigned)heap_caps_get_largest_free_block(TESSERAE_FB_CAPS));
+            c->bad = true;
+            return ESP_FAIL;
+        }
+        ESP_LOGI(TAG, "grey frame: streaming into the panel as it downloads");
+        ESP_ERROR_CHECK(epd_port_init());
+        epd_init();
+        if (!epd_gray_stream_begin()) {
+            ESP_LOGE(TAG, "panel refused a streamed grey frame");
+            epd_sleep();
+            c->bad = true;
+            return ESP_FAIL;
+        }
+        c->begun = true;
+    }
+    if (c->total + len > (size_t)EPD_GRAY_BUF_BYTES) {
+        ESP_LOGE(TAG, "grey frame body exceeds %u bytes; refusing to paint",
+                 (unsigned)EPD_GRAY_BUF_BYTES);
+        c->bad = true;
+        return ESP_FAIL;
+    }
+    while (len) {
+        size_t n = GRAY_ROW_IN_BYTES - c->fill;
+        if (n > len) n = len;
+        memcpy(c->row + c->fill, data, n);
+        c->fill  += n;
+        c->total += n;
+        data     += n;
+        len      -= n;
+        if (c->fill == GRAY_ROW_IN_BYTES) {
+            epd_gray_stream_row(c->row,
+                                c->plane2 + (size_t)c->y * GRAY_ROW_OUT_BYTES);
+            c->y++;
+            c->fill = 0;
+        }
+    }
+    return ESP_OK;
+}
+
+static gray_fetch_t frame_fetch_gray_aware(const char *url, bool may_paint,
+                                           fetched_image_t *img)
+{
+    if (!epd_supports_gray_stream())
+        return image_fetch(url, img) == ESP_OK ? GRAY_FETCH_BUFFERED
+                                               : GRAY_FETCH_FAILED;
+
+    gray_stream_t c = { .may_paint = may_paint };
+    bool split = false;
+    esp_err_t err = image_fetch_split(url, NULL, img, EPD_GRAY_BUF_BYTES,
+                                      gray_stream_sink, &c, &split);
+    if (!split)
+        return err == ESP_OK ? GRAY_FETCH_BUFFERED : GRAY_FETCH_FAILED;
+
+    if (c.deferred) {
+        ESP_LOGI(TAG, "grey frame is waiting on the panel refresh floor; "
+                      "it will be fetched again on a later poll");
+        return GRAY_FETCH_DEFERRED;
+    }
+    bool ok = err == ESP_OK && !c.bad && c.begun &&
+              c.total == (size_t)EPD_GRAY_BUF_BYTES;
+    if (c.begun) {
+        if (ok)
+            ESP_LOGI(TAG, "grey frame: %u bytes in; refreshing", (unsigned)c.total);
+        else
+            ESP_LOGE(TAG, "grey frame incomplete (%u of %u bytes, err %s); "
+                     "leaving the current image", (unsigned)c.total,
+                     (unsigned)EPD_GRAY_BUF_BYTES, esp_err_to_name(err));
+        epd_gray_stream_end(ok ? c.plane2 : NULL);
+        epd_sleep();
+    }
+    free(c.plane2);
+    return ok ? GRAY_FETCH_PAINTED : GRAY_FETCH_FAILED;
+}
+#endif /* TESSERAE_GRAY_STREAM */
+
 /* Fetch the current frame and paint it if the server returned a new one. Used
  * inside the touch-linger and button-wake windows and by the always-on loop,
  * where WiFi is kept up so repeated interactions don't pay reconnect/boot
@@ -1210,9 +1362,10 @@ static bootstrap_res_t rest_bootstrap(uint16_t pw, uint16_t ph, const char *mac,
  * 1.3 MB re-downloaded per poll. Comparing etags before touching the body turns
  * that back into metadata-only round trips. */
 static bool frame_fetch(const char *server_url, const char *held_etag,
-                        pending_frame_t *out)
+                        pending_frame_t *out, bool may_paint, bool *painted)
 {
     memset(out, 0, sizeof *out);
+    if (painted) *painted = false;
     if (rest_get_frame(&out->fo, 8000) != REST_OK) return false;
     if (held_etag && held_etag[0] && out->fo.etag[0] &&
         strcmp(held_etag, out->fo.etag) == 0)
@@ -1223,7 +1376,25 @@ static bool frame_fetch(const char *server_url, const char *held_etag,
     char fullurl[512];
     resolve_url(server_url, out->fo.url, fullurl, sizeof fullurl);
     fetched_image_t img;
+#if TESSERAE_GRAY_STREAM
+    switch (frame_fetch_gray_aware(fullurl, may_paint, &img)) {
+    case GRAY_FETCH_BUFFERED:
+        break;
+    case GRAY_FETCH_PAINTED:
+        /* On the glass already: what frame_paint() does after its paint.
+         * Nothing is left to hold, so this reports "no pending frame". */
+        if (out->fo.etag[0]) rest_config_set_frame_etag(out->fo.etag);
+        proto2_frame_painted(out->fo.etag);
+        touch3_after_paint(out->fo.etag);
+        if (painted) *painted = true;
+        return false;
+    default:
+        return false;
+    }
+#else
+    (void)may_paint;
     if (image_fetch(fullurl, &img) != ESP_OK) return false;
+#endif
     if (image_decode_to_frame(&img, fullurl, &out->frame, &out->frame_len) != ESP_OK)
         out->frame = NULL;
     free(img.data);
@@ -1273,7 +1444,8 @@ static void frame_discard(pending_frame_t *p)
 static bool fetch_and_paint_current(const char *server_url)
 {
     pending_frame_t p;
-    if (!frame_fetch(server_url, NULL, &p)) return false;
+    bool painted = false;
+    if (!frame_fetch(server_url, NULL, &p, true, &painted)) return painted;
     frame_paint(&p);
     return true;
 }
@@ -3689,8 +3861,8 @@ void app_main(void)
     bool just_onboarded = false;
     uint8_t *frame  = NULL;
     size_t   frame_len = 0;
-#ifdef TESSERAE_STREAM_FRAMES
-    bool streamed   = false;   /* frame already on the glass (stream_fetch_and_paint) */
+#if defined(TESSERAE_STREAM_FRAMES) || TESSERAE_GRAY_STREAM
+    bool streamed   = false;   /* frame already on the glass (painted by the fetch) */
 #endif
     char new_etag[80] = {0};
     bool deck_sync_needed = false;   /* status asked for a deck cache resync */
@@ -3984,7 +4156,16 @@ void app_main(void)
 #endif
 #else
         fetched_image_t img;
+#if TESSERAE_GRAY_STREAM
+        /* A grey frame is painted by this call (radio up, as on the streamed
+         * tier); a mono one comes back buffered and takes the path below. */
+        gray_fetch_t gf = frame_fetch_gray_aware(fullurl, true, &img);
+        if (gf == GRAY_FETCH_PAINTED) {
+            streamed = true;   /* nothing to decode */
+        } else if (gf == GRAY_FETCH_BUFFERED) {
+#else
         if (image_fetch(fullurl, &img) == ESP_OK) {
+#endif
             if (image_decode_to_frame(&img, fullurl, &frame, &frame_len) != ESP_OK) frame = NULL;
             free(img.data);
             /* Radio is up and the new frame's digest is known: fetch the
@@ -4246,7 +4427,7 @@ void app_main(void)
         !proto2_sync_pending())
         wifi_sta_stop();
 
-#ifdef TESSERAE_STREAM_FRAMES
+#if defined(TESSERAE_STREAM_FRAMES) || TESSERAE_GRAY_STREAM
     if (streamed) {
         /* Painted during the fetch; only the after-paint bookkeeping is left. */
         if (new_etag[0]) { rest_config_set_frame_etag(new_etag); cfg_dirty = true; }

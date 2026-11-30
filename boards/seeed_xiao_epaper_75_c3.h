@@ -57,10 +57,12 @@
  * advertise it ("gamuts" on register and status) and are set to grey, so a
  * mono frame paints exactly as before. The grey path is unverified on this
  * glass; the -selftest env paints the grey ramp.
- * No PSRAM here: a grey frame needs twice the mono buffer of internal RAM,
- * which has not been checked next to WiFi and TLS. A frame that does not
- * fit fails to download and the panel keeps its image; set the device back
- * to mono on the server.
+ * No PSRAM here, and a whole grey frame does not fit beside a TLS session
+ * (the download stopped about 16 KB short in the field). So a grey frame is
+ * never held whole on this board: it is streamed into the panel as it
+ * downloads and only its second bit plane is kept, 48000 bytes, the same as
+ * a mono frame (TESSERAE_GRAY_STREAM in main.c). Fetch and paint are one
+ * step for grey as a result. Streamed grey is unverified on hardware.
  */
 #define EPD_DUAL_DEPTH      1
 #define EPD_GRAY_BUF_BYTES  ((EPD_WIDTH * EPD_HEIGHT) / 4)   /* 2bpp = 96000 */

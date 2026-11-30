@@ -18,6 +18,13 @@ typedef struct {
     bool   oom;          /* set if any realloc fails */
     char  *etag;         /* optional: response ETag, quotes stripped */
     size_t etag_cap;
+    /* image_fetch_split(): a body of exactly split_len goes to split_sink
+     * instead of the buffer. */
+    size_t        split_len;
+    image_sink_fn split_sink;
+    void         *split_user;
+    bool          splitting;     /* this body is going to the sink */
+    bool          sink_failed;   /* the sink refused; stop reading */
 } dl_ctx_t;
 
 /* Copy an ETag header value, dropping the surrounding quotes and any weak
@@ -55,7 +62,24 @@ static esp_err_t on_http(esp_http_client_event_t *e)
         break;
 
     case HTTP_EVENT_ON_DATA: {
-        if (ctx->oom) return ESP_FAIL;
+        if (ctx->oom || ctx->sink_failed) return ESP_FAIL;
+
+        /* A body of the split length never touches the buffer. Decided on the
+         * first chunk, from the length the server declared, and only for a
+         * 2xx: an error page must not reach the panel. */
+        if (ctx->split_sink && !ctx->splitting && !ctx->cap &&
+            ctx->content_len == ctx->split_len) {
+            int status = esp_http_client_get_status_code(e->client);
+            if (status >= 200 && status < 300) ctx->splitting = true;
+        }
+        if (ctx->splitting) {
+            if (ctx->split_sink(ctx->split_user, e->data, (size_t)e->data_len,
+                                (int64_t)ctx->content_len) != ESP_OK) {
+                ctx->sink_failed = true;
+                return ESP_FAIL;
+            }
+            break;
+        }
 
         size_t need = ctx->out->len + e->data_len;
         if (need > IMAGE_FETCH_MAX_BYTES) {
@@ -97,7 +121,14 @@ static esp_err_t on_http(esp_http_client_event_t *e)
                 grown = heap_caps_realloc(ctx->out->data, new_cap, TESSERAE_FB_CAPS);
             }
             if (!grown) {
-                ESP_LOGE(TAG, "PSRAM realloc(%u) failed", (unsigned)new_cap);
+                /* Say what the heap looked like: "does not fit" and "is
+                 * fragmented" need different fixes and read the same without
+                 * these two numbers. */
+                ESP_LOGE(TAG, "frame buffer realloc(%u) failed "
+                         "(body %u B, free %u B, largest block %u B)",
+                         (unsigned)new_cap, (unsigned)ctx->content_len,
+                         (unsigned)heap_caps_get_free_size(TESSERAE_FB_CAPS),
+                         (unsigned)heap_caps_get_largest_free_block(TESSERAE_FB_CAPS));
                 ctx->oom = true;
                 return ESP_FAIL;
             }
@@ -186,13 +217,17 @@ esp_err_t image_fetch_conditional(const char *url, const char *bearer_token,
     return ESP_OK;
 }
 
-esp_err_t image_fetch_auth(const char *url, const char *bearer_token,
-                           fetched_image_t *out)
+esp_err_t image_fetch_split(const char *url, const char *bearer_token,
+                            fetched_image_t *out, size_t split_len,
+                            image_sink_fn sink, void *user, bool *split)
 {
     if (!url || !out) return ESP_ERR_INVALID_ARG;
     memset(out, 0, sizeof(*out));
+    if (split) *split = false;
 
-    dl_ctx_t ctx = { .out = out, .cap = 0, .oom = false };
+    dl_ctx_t ctx = { .out = out, .cap = 0, .oom = false,
+                     .split_len = split_len, .split_sink = sink,
+                     .split_user = user };
 
     esp_http_client_config_t cfg = {
         .url = url,
@@ -216,6 +251,8 @@ esp_err_t image_fetch_auth(const char *url, const char *bearer_token,
     int status = esp_http_client_get_status_code(cli);
     esp_http_client_cleanup(cli);
 
+    if (split) *split = ctx.splitting;
+    if (ctx.sink_failed) return ESP_ERR_INVALID_RESPONSE;
     if (ctx.oom) {
         if (out->data) free(out->data);
         memset(out, 0, sizeof(*out));
@@ -236,9 +273,19 @@ esp_err_t image_fetch_auth(const char *url, const char *bearer_token,
         return (status == 404) ? ESP_ERR_NOT_FOUND : ESP_FAIL;
     }
 
+    if (ctx.splitting) {
+        ESP_LOGI(TAG, "streamed a %u-byte body", (unsigned)ctx.content_len);
+        return ESP_OK;
+    }
     ESP_LOGI(TAG, "downloaded %u bytes (type=%s)",
              (unsigned)out->len, out->content_type[0] ? out->content_type : "?");
     return ESP_OK;
+}
+
+esp_err_t image_fetch_auth(const char *url, const char *bearer_token,
+                           fetched_image_t *out)
+{
+    return image_fetch_split(url, bearer_token, out, 0, NULL, NULL, NULL);
 }
 
 esp_err_t image_fetch(const char *url, fetched_image_t *out)

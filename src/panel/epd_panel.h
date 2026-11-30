@@ -129,6 +129,22 @@ typedef struct epd_driver {
      * 960 KB frame in RAM. */
     bool (*stream_rows_side)(int side, const uint8_t *rows, int y0, int nrows);
     bool (*stream_end)(bool refresh);
+
+    /* OPTIONAL (all three NULL = unsupported): paint a 4-level grey frame that
+     * the caller cannot hold whole. A 2bpp frame goes to the controller as two
+     * 1bpp planes, one after the other, so only the second has to wait in RAM:
+     * the first is written as the rows arrive. That halves the peak to one
+     * mono frame's worth, which is what a board with no PSRAM has next to a
+     * TLS session (the XIAO 7.5" C3 could not hold the 96000-byte frame).
+     * Call order, after init():
+     *   gray_stream_begin(), then gray_stream_row() once per frame row, top
+     *   to bottom (row2bpp = EPD_WIDTH/4 bytes, the display_gray layout;
+     *   plane2_row = EPD_WIDTH/8 bytes the driver fills and the caller keeps),
+     *   then gray_stream_end(plane2) with all the kept rows to refresh, or
+     *   gray_stream_end(NULL) to abandon without touching the glass. */
+    bool (*gray_stream_begin)(void);
+    void (*gray_stream_row)(const uint8_t *row2bpp, uint8_t *plane2_row);
+    void (*gray_stream_end)(const uint8_t *plane2);
 } epd_driver_t;
 
 /* The single driver selected for this board at build time. Never NULL --

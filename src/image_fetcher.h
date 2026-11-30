@@ -7,6 +7,7 @@
  */
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "esp_err.h"
@@ -57,3 +58,17 @@ typedef esp_err_t (*image_sink_fn)(void *user, const uint8_t *data, size_t len,
                                    int64_t content_length);
 esp_err_t image_fetch_to_sink(const char *url, const char *bearer_token,
                               image_sink_fn sink, void *user, size_t *received);
+
+/* As image_fetch_auth(), except that a body whose Content-Length is exactly
+ * split_len is handed to `sink` chunk by chunk instead of being buffered, and
+ * *split is set. Every other body is buffered into `out` as usual, so one
+ * request serves a board that can hold one of its frame sizes and not the
+ * other (dual-depth with no PSRAM: a mono frame fits, a grey one does not).
+ * The choice is made from the declared length, before the first byte moves.
+ * A split body leaves out->data NULL; a sink that returns anything but ESP_OK
+ * aborts the download and the call returns ESP_ERR_INVALID_RESPONSE, with
+ * *split still true. The sink must check the byte count it was given: a short
+ * body can still end in ESP_OK. */
+esp_err_t image_fetch_split(const char *url, const char *bearer_token,
+                            fetched_image_t *out, size_t split_len,
+                            image_sink_fn sink, void *user, bool *split);
