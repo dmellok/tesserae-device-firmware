@@ -113,6 +113,17 @@
 #define BOARD_BATTERY_GAUGE_HZ     400000
 #define BOARD_BATTERY_GAUGE_ADDR   0x55
 
+/* The BQ25616 has no bus: it charges while its /CE is low, and /CE is
+ * EN_BAT_CHGn on GPIO39 (Seeed's schematic, Power sheet), with 100 k to ground
+ * on the board. Left alone the pin reads HIGH while the S3 is running (GPIO39
+ * is MTCK; measured on a unit in FrameOS/frameos#895, where the pack did not
+ * charge until the pin was driven low), so a Sticky that is awake does not
+ * charge. Asleep, the pad is unpowered and the 100 k enables the charger,
+ * which is why a panel that sleeps between polls charges and one held awake
+ * may not. battery_charger_enable() drives it low at boot. Not yet confirmed
+ * on a unit running this firmware. */
+#define BOARD_CHARGE_ENABLE_N_PIN  39
+
 /* Onboard SHT40 on the sensor I2C bus, shared with the IMU, RTC and gauge. */
 #define BOARD_HAS_SHT4X            1
 #define BOARD_SHT4X_I2C_PORT       0

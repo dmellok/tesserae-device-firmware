@@ -10,6 +10,7 @@
 #include "driver/i2c_master.h"
 #include "esp_attr.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "i2c_bus.h"
 
 /* Standard commands. Every one of these is u16 little-endian, read as
@@ -43,7 +44,15 @@ RTC_DATA_ATTR static uint16_t s_mv;
 RTC_DATA_ATTR static uint8_t  s_pct;
 RTC_DATA_ATTR static bool     s_valid;
 
-static bool s_tried;                        /* per boot: read at most once a wake */
+/* When the gauge was last asked, this boot (0 = not yet). One wake's status
+ * reads voltage, percent and "present" back to back, and those must be one
+ * sample, so a reading is reused for BQ_SAMPLE_MAX_AGE_S. It used to be reused
+ * for the whole boot, which is the same thing on a panel that deep-sleeps
+ * between polls and wrong on one held awake: always-on never reboots, so every
+ * heartbeat repeated the first sample for as long as it ran (#93), and the
+ * low-battery floor was checked against that same stale number. */
+#define BQ_SAMPLE_MAX_AGE_S 60
+static int64_t s_tried_us;
 static i2c_master_dev_handle_t s_dev;
 
 static bool gauge_open(void)
@@ -79,8 +88,10 @@ static bool gauge_read16(uint8_t reg, uint16_t *out)
 
 static void gauge_refresh(void)
 {
-    if (s_tried) return;
-    s_tried = true;
+    int64_t now = esp_timer_get_time();
+    if (s_tried_us && now - s_tried_us < (int64_t)BQ_SAMPLE_MAX_AGE_S * 1000000)
+        return;
+    s_tried_us = now ? now : 1;
 
     if (!gauge_open()) {
         ESP_LOGW(TAG, "I2C bus unavailable");
