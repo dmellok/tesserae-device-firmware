@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.68.0] - 2026-11-30
+
 ### Added
 - Wi-Fi diagnostics: a station disconnect now logs the ESP-IDF reason code and a name (`reason=201 (no AP found)`, `reason=2 (auth expired)`, `reason=15 (4-way handshake timeout)`, `reason=211 (no AP within the auth-mode threshold)`, …) instead of a bare `disconnect`, which separates "SSID not on the air" from "AP rejected the key" from "the AP's security does not match" in a field report; the previous single line could not. The setup-portal scan logs the driver's real AP count, and says so when more networks were visible than the 12 it reads, so a network missing from the picker is not mistaken for one that is not on the air. A debug build (`CONFIG_LOG_DEFAULT_LEVEL_DEBUG`) also logs each network found with its channel, RSSI and auth mode; those lines are kept out of release builds so that neighbouring network names never reach the log ring a log upload sends.
 
