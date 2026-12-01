@@ -261,8 +261,8 @@ typedef struct {
 /* Streamed grey: a dual-depth board with no PSRAM holds a mono frame easily
  * and cannot hold a grey one beside a TLS session (96000 bytes on the XIAO
  * 7.5" C3 left the download about 16 KB short). Where the driver can take a
- * grey frame a row at a time, the download goes straight to the panel and only
- * the second bit plane is kept: see frame_fetch_gray_aware(). */
+ * grey frame a row at a time, the download goes straight to the panel. Only
+ * sequential-plane drivers keep the second bit plane in RAM. */
 #if defined(EPD_GRAY_BUF_BYTES) && !CONFIG_SPIRAM && !defined(TESSERAE_STREAM_FRAMES)
 #define TESSERAE_GRAY_STREAM 1
 #else
@@ -1220,9 +1220,9 @@ static bootstrap_res_t rest_bootstrap(uint16_t pw, uint16_t ph, const char *mac,
  *
  * One request, two outcomes, chosen from the Content-Length the server sends:
  * a mono frame is buffered exactly as before, and a grey frame is painted as
- * it arrives. The driver wants a grey frame as two 1bpp planes in turn, so
- * each 2bpp row is split on arrival: plane 1 goes straight into the panel and
- * plane 2 is kept, EPD_BUF_BYTES in all, the same block a mono frame needs.
+ * it arrives. The driver splits each 2bpp row into two 1bpp planes. Drivers
+ * that must write the planes in sequence keep the second (EPD_BUF_BYTES);
+ * row-addressable drivers can send both as they receive each row.
  *
  * Fetch and paint are therefore one step for grey here, which the buffered
  * path's hold-then-paint cannot be. A caller that may not paint yet (the
@@ -1247,7 +1247,7 @@ typedef struct {
     bool     deferred;
     bool     begun;      /* the panel is inside the grey transfer */
     bool     bad;
-    uint8_t *plane2;     /* EPD_BUF_BYTES: plane 2, sent after the last row */
+    uint8_t *plane2;     /* optional EPD_BUF_BYTES for sequential-plane drivers */
     size_t   total;      /* body bytes accepted so far */
     size_t   fill;       /* bytes of the current row collected */
     int      y;          /* rows handed to the panel */
@@ -1265,14 +1265,16 @@ static esp_err_t gray_stream_sink(void *user, const uint8_t *data, size_t len,
             c->deferred = true;
             return ESP_FAIL;
         }
-        c->plane2 = heap_caps_malloc(EPD_BUF_BYTES, TESSERAE_FB_CAPS);
-        if (!c->plane2) {
-            ESP_LOGE(TAG, "grey stream: no %u B for the second plane "
-                     "(free %u B, largest block %u B)", (unsigned)EPD_BUF_BYTES,
-                     (unsigned)heap_caps_get_free_size(TESSERAE_FB_CAPS),
-                     (unsigned)heap_caps_get_largest_free_block(TESSERAE_FB_CAPS));
-            c->bad = true;
-            return ESP_FAIL;
+        if (epd_gray_stream_buffers_plane2()) {
+            c->plane2 = heap_caps_malloc(EPD_BUF_BYTES, TESSERAE_FB_CAPS);
+            if (!c->plane2) {
+                ESP_LOGE(TAG, "grey stream: no %u B for the second plane "
+                         "(free %u B, largest block %u B)", (unsigned)EPD_BUF_BYTES,
+                         (unsigned)heap_caps_get_free_size(TESSERAE_FB_CAPS),
+                         (unsigned)heap_caps_get_largest_free_block(TESSERAE_FB_CAPS));
+                c->bad = true;
+                return ESP_FAIL;
+            }
         }
         ESP_LOGI(TAG, "grey frame: streaming into the panel as it downloads");
         ESP_ERROR_CHECK(epd_port_init());
@@ -1300,8 +1302,13 @@ static esp_err_t gray_stream_sink(void *user, const uint8_t *data, size_t len,
         data     += n;
         len      -= n;
         if (c->fill == GRAY_ROW_IN_BYTES) {
-            epd_gray_stream_row(c->row,
-                                c->plane2 + (size_t)c->y * GRAY_ROW_OUT_BYTES);
+            uint8_t *plane2_row = c->plane2
+                ? c->plane2 + (size_t)c->y * GRAY_ROW_OUT_BYTES : NULL;
+            if (!epd_gray_stream_row(c->row, c->y, plane2_row)) {
+                ESP_LOGE(TAG, "panel refused grey frame row %d", c->y);
+                c->bad = true;
+                return ESP_FAIL;
+            }
             c->y++;
             c->fill = 0;
         }
@@ -1337,7 +1344,7 @@ static gray_fetch_t frame_fetch_gray_aware(const char *url, bool may_paint,
             ESP_LOGE(TAG, "grey frame incomplete (%u of %u bytes, err %s); "
                      "leaving the current image", (unsigned)c.total,
                      (unsigned)EPD_GRAY_BUF_BYTES, esp_err_to_name(err));
-        epd_gray_stream_end(ok ? c.plane2 : NULL);
+        ok = epd_gray_stream_end(c.plane2, ok);
         epd_sleep();
     }
     free(c.plane2);

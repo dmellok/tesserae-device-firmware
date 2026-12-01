@@ -27,6 +27,16 @@
 
 static const char *TAG = "epd_ssd1677";
 
+#ifdef EPD_SSD1677_X4_FACTORY_GRAY
+#include "ssd1677_x4_lut.h"
+#define SSD_WRITE_LUT      0x32
+#define SSD_GATE_VOLTAGE   0x03
+#define SSD_SOURCE_VOLTAGE 0x04
+#define SSD_WRITE_VCOM     0x2c
+#define SSD_UPD_X4_GRAY    0xcc  /* enable rails and display using the loaded LUT */
+#define SSD_UPD_X4_OFF     0x03  /* disable analog and clocks separately */
+#endif
+
 /* SSD1677 opcodes. Nothing here is shared with the UC8179 panels. */
 #define SSD_SWRESET     0x12
 #define SSD_BOOSTER     0x0c
@@ -205,24 +215,25 @@ static esp_err_t spi_tx_raw(const uint8_t *data, size_t len)
     return ESP_OK;
 }
 
-static void send_cmd(uint8_t cmd)
+static esp_err_t send_cmd(uint8_t cmd)
 {
     gpio_set_level(EPD_PIN_DC, 0);
-    spi_tx_raw(&cmd, 1);
+    return spi_tx_raw(&cmd, 1);
 }
 
-static void send_data(const uint8_t *buf, size_t len)
+static esp_err_t send_data(const uint8_t *buf, size_t len)
 {
     gpio_set_level(EPD_PIN_DC, 1);
-    spi_tx_raw(buf, len);
+    return spi_tx_raw(buf, len);
 }
 
-static void cmd_data(uint8_t cmd, const uint8_t *data, size_t len)
+static esp_err_t cmd_data(uint8_t cmd, const uint8_t *data, size_t len)
 {
     gpio_set_level(EPD_PIN_CS, 0);
-    send_cmd(cmd);
-    if (len) send_data(data, len);
+    esp_err_t err = send_cmd(cmd);
+    if (err == ESP_OK && len) err = send_data(data, len);
     gpio_set_level(EPD_PIN_CS, 1);
+    return err;
 }
 
 /* BUSY is active HIGH on this controller -- the opposite of every UC8179 panel
@@ -634,15 +645,31 @@ static void ssd1677_init(void)
 }
 
 /* Refresh an already-loaded frame with the given update-control byte. */
-static void trigger_refresh_mode(uint8_t mode, const char *what)
+static bool trigger_refresh_mode(uint8_t mode, const char *what)
 {
     const uint8_t upd[] = {mode};
     int64_t t0 = esp_timer_get_time();
-    cmd_data(SSD_UPD_CTRL, upd, sizeof upd);
-    cmd_data(SSD_TRIGGER, NULL, 0);
-    wait_idle();
+    if (cmd_data(SSD_UPD_CTRL, upd, sizeof upd) != ESP_OK ||
+        cmd_data(SSD_TRIGGER, NULL, 0) != ESP_OK) return false;
+#ifdef EPD_SSD1677_X4_FACTORY_GRAY
+    if (mode == SSD_UPD_X4_GRAY) {
+        /* BUSY can rise after the command transaction has already returned. */
+        int64_t deadline = esp_timer_get_time() + 20000;
+        while (!gpio_get_level(EPD_PIN_BUSY) && esp_timer_get_time() < deadline)
+            vTaskDelay(pdMS_TO_TICKS(1));
+        if (!gpio_get_level(EPD_PIN_BUSY)) {
+            ESP_LOGE(TAG, "4-gray refresh did not assert BUSY");
+            diag_note_paint(DIAG_PAINT_READY_TIMEOUT);
+            return false;
+        }
+    } else if (mode == SSD_UPD_X4_OFF) {
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+#endif
+    if (!wait_idle()) return false;
     ESP_LOGI(TAG, "%s done (%lld ms)", what,
              (long long)((esp_timer_get_time() - t0) / 1000));
+    return true;
 }
 
 static void trigger_refresh(void) { trigger_refresh_mode(SSD_UPD_GRAY, "refresh"); }
@@ -719,27 +746,107 @@ static void ssd1677_display(const uint8_t *image)
 }
 
 #if defined(EPD_MONO) && defined(EPD_DUAL_DEPTH)
-/* A 2bpp frame on a board whose native frame is 1bpp (EPD_DUAL_DEPTH, the
- * X4). init() is shared and already writes the 4-gray temperature selection;
- * a mono refresh simply reloads the measured one over it. So a grey paint
- * puts RAM2 back in play (the mono path bypasses it), sends both planes as the
- * 4-gray build does, re-selects the 4-gray border and temperature, and
- * refreshes with the 4-gray update byte. No shadow and no partials: the dual
- * build stays a mono build in every other respect. */
+static bool ssd1677_gray_enable_planes(void)
+{
+    static const uint8_t CTRL1_NORMAL[] = {0x00};
+    return cmd_data(SSD_CTRL1, CTRL1_NORMAL, sizeof CTRL1_NORMAL) == ESP_OK;
+}
+
+static bool ssd1677_gray_refresh(void)
+{
+#ifdef EPD_SSD1677_X4_FACTORY_GRAY
+    const uint8_t *lut = ssd1677_x4_gray_lut;
+    static const uint8_t BORDER_GRAY[] = {0xc0};
+    static const uint8_t BORDER_PARK[] = {0x80};
+    if (cmd_data(SSD_WRITE_LUT, lut, 105) != ESP_OK ||
+        cmd_data(SSD_GATE_VOLTAGE, lut + 105, 1) != ESP_OK ||
+        cmd_data(SSD_SOURCE_VOLTAGE, lut + 106, 3) != ESP_OK ||
+        cmd_data(SSD_WRITE_VCOM, lut + 109, 1) != ESP_OK ||
+        cmd_data(SSD_BORDER, BORDER_GRAY, sizeof BORDER_GRAY) != ESP_OK)
+        return false;
+
+    bool refreshed = trigger_refresh_mode(SSD_UPD_X4_GRAY, "4-gray refresh");
+    cmd_data(SSD_BORDER, BORDER_PARK, sizeof BORDER_PARK);
+    bool powered_off = trigger_refresh_mode(SSD_UPD_X4_OFF, "4-gray power off");
+    return refreshed && powered_off;
+#else
+    static const uint8_t TW[] = {EPD_SSD1677_GRAY_TEMP, 0x00};
+    static const uint8_t BG[] = {SSD_BORDER_GRAY};
+    return cmd_data(SSD_BORDER, BG, sizeof BG) == ESP_OK &&
+           cmd_data(SSD_TEMP_WRITE, TW, sizeof TW) == ESP_OK &&
+           trigger_refresh_mode(SSD_UPD_GRAY, "refresh");
+#endif
+}
+
+/* Buffered 2bpp path for selftest and callers that already own a full frame.
+ * Use the same RAM encoding and waveform as the streamed path. */
 static void ssd1677_display_gray(const uint8_t *image)
 {
     bus_hold();
-    static const uint8_t CTRL1_NORMAL[] = {0x00};
-    cmd_data(SSD_CTRL1, CTRL1_NORMAL, sizeof CTRL1_NORMAL);
+    ssd1677_gray_enable_planes();
     gray_send_plane(SSD_DTM1, image, 1);
     gray_send_plane(SSD_DTM2, image, 2);
-    static const uint8_t TW[] = {EPD_SSD1677_GRAY_TEMP, 0x00};
-    static const uint8_t BG[] = {SSD_BORDER_GRAY};
-    cmd_data(SSD_BORDER, BG, sizeof BG);
-    cmd_data(SSD_TEMP_WRITE, TW, sizeof TW);
-    trigger_refresh();
+    ssd1677_gray_refresh();
     bus_release();
 }
+
+#if !EPD_SSD1677_TRANSPOSE
+static bool ssd1677_gray_stream_begin(void)
+{
+    bus_hold();
+    bool ready = ssd1677_gray_enable_planes();
+    bus_release();
+    return ready;
+}
+
+static bool ssd1677_gray_write_row(uint8_t plane, int cy, const uint8_t *row)
+{
+    static const uint8_t x[] = {0x00, 0x00};
+    const uint8_t y[] = {(uint8_t)cy, (uint8_t)(cy >> 8)};
+
+    /* Each RAM write advances the shared cursor. Address both planes before
+     * writing them, keeping the full-frame RAM window set by init(). */
+    return cmd_data(SSD_RAM_X_ADDR, x, sizeof x) == ESP_OK &&
+           cmd_data(SSD_RAM_Y_ADDR, y, sizeof y) == ESP_OK &&
+           cmd_data(plane, row, EPD_PANEL_SCAN_W / 8) == ESP_OK;
+}
+
+static bool ssd1677_gray_stream_row(const uint8_t *row2bpp, int y, uint8_t *plane2_row)
+{
+    (void)plane2_row;   /* both planes go straight into controller RAM */
+    _Alignas(4) uint8_t p1[EPD_PANEL_SCAN_W / 8];
+    _Alignas(4) uint8_t p2[EPD_PANEL_SCAN_W / 8];
+
+    for (int b = 0; b < EPD_PANEL_SCAN_W / 8; b++) {
+        uint8_t o1 = 0, o2 = 0;
+        for (int k = 0; k < 8; k++) {
+            uint8_t g = frame_px(row2bpp, b * 8 + k, 0);
+            o1 = (uint8_t)((o1 << 1) | GRAY_P1_BIT(g));
+            o2 = (uint8_t)((o2 << 1) | GRAY_P2_BIT(g));
+        }
+        p1[b] = o1;
+        p2[b] = o2;
+    }
+
+    const int cy = mirror_y(y);
+    bus_hold();
+    bool written = ssd1677_gray_write_row(SSD_DTM1, cy, p1) &&
+                   ssd1677_gray_write_row(SSD_DTM2, cy, p2);
+    bus_release();
+    return written;
+}
+
+static bool ssd1677_gray_stream_end(const uint8_t *plane2, bool complete)
+{
+    (void)plane2;
+    /* On a short download the caller sleeps the panel; no waveform runs. */
+    if (!complete) return false;
+    bus_hold();
+    bool refreshed = ssd1677_gray_refresh();
+    bus_release();
+    return refreshed;
+}
+#endif /* !EPD_SSD1677_TRANSPOSE */
 #endif
 
 static void ssd1677_clear(uint8_t color)
@@ -943,7 +1050,11 @@ static void ssd1677_sleep(void)
     } else
 #endif
     {
+#ifdef EPD_SSD1677_X4_FACTORY_GRAY
+        static const uint8_t DEEP[] = {0x03};  /* X4 factory deep sleep */
+#else
         static const uint8_t DEEP[] = {0x01};
+#endif
         cmd_data(SSD_SLEEP, DEEP, sizeof DEEP);
     }
     vTaskDelay(pdMS_TO_TICKS(100));
@@ -1657,6 +1768,11 @@ const epd_driver_t ssd1677_gray_driver = {
     .display            = ssd1677_display,
 #if defined(EPD_MONO) && defined(EPD_DUAL_DEPTH)
     .display_gray       = ssd1677_display_gray,
+#if !EPD_SSD1677_TRANSPOSE
+    .gray_stream_begin  = ssd1677_gray_stream_begin,
+    .gray_stream_row    = ssd1677_gray_stream_row,
+    .gray_stream_end    = ssd1677_gray_stream_end,
+#endif
 #endif
     .show_color_bars    = ssd1677_show_color_bars,
     .show_palette_sweep = ssd1677_show_palette_sweep,
