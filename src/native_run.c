@@ -65,7 +65,8 @@ static int s_ui_w = EPD_HEIGHT, s_ui_h = EPD_WIDTH;
 #define CLEAN_AFTER 60      /* this many partials in a row: one whole refresh */
 #define GREY_RUN 4          /* this many pixels of one grey side by side are an area */
 #define GREY_AREA 300       /* this many changed pixels of grey area are owed a refresh */
-#define TOUCH_HOLD_MS 70    /* a finger counts as down this long after its last report */
+#define TOUCH_HOLD_MS 40    /* a finger counts as down this long after its last report */
+#define TAP_PRINT_HOLD_MS 250 /* nothing is printed for this long after a finger lands: see the loop */
 #define DEMO_FIRST_MS 12000 /* the built-in values first move this long after boot, */
 #ifndef DEMO_EVERY_MS
 #define DEMO_EVERY_MS 60000 /* and then this often, to show an update */
@@ -274,11 +275,13 @@ static void print(void)
     s_last_print_ms = now_ms();
 }
 
+/* The finger: when it was last reported down, and when this touch began. */
+static int64_t s_last_down_ms = -1000, s_down_since_ms = -1000;
+
 static void pointer(lv_indev_t *indev, lv_indev_data_t *data)
 {
     (void)indev;
     static int x, y;
-    static int64_t last_down_ms = -1000;
     int fx = 0, fy = 0;
     bool pressed = false;
     /* The driver answers "not pressed" both for a lifted finger and for a poll
@@ -287,16 +290,17 @@ static void pointer(lv_indev_t *indev, lv_indev_data_t *data)
     if (now_ms() < s_tap_until_ms) {
         /* The tap that woke the device, which lifted long before LVGL was up. */
         x = s_tap_x; y = s_tap_y;
-        last_down_ms = now_ms() - TOUCH_HOLD_MS + 1;
+        s_last_down_ms = now_ms() - TOUCH_HOLD_MS + 1;
     } else if (touch_read_frame(&fx, &fy, &pressed) == ESP_OK && pressed) {
         to_ui(fx, fy, &x, &y);
-        last_down_ms = now_ms();
-        s_touched_ms = last_down_ms;
+        if (now_ms() - s_last_down_ms >= TOUCH_HOLD_MS) s_down_since_ms = now_ms();   /* a new touch */
+        s_last_down_ms = now_ms();
+        s_touched_ms = s_last_down_ms;
         s_user = true;
     }
     data->point.x = x;
     data->point.y = y;
-    data->state = now_ms() - last_down_ms < TOUCH_HOLD_MS ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+    data->state = now_ms() - s_last_down_ms < TOUCH_HOLD_MS ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 }
 
 static void on_action(const char *id, const char *value, void *ctx)
@@ -537,6 +541,13 @@ void native_run(int woke_key)
         uint32_t wait = lv_timer_handler();
         if (s_first && s_pictures_out > 0 && online && now_ms() - started_ms < PICTURES_WAIT_MS) {
             /* The first picture of the page waits for its pictures. */
+        } else if (s_dirty && s_round_done && now_ms() - s_last_down_ms < TOUCH_HOLD_MS &&
+                   now_ms() - s_down_since_ms < TAP_PRINT_HOLD_MS) {
+            /* A finger has just landed. What it changed so far is only the look
+             * of a key held down, and printing that would keep the glass busy
+             * for the half second in which the tap's result arrives: a tap would
+             * print twice. So the print waits for the finger to lift, or for a
+             * touch long enough to be a hold or a drag. */
         } else if (s_dirty && s_round_done) {
             ESP_LOGI(TAG, "drawn in %lld ms", now_ms() - d0);
             print();
