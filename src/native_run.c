@@ -193,7 +193,12 @@ static int s_pictures_out;
 static void on_image_wanted(const char *key, int32_t w, int32_t h, void *ctx)
 {
     (void)ctx;
-    if (native_net_image(key, (int)w, (int)h, s_inks)) s_pictures_out++;
+#if FRAME_BITS == 4
+    const int greys = 16;   /* the panel prints sixteen: a picture is asked for in all of them */
+#else
+    const int greys = s_inks;
+#endif
+    if (native_net_image(key, (int)w, (int)h, greys)) s_pictures_out++;
 }
 
 static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *px)
