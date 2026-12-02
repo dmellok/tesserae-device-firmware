@@ -565,6 +565,8 @@ static uint8_t *s_shown;
 static void shadow_rebuild(const uint8_t *image);
 #endif
 
+bool ssd1677_gray_is_ssd2677(void) { return IS_SSD2677(); }
+
 static void ssd1677_init(void)
 {
 #if EPD_HAVE_EN

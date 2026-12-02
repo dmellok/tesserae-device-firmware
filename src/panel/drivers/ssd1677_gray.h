@@ -27,3 +27,8 @@
 #include "panel/epd_panel.h"
 
 extern const epd_driver_t ssd1677_gray_driver;
+
+/* True once init has found the later Sticky controller, the SSD2677. Its
+ * partial refresh cannot keep or make a grey, so a caller that wants partials
+ * there keeps to black and white (see EPD_SSD2677_PARTIAL in the driver). */
+bool ssd1677_gray_is_ssd2677(void);

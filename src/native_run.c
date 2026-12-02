@@ -35,6 +35,7 @@
 #include "freertos/task.h"
 #include "native_net.h"
 #include "native_scene.h"
+#include "panel/drivers/ssd1677_gray.h"
 #include "tn.h"
 #include "touch_gt911.h"
 
@@ -68,6 +69,9 @@ static const char *TAG = "native";
 static uint8_t *s_luma;   /* UI_W x UI_H, what LVGL draws */
 static uint8_t *s_frame;  /* EPD_BUF_BYTES, what the panel takes */
 static tn_t *s_tn;
+/* The inks the glass prints with: four greys, or black and white alone on a
+ * unit whose partial refresh cannot keep a grey (the SSD2677). */
+static int s_inks = 4;
 
 /* What LVGL changed since the last print, in its own coordinates. */
 static bool s_dirty, s_round_done;
@@ -138,7 +142,7 @@ static void ink_rect(int x1, int y1, int x2, int y2)
             to_frame(x, y, &fx, &fy);
             uint8_t *byte = s_frame + (size_t)fy * (EPD_WIDTH / 4) + fx / 4;
             int shift = 6 - 2 * (fx & 3);
-            const uint8_t was = (uint8_t)((*byte >> shift) & 3), now = tn_ink_level(row[x], 4);
+            const uint8_t was = (uint8_t)((*byte >> shift) & 3), now = s_inks == 4 ? tn_ink_level(row[x], 4) : (uint8_t)(row[x] >= 128 ? 3 : 0);
             *byte = (uint8_t)((*byte & ~(3 << shift)) | (now << shift));
 
             const bool differs = was != now;
@@ -327,7 +331,11 @@ void native_run(void)
     }
 
     tn_host_t host = {.action = on_action};
-    s_tn = tn_create(display, TN_GLASS_INK4, &host);
+    if (ssd1677_gray_is_ssd2677()) {
+        s_inks = 2;
+        ESP_LOGW(TAG, "SSD2677: black and white, so its partial refresh can be used");
+    }
+    s_tn = tn_create(display, s_inks == 4 ? TN_GLASS_INK4 : TN_GLASS_INK2, &host);
     char err[96];
     int64_t t0 = now_ms();
     /* With a server, its scene; without one, the built-in demo. */
