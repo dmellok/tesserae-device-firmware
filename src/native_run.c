@@ -39,14 +39,24 @@
 #include "native_net.h"
 #include "native_scene.h"
 #include "native_store.h"
+#ifdef PANEL_DRIVER_SSD1677_GRAY
 #include "panel/drivers/ssd1677_gray.h"
+#endif
 #include "tn.h"
 #include "rest_config.h"
 #include "touch_gt911.h"
 #include "touch_wakestub.h"
 
-#if !defined(BOARD_HAS_TOUCH) || EPD_BUF_BYTES != (EPD_WIDTH * EPD_HEIGHT) / 4
-#error "NATIVE_UI needs a board with touch and a 2bpp grey frame (the reTerminal Sticky)"
+/* The frame the panel takes: two bits a pixel (the reTerminal Sticky) or four
+ * (the reTerminal E1003). Either way the UI prints the renderer's four inks. */
+#if !defined(BOARD_HAS_TOUCH)
+#error "NATIVE_UI needs a board with touch"
+#elif EPD_BUF_BYTES == (EPD_WIDTH * EPD_HEIGHT) / 4
+#define FRAME_BITS 2
+#elif EPD_BUF_BYTES == (EPD_WIDTH * EPD_HEIGHT) / 2
+#define FRAME_BITS 4
+#else
+#error "NATIVE_UI needs a grey frame of 2 or 4 bits a pixel"
 #endif
 
 #ifndef NATIVE_UI_ROTATE
@@ -55,9 +65,17 @@
 /* Which way the page lies is the scene's to say ("orientation": "portrait"
  * stands it up). NATIVE_UI_ROTATE is the turn of a page lying down; one that
  * stands is the panel's own frame, unturned. */
+#if EPD_WIDTH > EPD_HEIGHT
+/* A panel whose own frame lies down: a page that stands is the one turned. */
+#define TURN_LYING 0
+#define TURN_STANDING 90
+static int s_ui_w = EPD_WIDTH, s_ui_h = EPD_HEIGHT;
+#else
 #define TURN_LYING (NATIVE_UI_ROTATE ? NATIVE_UI_ROTATE : 90)
-static int s_turn = TURN_LYING;
+#define TURN_STANDING 0
 static int s_ui_w = EPD_HEIGHT, s_ui_h = EPD_WIDTH;
+#endif
+static int s_turn = TURN_LYING;
 #define UI_W s_ui_w
 #define UI_H s_ui_h
 
@@ -88,6 +106,7 @@ static int s_x1, s_y1, s_x2, s_y2;
 static bool s_first = true;
 static int s_partials;         /* since the last whole refresh */
 static long s_grey_changed;    /* pixels of grey area the last ink_rect changed */
+static bool s_rect_grey;       /* the last ink_rect had a grey in it, before or now */
 static bool s_greys_owed;      /* a partial cut an area of grey to black and white */
 static int64_t s_last_print_ms;
 
@@ -151,7 +170,7 @@ static bool scene_upright(const char *json)
 /* Turn the glass for a scene. True when that changed anything. */
 static bool turn_for(const char *json)
 {
-    const int turn = scene_upright(json) ? 0 : TURN_LYING;
+    const int turn = scene_upright(json) ? TURN_STANDING : TURN_LYING;
     if (turn == s_turn && s_ui_w) return false;
     s_turn = turn;
     s_ui_w = turn == 0 ? EPD_WIDTH : EPD_HEIGHT;
@@ -161,7 +180,7 @@ static bool turn_for(const char *json)
         lv_display_set_resolution(s_display, UI_W, UI_H);
         lv_display_set_buffers(s_display, s_luma, NULL, (uint32_t)UI_W * UI_H, LV_DISPLAY_RENDER_MODE_DIRECT);
     }
-    ESP_LOGI(TAG, "the page %s: %dx%d", turn == 0 ? "stands" : "lies down", UI_W, UI_H);
+    ESP_LOGI(TAG, "the page %s: %dx%d", turn == TURN_STANDING ? "stands" : "lies down", UI_W, UI_H);
     return true;
 }
 
@@ -194,10 +213,12 @@ static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *px)
 }
 
 /* The changed rectangle, as inks, into the panel's frame: 2 bits a pixel, four
- * pixels a byte with the first highest, 0 black to 3 white. */
+ * pixels a byte with the first highest, 0 black to 3 white; or 4 bits a pixel,
+ * two a byte, the four inks as 0, 5, 10 and 15 of its sixteen greys. */
 static void ink_rect(int x1, int y1, int x2, int y2)
 {
     long grey = 0;
+    bool any_grey = false;
     for (int y = y1; y <= y2; y++) {
         const uint8_t *row = s_luma + (size_t)y * UI_W;
         /* How many pixels in a row had this grey, before and now: a run is an
@@ -207,10 +228,19 @@ static void ink_rect(int x1, int y1, int x2, int y2)
         for (int x = x1; x <= x2; x++) {
             int fx, fy;
             to_frame(x, y, &fx, &fy);
+            const uint8_t now = s_inks == 4 ? tn_ink_level(row[x], 4) : (uint8_t)(row[x] >= 128 ? 3 : 0);
+#if FRAME_BITS == 2
             uint8_t *byte = s_frame + (size_t)fy * (EPD_WIDTH / 4) + fx / 4;
             int shift = 6 - 2 * (fx & 3);
-            const uint8_t was = (uint8_t)((*byte >> shift) & 3), now = s_inks == 4 ? tn_ink_level(row[x], 4) : (uint8_t)(row[x] >= 128 ? 3 : 0);
+            const uint8_t was = (uint8_t)((*byte >> shift) & 3);
             *byte = (uint8_t)((*byte & ~(3 << shift)) | (now << shift));
+#else
+            uint8_t *byte = s_frame + (size_t)fy * (EPD_WIDTH / 2) + fx / 2;
+            int shift = (fx & 1) ? 0 : 4;
+            const uint8_t was = (uint8_t)(((*byte >> shift) & 15) / 5);
+            *byte = (uint8_t)((*byte & ~(15 << shift)) | ((now * 5) << shift));
+#endif
+            any_grey |= now == 1 || now == 2 || was == 1 || was == 2;
 
             const bool differs = was != now;
             if (now == last_new) { run_new++; changed_new += differs; } else { run_new = 1; changed_new = differs; last_new = now; }
@@ -220,6 +250,7 @@ static void ink_rect(int x1, int y1, int x2, int y2)
         }
     }
     s_grey_changed = grey;
+    s_rect_grey = any_grey;
 }
 
 static void print_whole(const char *why)
@@ -241,7 +272,9 @@ static void print(void)
 
     if (s_first && s_woke && esp_rom_crc32_le(0, s_frame, EPD_BUF_BYTES) == s_kept_frame_crc) {
         /* The glass shows exactly this, from before the sleep. */
+#ifdef PANEL_DRIVER_SSD1677_GRAY
         ssd1677_gray_adopt(s_frame);
+#endif
         s_first = false;
         s_time_held = false;
         ESP_LOGI(TAG, "the glass already shows this page: nothing printed");
@@ -263,7 +296,14 @@ static void print(void)
         int fx = ax < bx ? ax : bx, fy = ay < by ? ay : by;
         int fw = (ax < bx ? bx - ax : ax - bx) + 1, fh = (ay < by ? by - ay : ay - by) + 1;
         t0 = now_ms();
+#ifdef PANEL_DRIVER_IT8951_GRAY
+        /* This controller has a waveform for each: its quick one for black and
+         * white alone, and one that keeps greys for a rectangle that has any. */
+        epd_display_partial_mode(s_frame, fx, fy, fw, fh, s_rect_grey ? EPD_RF_GRAY : EPD_RF_A2);
+        s_grey_changed = 0;
+#else
         epd_display_partial_mode(s_frame, fx, fy, fw, fh, EPD_RF_DU);
+#endif
         s_partials++;
 #if !(defined(SSD1677_FAST_PARTIAL) && SSD1677_FAST_PARTIAL)
         /* The fast partial makes greys itself; the panel's own cuts them. */
@@ -503,10 +543,12 @@ void native_run(int woke_key)
     }
 
     tn_host_t host = {.action = on_action, .local_time = local_time, .image_wanted = on_image_wanted};
+#ifdef PANEL_DRIVER_SSD1677_GRAY
     if (ssd1677_gray_is_ssd2677()) {
         s_inks = 2;
         ESP_LOGW(TAG, "SSD2677: black and white, so its partial refresh can be used");
     }
+#endif
     s_tn = tn_create(display, s_inks == 4 ? TN_GLASS_INK4 : TN_GLASS_INK2, &host);
     char err[96];
     int64_t t0 = now_ms();
