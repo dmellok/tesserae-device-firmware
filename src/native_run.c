@@ -234,6 +234,34 @@ static void ink_rect(int x1, int y1, int x2, int y2)
 {
     long grey = 0;
     bool any_grey = false;
+#if FRAME_BITS == 4 && defined(PANEL_DRIVER_IT8951_GRAY)
+    if (s_turn == 0) {
+        /* The page lies as the frame does: whole bytes, two pixels at a time,
+         * with none of the turning. A page turn is the whole glass, and this
+         * is most of what it waits for. */
+        static const uint8_t BAYER[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+        x1 &= ~1;
+        x2 |= 1;
+        for (int y = y1; y <= y2; y++) {
+            const uint8_t *row = s_luma + (size_t)y * UI_W;
+            uint8_t *fb = s_frame + (size_t)y * (EPD_WIDTH / 2) + x1 / 2, *bw = s_bw + (size_t)y * (EPD_WIDTH / 2) + x1 / 2;
+            const uint8_t *th = BAYER[y & 3];
+            for (int x = x1; x <= x2; x += 2, fb++, bw++) {
+                const int a = row[x] * 15, b = row[x + 1] * 15;
+                const uint8_t na = (uint8_t)(a / 255 + ((a % 255) * 16 > (th[x & 3] * 2 + 1) * 255 / 2));
+                const uint8_t nb = (uint8_t)(b / 255 + ((b % 255) * 16 > (th[(x + 1) & 3] * 2 + 1) * 255 / 2));
+                const uint8_t now = (uint8_t)(na << 4 | nb), was = *fb;
+                *fb = now;
+                *bw = (uint8_t)((row[x] >= 128 ? 0xF0 : 0) | (row[x + 1] >= 128 ? 0x0F : 0));
+                /* A grey, before or now: a nibble that is neither 0 nor 15. */
+                any_grey |= (now != 0x00 && now != 0xFF && now != 0x0F && now != 0xF0) || (was != 0x00 && was != 0xFF && was != 0x0F && was != 0xF0);
+            }
+        }
+        s_grey_changed = 0;
+        s_rect_grey = any_grey;
+        return;
+    }
+#endif
     for (int y = y1; y <= y2; y++) {
         const uint8_t *row = s_luma + (size_t)y * UI_W;
         /* How many pixels in a row had this grey, before and now: a run is an
@@ -311,6 +339,11 @@ static void print(void)
 
     long area = (long)(x2 - x1 + 1) * (y2 - y1 + 1);
     bool large = area * 2 > (long)UI_W * UI_H;
+#ifdef PANEL_DRIVER_IT8951_GRAY
+    /* On this controller a whole refresh is seconds and its quick waveform is
+     * not: a page turn goes the quick way too, and its greys follow. */
+    large = false;
+#endif
     if (s_first || large || !epd_supports_partial() || !epd_partial_is_rect_safe(EPD_RF_DU)) {
         print_whole(s_first ? "first picture" : large ? "most of the glass changed" : "no partial now");
         s_first = false;
@@ -346,7 +379,7 @@ static void print(void)
         if (s_grey_changed >= GREY_AREA) s_greys_owed = true;
 #endif
         ESP_LOGI(TAG, "partial %dx%d at %d,%d: ink %lld ms, panel %lld ms, %ld px of grey area changed%s", fw, fh, fx,
-                 fy, inked, now_ms() - t0, s_grey_changed, s_greys_owed ? " (whole refresh owed)" : "");
+                 fy, inked, now_ms() - t0, s_grey_changed, s_greys_owed ? " (greys owed)" : "");
     }
     s_last_print_ms = now_ms();
 }
