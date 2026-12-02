@@ -94,6 +94,15 @@ static const char *TAG = "native";
 
 static uint8_t *s_luma;   /* UI_W x UI_H, what LVGL draws */
 static uint8_t *s_frame;  /* EPD_BUF_BYTES, what the panel takes */
+#ifdef PANEL_DRIVER_IT8951_GRAY
+/* The same picture in black and white alone. This controller's quick waveform
+ * takes only those two, and its grey one is slow: so a change that has greys
+ * in it is first printed from here, at once, and its greys follow when the
+ * glass has come to rest. A tap is answered in the quick one's time. */
+static uint8_t *s_bw;
+static int s_owed_x1, s_owed_y1, s_owed_x2, s_owed_y2;   /* in the frame: where greys are owed */
+#define GREYS_AFTER_MS 700
+#endif
 static tn_t *s_tn;
 /* The inks the glass prints with: four greys, or black and white alone on a
  * unit whose partial refresh cannot keep a grey (the SSD2677). */
@@ -247,6 +256,10 @@ static void ink_rect(int x1, int y1, int x2, int y2)
             int shift = (fx & 1) ? 0 : 4;
             const uint8_t was16 = (uint8_t)((*byte >> shift) & 15), now16 = tn_ink_dither(row[x], 16, x, y);
             *byte = (uint8_t)((*byte & ~(15 << shift)) | (now16 << shift));
+#ifdef PANEL_DRIVER_IT8951_GRAY
+            uint8_t *bw = s_bw + (size_t)fy * (EPD_WIDTH / 2) + fx / 2;
+            *bw = (uint8_t)((*bw & ~(15 << shift)) | ((row[x] >= 128 ? 15 : 0) << shift));
+#endif
             const uint8_t was = (uint8_t)(was16 / 5), now = (uint8_t)(now16 / 5);
             any_grey |= (now16 != 0 && now16 != 15) || (was16 != 0 && was16 != 15);
 #endif
@@ -309,10 +322,20 @@ static void print(void)
         int fw = (ax < bx ? bx - ax : ax - bx) + 1, fh = (ay < by ? by - ay : ay - by) + 1;
         t0 = now_ms();
 #ifdef PANEL_DRIVER_IT8951_GRAY
-        /* This controller has a waveform for each: its quick one for black and
-         * white alone, and one that keeps greys for a rectangle that has any. */
-        epd_display_partial_mode(s_frame, fx, fy, fw, fh, s_rect_grey ? EPD_RF_GRAY : EPD_RF_A2);
+        /* The quick waveform now, from the black and white picture; where
+         * there were greys they are owed, and follow when the glass rests. */
+        epd_display_partial_mode(s_rect_grey ? s_bw : s_frame, fx, fy, fw, fh, EPD_RF_A2);
         s_grey_changed = 0;
+        if (s_rect_grey) {
+            if (!s_greys_owed) { s_owed_x1 = fx; s_owed_y1 = fy; s_owed_x2 = fx + fw - 1; s_owed_y2 = fy + fh - 1; }
+            else {
+                if (fx < s_owed_x1) s_owed_x1 = fx;
+                if (fy < s_owed_y1) s_owed_y1 = fy;
+                if (fx + fw - 1 > s_owed_x2) s_owed_x2 = fx + fw - 1;
+                if (fy + fh - 1 > s_owed_y2) s_owed_y2 = fy + fh - 1;
+            }
+            s_greys_owed = true;
+        }
 #else
         epd_display_partial_mode(s_frame, fx, fy, fw, fh, EPD_RF_DU);
 #endif
@@ -533,6 +556,14 @@ void native_run(int woke_key)
     }
     memset(s_luma, 0xFF, (size_t)UI_W * UI_H);
     memset(s_frame, 0xFF, EPD_BUF_BYTES);
+#ifdef PANEL_DRIVER_IT8951_GRAY
+    s_bw = heap_caps_malloc(EPD_BUF_BYTES, TESSERAE_FB_CAPS);
+    if (!s_bw) {
+        ESP_LOGE(TAG, "no memory for the picture");
+        while (1) vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    memset(s_bw, 0xFF, EPD_BUF_BYTES);
+#endif
 
     ESP_ERROR_CHECK(epd_port_init());
     epd_init();
@@ -605,9 +636,20 @@ void native_run(int woke_key)
         } else if (s_dirty && s_round_done) {
             ESP_LOGI(TAG, "drawn in %lld ms", now_ms() - d0);
             print();
+#ifdef PANEL_DRIVER_IT8951_GRAY
+        } else if (s_greys_owed && now_ms() - s_last_print_ms > GREYS_AFTER_MS && now_ms() - s_last_down_ms > GREYS_AFTER_MS) {
+            /* The glass is at rest and no finger is on it: the greys of what
+             * was printed quickly, in the waveform that keeps them. */
+            int64_t g0 = now_ms();
+            epd_display_partial_mode(s_frame, s_owed_x1, s_owed_y1, s_owed_x2 - s_owed_x1 + 1, s_owed_y2 - s_owed_y1 + 1, EPD_RF_GRAY);
+            s_greys_owed = false;
+            ESP_LOGI(TAG, "greys of %dx%d in %lld ms", s_owed_x2 - s_owed_x1 + 1, s_owed_y2 - s_owed_y1 + 1, now_ms() - g0);
+            s_last_print_ms = now_ms();
+#else
         } else if (s_greys_owed && now_ms() - s_last_print_ms > SETTLE_MS) {
             print_whole("greys owed, and the glass came to rest");
             s_last_print_ms = now_ms();
+#endif
         } else if (s_partials >= CLEAN_AFTER && now_ms() - s_last_print_ms > SETTLE_MS) {
             print_whole("many partials");
             s_last_print_ms = now_ms();
@@ -630,7 +672,7 @@ void native_run(int woke_key)
          * for one that does not answer; and after a touch, not before the time
          * the server gives a finger to come back (touch_linger_s). */
         const rest_config_t *c = rest_config_get();
-        if (!c->always_on && !s_first && !s_dirty && now_ms() - s_last_print_ms > 1200) {
+        if (!c->always_on && !s_first && !s_dirty && !s_greys_owed && now_ms() - s_last_print_ms > 1200) {
             const int64_t linger_ms = 1000LL * (c->touch_linger_s > 0 ? c->touch_linger_s : LINGER_DEFAULT_S);
             const bool heard = online ? native_net_settled() : true;
             const bool waited = now_ms() - started_ms > SETTLE_WAIT_MS;
