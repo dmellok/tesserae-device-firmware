@@ -46,6 +46,7 @@
 #include "rest_config.h"
 #include "touch_gt911.h"
 #include "touch_wakestub.h"
+#include "sy6974.h"
 
 /* The frame the panel takes: two bits a pixel (the reTerminal Sticky) or four
  * (the reTerminal E1003). Either way the UI prints the renderer's four inks. */
@@ -539,6 +540,25 @@ static void go_to_sleep(const char *why)
     native_deep_sleep();
 }
 
+/* True while something is on the USB port, on a board whose charger says so.
+ * A panel on its charger has no reason to sleep, and one that does is slow to
+ * a finger: a deep sleep's wake is a whole start, seconds of it on a large
+ * panel. Asked of the charger every few seconds, on the UI task with the touch
+ * controller whose bus it shares. */
+static bool on_external_power(void)
+{
+    static int64_t asked_ms = -100000;
+    static bool powered;
+    if (now_ms() - asked_ms > 5000) {
+        sy6974_status_t st;
+        const bool was = powered;
+        powered = sy6974_read(&st) && st.vbus_present;
+        if (powered != was) ESP_LOGI(TAG, "%s", powered ? "on external power: staying awake" : "on battery: sleeping when idle");
+        asked_ms = now_ms();
+    }
+    return powered;
+}
+
 void native_run(int woke_key)
 {
     s_woke = s_kept_magic == KEPT_MAGIC && esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_UNDEFINED;
@@ -672,7 +692,7 @@ void native_run(int woke_key)
          * for one that does not answer; and after a touch, not before the time
          * the server gives a finger to come back (touch_linger_s). */
         const rest_config_t *c = rest_config_get();
-        if (!c->always_on && !s_first && !s_dirty && !s_greys_owed && now_ms() - s_last_print_ms > 1200) {
+        if (!c->always_on && !s_first && !s_dirty && !s_greys_owed && now_ms() - s_last_print_ms > 1200 && !on_external_power()) {
             const int64_t linger_ms = 1000LL * (c->touch_linger_s > 0 ? c->touch_linger_s : LINGER_DEFAULT_S);
             const bool heard = online ? native_net_settled() : true;
             const bool waited = now_ms() - started_ms > SETTLE_WAIT_MS;
