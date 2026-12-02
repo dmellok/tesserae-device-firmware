@@ -1218,6 +1218,35 @@ static bootstrap_res_t rest_bootstrap(uint16_t pw, uint16_t ph, const char *mac,
     return res;
 }
 
+#ifdef NATIVE_UI
+/* The native UI's own first-boot onboarding: with a server but no token yet,
+ * get one (a stored pairing code, or the admin's Register) before the UI
+ * starts, trying again until it comes. A device without a server or without
+ * Wi-Fi goes on to the built-in scene. */
+static void native_bootstrap(void)
+{
+    if (!rest_config_has_server() || rest_config_get()->device_token[0] != '\0' || !wifi_creds_present())
+        return;
+    char mac[18];
+    rest_config_mac(mac, sizeof mac);
+    for (;;) {
+        char ip[20];
+        if (!wifi_manager_get_sta_ip(ip, sizeof ip) && wifi_sta_connect_stored() != ESP_OK) {
+            ESP_LOGW(TAG, "native: no Wi-Fi yet; trying again");
+            vTaskDelay(pdMS_TO_TICKS(5000));
+            continue;
+        }
+        bool dirty = false;
+        char note[80] = {0};
+        bootstrap_res_t res = rest_bootstrap(EPD_WIDTH, EPD_HEIGHT, mac, &dirty, note, sizeof note);
+        if (dirty || res == BOOTSTRAP_OK) rest_config_save();
+        if (res == BOOTSTRAP_OK) return;
+        ESP_LOGW(TAG, "native: no token yet (%s); trying again", note);
+        vTaskDelay(pdMS_TO_TICKS(10000));
+    }
+}
+#endif
+
 #if TESSERAE_GRAY_STREAM
 /* ---------- streamed grey (dual-depth boards with no PSRAM) ----------
  *
@@ -2672,12 +2701,6 @@ void app_main(void)
     battery_debug_sweep();   /* never returns */
 #endif
 
-#ifdef NATIVE_UI
-    /* Native-UI bring-up: the on-device renderer draws a built-in scene, taps
-     * and all. No networking. See native_run.h. */
-    native_run();   /* never returns */
-#endif
-
 #ifdef EPD_SELFTEST
     /* Panel-driver bring-up: no WiFi, no MQTT. Init the active panel and paint
      * the 6 colour bars, then sleep and halt. Use this to validate a new/ported
@@ -3508,12 +3531,22 @@ void app_main(void)
      * connect used to overlap with the splash, once per cold boot. Settings
      * mode skips it as before: the user is waiting on the editor. */
     bool splash_shown = false;
+#ifndef NATIVE_UI   /* the native UI paints its own first picture */
     if (!settings_mode) {
         splash_shown = maybe_show_splash(reset_reason, wifi_creds_present());
     }
+#endif
 
     ESP_ERROR_CHECK(wifi_manager_init());
     rest_config_load();
+#ifdef NATIVE_UI
+    /* The on-device renderer instead of fetched frames: it draws the scene its
+     * server sends, taps and all, and never sleeps. See native_run.h. */
+    if (!maintenance_requested && !settings_mode) {
+        native_bootstrap();
+        native_run();   /* never returns */
+    }
+#endif
     if (splash_shown) forget_etags_after_splash();
 
     if (maintenance_requested) {

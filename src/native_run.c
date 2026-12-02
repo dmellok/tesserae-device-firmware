@@ -20,6 +20,7 @@
  */
 #include "native_run.h"
 
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -32,6 +33,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "native_net.h"
 #include "native_scene.h"
 #include "tn.h"
 #include "touch_gt911.h"
@@ -215,6 +217,33 @@ static void on_action(const char *id, const char *value, void *ctx)
     (void)ctx;
     ESP_LOGI(TAG, "action %s %s", id, value);
     buzzer_feedback();
+    native_net_action(id, value);
+}
+
+/* What stands on the glass until the server's scene arrives. */
+static const char WAITING_SCENE_JSON[] =
+    "{\"scene\":0,\"pages\":[{\"root\":{\"type\":\"col\",\"children\":["
+    "{\"type\":\"card\",\"grow\":1,\"children\":["
+    "{\"type\":\"text\",\"style\":\"title\",\"text\":\"Tesserae\"},"
+    "{\"type\":\"text\",\"muted\":true,\"text\":\"Connecting to the server\"}]}]}}]}";
+
+/* What the connection brought, taken on the UI task: the renderer is called
+ * from here alone. */
+static void take_messages(QueueHandle_t queue)
+{
+    native_msg_t msg;
+    while (xQueueReceive(queue, &msg, 0) == pdTRUE) {
+        if (msg.kind == NATIVE_MSG_SCENE) {
+            char err[96];
+            int64_t t0 = now_ms();
+            if (tn_load(s_tn, msg.a, err, sizeof err)) ESP_LOGI(TAG, "scene from the server built in %lld ms", now_ms() - t0);
+            else ESP_LOGW(TAG, "scene from the server refused: %s", err);
+        } else if (msg.kind == NATIVE_MSG_VALUE) {
+            if (!tn_set(s_tn, msg.a, msg.b)) ESP_LOGW(TAG, "value %s is not JSON", msg.a);
+        }
+        free(msg.a);
+        free(msg.b);
+    }
 }
 
 #if defined(BOARD_BTN_LEFT_PIN) && defined(BOARD_BTN_RIGHT_PIN)
@@ -269,7 +298,7 @@ static void demo_values(void)
 
 void native_run(void)
 {
-    ESP_LOGW(TAG, "NATIVE_UI: %dx%d, turned %d (no networking)", UI_W, UI_H, NATIVE_UI_ROTATE);
+    ESP_LOGW(TAG, "NATIVE_UI: %dx%d, turned %d", UI_W, UI_H, NATIVE_UI_ROTATE);
     s_luma = heap_caps_malloc((size_t)UI_W * UI_H, TESSERAE_FB_CAPS);
     s_frame = heap_caps_malloc(EPD_BUF_BYTES, TESSERAE_FB_CAPS);
     if (!s_luma || !s_frame) {
@@ -301,7 +330,9 @@ void native_run(void)
     s_tn = tn_create(display, TN_GLASS_INK4, &host);
     char err[96];
     int64_t t0 = now_ms();
-    if (!s_tn || !tn_load(s_tn, NATIVE_SCENE_JSON, err, sizeof err)) {
+    /* With a server, its scene; without one, the built-in demo. */
+    const bool online = native_net_configured();
+    if (!s_tn || !tn_load(s_tn, online ? WAITING_SCENE_JSON : NATIVE_SCENE_JSON, err, sizeof err)) {
         ESP_LOGE(TAG, "scene: %s", s_tn ? err : "no memory");
         while (1) vTaskDelay(pdMS_TO_TICKS(1000));
     }
@@ -309,7 +340,12 @@ void native_run(void)
              (unsigned)esp_get_free_heap_size(),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 
+    QueueHandle_t from_net = xQueueCreate(32, sizeof(native_msg_t));
+    if (online && from_net) native_net_start(from_net);
+    else ESP_LOGW(TAG, "no server or token: the built-in scene stays");
+
     for (;;) {
+        if (from_net) take_messages(from_net);
         int64_t d0 = now_ms();
         uint32_t wait = lv_timer_handler();
         if (s_dirty && s_round_done) {
