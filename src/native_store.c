@@ -20,6 +20,8 @@ static const esp_partition_t *partition(void)
     return esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "scene");
 }
 
+bool native_store_available(void) { return partition() != NULL; }
+
 uint32_t native_store_crc(const char *json, size_t len) { return esp_rom_crc32_le(0, (const uint8_t *)json, len); }
 
 char *native_store_load(uint32_t *crc)

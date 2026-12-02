@@ -20,3 +20,7 @@ char *native_store_load(uint32_t *crc);
 bool native_store_save(const char *json, size_t len);
 
 uint32_t native_store_crc(const char *json, size_t len);
+
+/* True when this device's flash has the partition a scene is kept in. Said on
+ * the heartbeat, so the server can tell the owner of a device that has not. */
+bool native_store_available(void);

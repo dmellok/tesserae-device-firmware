@@ -48,6 +48,9 @@
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
+#ifdef NATIVE_UI
+#include "native_store.h"
+#endif
 #include "esp_system.h"
 #include "freertos/task.h"
 #include "freertos/FreeRTOS.h"
@@ -1245,8 +1248,10 @@ rest_status_t rest_post_status(int rssi, const char *ip,
     add_deck_capability(o);
     add_frame_cache_capability(o);
 #ifdef NATIVE_UI
-    /* This build can draw its own screen: the scene format it reads. */
+    /* This build can draw its own screen: the scene format it reads, and
+     * whether this device can keep a scene over a restart (native_store.h). */
     cJSON_AddNumberToObject(o, "native", 0);
+    cJSON_AddBoolToObject(o, "native_store", native_store_available());
 #endif
 #if BOARD_OVERLAY_PARTIAL
     add_overlay_capability(o);
