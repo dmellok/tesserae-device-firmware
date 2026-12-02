@@ -32,3 +32,9 @@ extern const epd_driver_t ssd1677_gray_driver;
  * partial refresh cannot keep or make a grey, so a caller that wants partials
  * there keeps to black and white (see EPD_SSD2677_PARTIAL in the driver). */
 bool ssd1677_gray_is_ssd2677(void);
+
+/* Tell the driver the glass already shows `image` (a full frame), without
+ * painting it: after the MCU's deep sleep the picture is still on the glass
+ * but the driver has forgotten it, and would answer the next partial with a
+ * whole repaint. The caller must know the frame is the one last painted. */
+void ssd1677_gray_adopt(const uint8_t *image);

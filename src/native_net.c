@@ -12,6 +12,8 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/task.h"
+#include "native_run.h"
+#include "native_store.h"
 #include "rest_config.h"
 #include "wifi_manager.h"
 
@@ -20,12 +22,15 @@ static const char *TAG = "native_net";
 #define LINE_MAX_BYTES (16 * 1024)   /* one line of the stream: a list or a history fits */
 #define SCENE_MAX_BYTES (256 * 1024)
 #define SILENCE_MS 60000             /* keepalives come every 15 s */
+#define BEAT_EVERY_MS 60000          /* the heartbeat while awake */
 #define RETRY_MIN_MS 1000
 #define RETRY_MAX_MS 30000
 
 typedef struct { char id[48]; char value[160]; } action_t;
 
 static QueueHandle_t s_to_ui, s_actions;
+static uint32_t s_scene_crc;          /* of the scene the UI has */
+static volatile bool s_beat_done, s_ready, s_posting;
 
 static esp_http_client_handle_t s_stream;
 static int64_t s_last_rx_ms;
@@ -60,12 +65,31 @@ static esp_http_client_handle_t client(const char *what, esp_http_client_method_
     return cli;
 }
 
-static void to_ui(native_msg_kind_t kind, char *a, char *b)
+static void to_ui_n(native_msg_kind_t kind, char *a, char *b, int32_t n)
 {
-    native_msg_t msg = {.kind = kind, .a = a, .b = b};
+    native_msg_t msg = {.kind = kind, .a = a, .b = b, .n = n};
     if (xQueueSend(s_to_ui, &msg, pdMS_TO_TICKS(2000)) != pdTRUE) {
         free(a);
         free(b);
+    }
+}
+
+static void to_ui(native_msg_kind_t kind, char *a, char *b) { to_ui_n(kind, a, b, 0); }
+
+/* The heartbeat. The server answers with its local time of day beside the unix
+ * time, and their difference is the offset the clock on the glass needs. */
+static void beat(void)
+{
+    native_beat_t b;
+    if (!native_beat(&b)) return;
+    s_beat_done = true;
+    if (b.server_time && b.local_hh >= 0 && b.local_mm >= 0) {
+        int32_t utc = (int32_t)(b.server_time % 86400) / 60 * 60;
+        int32_t off = b.local_hh * 3600 + b.local_mm * 60 - utc;
+        if (off > 14 * 3600) off -= 86400;
+        if (off < -12 * 3600) off += 86400;
+        off = (off + (off >= 0 ? 450 : -450)) / 900 * 900;   /* zones are whole quarter hours */
+        to_ui_n(NATIVE_MSG_CLOCK, NULL, NULL, off);
     }
 }
 
@@ -102,8 +126,17 @@ static bool fetch_scene(void)
     esp_http_client_close(cli);
     esp_http_client_cleanup(cli);
     if (ok) {
-        ESP_LOGI(TAG, "scene: %u bytes", (unsigned)strlen(body));
-        to_ui(NATIVE_MSG_SCENE, body, NULL);
+        const size_t len = strlen(body);
+        const uint32_t crc = native_store_crc(body, len);
+        if (crc == s_scene_crc) {
+            ESP_LOGI(TAG, "scene: unchanged");
+            free(body);
+        } else {
+            ESP_LOGI(TAG, "scene: %u bytes, new", (unsigned)len);
+            s_scene_crc = crc;
+            native_store_save(body, len);
+            to_ui(NATIVE_MSG_SCENE, body, NULL);
+        }
     } else {
         free(body);
     }
@@ -116,6 +149,7 @@ static void post_action(const action_t *a)
     int len = snprintf(body, sizeof body, "{\"id\":\"%s\",\"value\":%s}", a->id, a->value);
     esp_http_client_handle_t cli = client("action", HTTP_METHOD_POST, 5000);
     if (!cli) return;
+    s_posting = true;
     esp_http_client_set_header(cli, "Content-Type", "application/json");
     esp_http_client_set_post_field(cli, body, len);
     int64_t t0 = now_ms();
@@ -123,6 +157,7 @@ static void post_action(const action_t *a)
     ESP_LOGI(TAG, "action %s %s: %s, http %d in %lld ms", a->id, a->value, esp_err_to_name(err),
              esp_http_client_get_status_code(cli), now_ms() - t0);
     esp_http_client_cleanup(cli);
+    s_posting = false;
 }
 
 static void stream_close(void)
@@ -134,6 +169,7 @@ static void stream_close(void)
     }
     s_line_len = s_data_len = 0;
     s_event[0] = '\0';
+    s_ready = false;
 }
 
 static bool stream_open(void)
@@ -161,7 +197,9 @@ static bool stream_open(void)
 static bool dispatch(void)
 {
     bool scene_stands = true;
-    if (strcmp(s_event, "scene") == 0) {
+    if (strcmp(s_event, "ready") == 0) {
+        s_ready = true;
+    } else if (strcmp(s_event, "scene") == 0) {
         scene_stands = false;
     } else if (strcmp(s_event, "value") == 0 && s_data_len > 0) {
         cJSON *doc = cJSON_Parse(s_data);
@@ -233,6 +271,7 @@ static void net_task(void *arg)
     (void)arg;
     bool have_scene = false;
     int retry_ms = RETRY_MIN_MS;
+    int64_t next_beat_ms = 0;
     for (;;) {
         char ip[20];
         if (!wifi_manager_get_sta_ip(ip, sizeof ip)) {
@@ -242,6 +281,10 @@ static void net_task(void *arg)
                 vTaskDelay(pdMS_TO_TICKS(5000));
                 continue;
             }
+        }
+        if (now_ms() >= next_beat_ms) {
+            beat();
+            next_beat_ms = now_ms() + BEAT_EVERY_MS;
         }
         bool ok = true;
         if (!have_scene) ok = have_scene = fetch_scene();
@@ -271,9 +314,15 @@ void native_net_action(const char *id, const char *value_json)
     xQueueSend(s_actions, &a, 0);
 }
 
-void native_net_start(QueueHandle_t to_ui_queue)
+bool native_net_settled(void)
+{
+    return s_beat_done && s_ready && !s_posting && s_actions && uxQueueMessagesWaiting(s_actions) == 0;
+}
+
+void native_net_start(QueueHandle_t to_ui_queue, uint32_t scene_crc)
 {
     s_to_ui = to_ui_queue;
+    s_scene_crc = scene_crc;
     s_actions = xQueueCreate(8, sizeof(action_t));
     s_line = heap_caps_malloc(LINE_MAX_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_data = heap_caps_malloc(LINE_MAX_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -282,5 +331,5 @@ void native_net_start(QueueHandle_t to_ui_queue)
         return;
     }
     s_data[0] = '\0';
-    xTaskCreate(net_task, "native_net", 12 * 1024, NULL, 5, NULL);
+    xTaskCreate(net_task, "native_net", 16 * 1024, NULL, 5, NULL);   /* a firmware update runs on it */
 }

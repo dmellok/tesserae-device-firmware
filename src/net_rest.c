@@ -48,6 +48,9 @@
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
+#include "esp_system.h"
+#include "freertos/task.h"
+#include "freertos/FreeRTOS.h"
 
 static const char *TAG = "rest";
 
@@ -1241,6 +1244,10 @@ rest_status_t rest_post_status(int rssi, const char *ip,
     add_gamut_capability(o);
     add_deck_capability(o);
     add_frame_cache_capability(o);
+#ifdef NATIVE_UI
+    /* This build can draw its own screen: the scene format it reads. */
+    cJSON_AddNumberToObject(o, "native", 0);
+#endif
 #if BOARD_OVERLAY_PARTIAL
     add_overlay_capability(o);
 #if BOARD_HAS_TOUCH
@@ -1336,6 +1343,23 @@ rest_status_t rest_post_status(int rssi, const char *ip,
             rest_config_set_always_on(ao_v != 0);
             rest_config_save();
         }
+#ifdef NATIVE_UI
+        /* "native" picks between the two ways this build can run: drawing its
+         * own screen, or fetching frames like every other build. They are two
+         * paths from boot, so a change restarts the device into the other. */
+        cJSON *nv = cJSON_GetObjectItemCaseSensitive(cfg, "native");
+        int nv_v = -1;
+        if (cJSON_IsBool(nv))        nv_v = cJSON_IsTrue(nv) ? 1 : 0;
+        else if (cJSON_IsNumber(nv)) nv_v = nv->valueint ? 1 : 0;
+        if (nv_v >= 0 && (nv_v != 0) != c->native_ui) {
+            rest_config_set_native_ui(nv_v != 0);
+            rest_config_save();
+            ESP_LOGW(TAG, "server config: native screen %s; restarting into it",
+                     nv_v ? "on" : "off");
+            vTaskDelay(pdMS_TO_TICKS(200));
+            esp_restart();
+        }
+#endif
         /* awake_poll_s rides the same config block. It is the poll cadence
          * WHILE awake and has nothing to do with sleep_interval_s, which keeps
          * its meaning as the deep-sleep cadence and stays the value we fall

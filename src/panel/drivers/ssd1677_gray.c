@@ -538,6 +538,13 @@ static bool     s_partial_since_full;  /* a partial ran: temp + border dirty */
  * Anything that resets the controller or writes grey planes clears it. */
 static bool     s_ram_mono;
 static struct { int cx0, cx1, cy0, cy1; } s_ram_win;   /* cx1, cy1 exclusive */
+/* Opt-in (-DSSD1677_PARTIAL_KEEP_RAM=1): measured on a unit to save about
+ * 200 ms a partial and to leave the rest of the glass alone, but only where
+ * the panel stays up between partials; the frame firmware sleeps it after
+ * each, and has not been run with this on. */
+#ifndef SSD1677_PARTIAL_KEEP_RAM
+#define SSD1677_PARTIAL_KEEP_RAM 0
+#endif
 /* The fast partial (SSD1677_FAST_PARTIAL, below the two-tone one) loads a
  * waveform of its own into the controller's registers and leaves drive codes,
  * not a picture, in its RAM. s_ram_codes: both planes are zero everywhere but
@@ -566,6 +573,26 @@ static void shadow_rebuild(const uint8_t *image);
 #endif
 
 bool ssd1677_gray_is_ssd2677(void) { return IS_SSD2677(); }
+
+#ifndef EPD_MONO
+static void shadow_rebuild(const uint8_t *image);
+#if EPD_HAVE_SSD2677
+static void s26_shadow_rebuild(const uint8_t *image);
+#endif
+/* See ssd1677_gray.h. The controller's RAM is taken as unknown, so the first
+ * partial writes all of it. */
+void ssd1677_gray_adopt(const uint8_t *image)
+{
+#if EPD_HAVE_SSD2677
+    if (IS_SSD2677()) { s26_shadow_rebuild(image); return; }
+#endif
+    shadow_rebuild(image);
+    s_ram_mono = false;
+    s_ram_codes = false;
+}
+#else
+void ssd1677_gray_adopt(const uint8_t *image) { (void)image; }
+#endif
 
 static void ssd1677_init(void)
 {
@@ -1370,7 +1397,7 @@ static void ssd1677_partial_two_tone(const uint8_t *image, int x, int y, int w, 
     int64_t t0 = esp_timer_get_time();
     bus_hold();
 
-    if (s_ram_mono) {
+    if (SSD1677_PARTIAL_KEEP_RAM && s_ram_mono) {
         /* The RAM is as the last partial left it (see s_ram_mono): only that
          * partial's window of 0x26 is behind, so only it is written. This is
          * the common case while the panel stays up between partials, and it

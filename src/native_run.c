@@ -27,6 +27,9 @@
 #include "app_config.h"
 #include "buzzer.h"
 #include "driver/gpio.h"
+#include "esp_attr.h"
+#include "esp_rom_crc.h"
+#include "esp_sleep.h"
 #include "epd_driver.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -35,9 +38,12 @@
 #include "freertos/task.h"
 #include "native_net.h"
 #include "native_scene.h"
+#include "native_store.h"
 #include "panel/drivers/ssd1677_gray.h"
 #include "tn.h"
+#include "rest_config.h"
 #include "touch_gt911.h"
+#include "touch_wakestub.h"
 
 #if !defined(BOARD_HAS_TOUCH) || EPD_BUF_BYTES != (EPD_WIDTH * EPD_HEIGHT) / 4
 #error "NATIVE_UI needs a board with touch and a 2bpp grey frame (the reTerminal Sticky)"
@@ -82,6 +88,31 @@ static int s_partials;         /* since the last whole refresh */
 static long s_grey_changed;    /* pixels of grey area the last ink_rect changed */
 static bool s_greys_owed;      /* a partial cut an area of grey to black and white */
 static int64_t s_last_print_ms;
+
+/* ---- what is kept over a deep sleep (RTC memory) ---------------------------
+ * The glass keeps its picture and the chip forgets everything. So the values,
+ * the page and a checksum of the frame on the glass are put away here; a wake
+ * rebuilds the screen from them and, if the frame comes out the same, takes
+ * the glass as painted. A cold start finds the magic gone and starts afresh. */
+#define KEPT_MAGIC 0x4E415456u /* "NATV" */
+static RTC_DATA_ATTR uint32_t s_kept_magic;
+static RTC_DATA_ATTR uint32_t s_kept_frame_crc;
+static RTC_DATA_ATTR int32_t s_kept_page;
+static RTC_DATA_ATTR int32_t s_kept_clock_offset_s;
+static RTC_DATA_ATTR int64_t s_kept_local_time;   /* what the clock on the glass was drawn from */
+static RTC_DATA_ATTR uint16_t s_kept_values_len;
+static RTC_DATA_ATTR char s_kept_values[2400];
+
+static bool s_woke;             /* this start is a wake from our own sleep */
+static bool s_time_held;        /* the clock stands at the time of the sleep, until the glass is taken up */
+static uint32_t s_scene_crc;    /* of the scene on the glass */
+static int64_t s_touched_ms;    /* the last finger, key or wake by one */
+static bool s_user;             /* someone has touched it since the start */
+static int64_t s_tap_until_ms;  /* a wake's tap, held down until then */
+static int s_tap_x, s_tap_y;
+
+#define LINGER_DEFAULT_S 20     /* awake this long after a touch when the server names no time */
+#define SETTLE_WAIT_MS 25000    /* a wake with no server waits this long before sleeping anyway */
 
 static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
 static uint32_t tick(void) { return (uint32_t)now_ms(); }
@@ -172,6 +203,17 @@ static void print(void)
     ink_rect(x1, y1, x2, y2);
     int64_t inked = now_ms() - t0;
 
+    if (s_first && s_woke && esp_rom_crc32_le(0, s_frame, EPD_BUF_BYTES) == s_kept_frame_crc) {
+        /* The glass shows exactly this, from before the sleep. */
+        ssd1677_gray_adopt(s_frame);
+        s_first = false;
+        s_time_held = false;
+        ESP_LOGI(TAG, "the glass already shows this page: nothing printed");
+        s_last_print_ms = now_ms();
+        return;
+    }
+    s_time_held = false;
+
     long area = (long)(x2 - x1 + 1) * (y2 - y1 + 1);
     bool large = area * 2 > (long)UI_W * UI_H;
     if (s_first || large || !epd_supports_partial() || !epd_partial_is_rect_safe(EPD_RF_DU)) {
@@ -207,9 +249,15 @@ static void pointer(lv_indev_t *indev, lv_indev_data_t *data)
     /* The driver answers "not pressed" both for a lifted finger and for a poll
      * between two of the controller's reports, so a finger stays down for a
      * moment after its last report. */
-    if (touch_read_frame(&fx, &fy, &pressed) == ESP_OK && pressed) {
+    if (now_ms() < s_tap_until_ms) {
+        /* The tap that woke the device, which lifted long before LVGL was up. */
+        x = s_tap_x; y = s_tap_y;
+        last_down_ms = now_ms() - TOUCH_HOLD_MS + 1;
+    } else if (touch_read_frame(&fx, &fy, &pressed) == ESP_OK && pressed) {
         to_ui(fx, fy, &x, &y);
         last_down_ms = now_ms();
+        s_touched_ms = last_down_ms;
+        s_user = true;
     }
     data->point.x = x;
     data->point.y = y;
@@ -237,11 +285,18 @@ static void take_messages(QueueHandle_t queue)
 {
     native_msg_t msg;
     while (xQueueReceive(queue, &msg, 0) == pdTRUE) {
-        if (msg.kind == NATIVE_MSG_SCENE) {
+        if (msg.kind == NATIVE_MSG_CLOCK) {
+            if (msg.n != s_kept_clock_offset_s) ESP_LOGI(TAG, "local time is UTC%+d min", (int)(msg.n / 60));
+            s_kept_clock_offset_s = msg.n;
+        } else if (msg.kind == NATIVE_MSG_SCENE) {
             char err[96];
             int64_t t0 = now_ms();
-            if (tn_load(s_tn, msg.a, err, sizeof err)) ESP_LOGI(TAG, "scene from the server built in %lld ms", now_ms() - t0);
-            else ESP_LOGW(TAG, "scene from the server refused: %s", err);
+            if (tn_load(s_tn, msg.a, err, sizeof err)) {
+                s_scene_crc = native_store_crc(msg.a, strlen(msg.a));
+                ESP_LOGI(TAG, "scene from the server built in %lld ms", now_ms() - t0);
+            } else {
+                ESP_LOGW(TAG, "scene from the server refused: %s", err);
+            }
         } else if (msg.kind == NATIVE_MSG_VALUE) {
             if (!tn_set(s_tn, msg.a, msg.b)) ESP_LOGW(TAG, "value %s is not JSON", msg.a);
         }
@@ -268,6 +323,7 @@ static void keys_poll(void)
     bool left = gpio_get_level(BOARD_BTN_LEFT_PIN) == 0, right = gpio_get_level(BOARD_BTN_RIGHT_PIN) == 0;
     if (left && !was_left) tn_show_page(s_tn, tn_page(s_tn) - 1, true);
     if (right && !was_right) tn_show_page(s_tn, tn_page(s_tn) + 1, true);
+    if (left || right) { s_touched_ms = now_ms(); s_user = true; }
     was_left = left;
     was_right = right;
 }
@@ -300,9 +356,74 @@ static void demo_values(void)
 }
 #endif
 
-void native_run(void)
+/* The time of day for the clock: the system clock, which every answer from
+ * the server sets, moved by the offset its heartbeat gives. Before the first
+ * answer of a cold start there is no time to show. */
+static bool local_time(struct tm *out, void *ctx)
 {
-    ESP_LOGW(TAG, "NATIVE_UI: %dx%d, turned %d", UI_W, UI_H, NATIVE_UI_ROTATE);
+    (void)ctx;
+    time_t t = time(NULL);
+    if (s_time_held && s_kept_local_time) {
+        /* A wake first draws the page as the glass has it, clock and all, so
+         * that it can be taken as painted; the clock then moves on by itself
+         * and only its own part is printed. */
+        t = (time_t)s_kept_local_time;
+        return gmtime_r(&t, out) != NULL;
+    }
+    if (t < 1600000000) return false;
+    t += s_kept_clock_offset_s;
+    return gmtime_r(&t, out) != NULL;
+}
+
+/* The tap that woke the device, in the UI's coordinates. The wake stub may have
+ * caught the point a millisecond after the wake; a finger still down is read
+ * live. False for a wake that was not a tap, or a tap too short to place. */
+static bool wake_tap(int *x, int *y)
+{
+    const bool by_touch = touch_woke_by_gesture() ||
+                          (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT1 &&
+                           (esp_sleep_get_ext1_wakeup_status() & TOUCH_INT_WAKE_MASK));
+    if (!by_touch) return false;
+    int rx = 0, ry = 0, fx = 0, fy = 0;
+    const bool stub = touch_wakestub_take(&rx, &ry);
+    touch_stroke_t st = {.valid = false};
+    touch_capture_stroke(&st, TOUCH_FIRST_POINT_MS, 300);
+    if (st.valid) { fx = st.x0; fy = st.y0; }
+    else if (stub) touch_translate_raw(rx, ry, &fx, &fy);
+    else return true;   /* a touch woke it, but where is not known: awake, no tap */
+    to_ui(fx, fy, x, y);
+    s_tap_x = *x; s_tap_y = *y;
+    return true;
+}
+
+/* Put away what the next wake needs, and sleep. */
+static void go_to_sleep(const char *why)
+{
+    char *values = tn_values_json(s_tn);
+    const size_t len = values ? strlen(values) : 0;
+    s_kept_values_len = 0;
+    if (len > 0 && len < sizeof s_kept_values) {
+        memcpy(s_kept_values, values, len + 1);
+        s_kept_values_len = (uint16_t)len;
+    } else if (len) {
+        ESP_LOGW(TAG, "%u bytes of values are too many to keep: the wake will ask the server first", (unsigned)len);
+    }
+    free(values);
+    s_kept_page = tn_page(s_tn);
+    const time_t t = time(NULL);
+    s_kept_local_time = t < 1600000000 ? 0 : (int64_t)t + s_kept_clock_offset_s;
+    s_kept_frame_crc = esp_rom_crc32_le(0, s_frame, EPD_BUF_BYTES);
+    s_kept_magic = s_first ? 0 : KEPT_MAGIC;   /* nothing on the glass yet: nothing to pick up from */
+    ESP_LOGI(TAG, "sleeping (%s)", why);
+    native_deep_sleep();
+}
+
+void native_run(int woke_key)
+{
+    s_woke = s_kept_magic == KEPT_MAGIC && esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_UNDEFINED;
+    if (!s_woke) { s_kept_magic = 0; s_kept_values_len = 0; }
+    s_time_held = s_woke;
+    ESP_LOGW(TAG, "NATIVE_UI: %dx%d, turned %d, %s", UI_W, UI_H, NATIVE_UI_ROTATE, s_woke ? "a wake" : "a cold start");
     s_luma = heap_caps_malloc((size_t)UI_W * UI_H, TESSERAE_FB_CAPS);
     s_frame = heap_caps_malloc(EPD_BUF_BYTES, TESSERAE_FB_CAPS);
     if (!s_luma || !s_frame) {
@@ -316,6 +437,8 @@ void native_run(void)
     epd_init();
     bool touch = touch_init() == ESP_OK;
     if (!touch) ESP_LOGW(TAG, "no touch controller: the scene shows, taps do nothing");
+    int tap_x = 0, tap_y = 0;
+    const bool tapped_awake = s_woke && touch && wake_tap(&tap_x, &tap_y);
     keys_init();
 
     lv_init();
@@ -330,7 +453,7 @@ void native_run(void)
         lv_indev_set_read_cb(indev, pointer);
     }
 
-    tn_host_t host = {.action = on_action};
+    tn_host_t host = {.action = on_action, .local_time = local_time};
     if (ssd1677_gray_is_ssd2677()) {
         s_inks = 2;
         ESP_LOGW(TAG, "SSD2677: black and white, so its partial refresh can be used");
@@ -338,20 +461,32 @@ void native_run(void)
     s_tn = tn_create(display, s_inks == 4 ? TN_GLASS_INK4 : TN_GLASS_INK2, &host);
     char err[96];
     int64_t t0 = now_ms();
-    /* With a server, its scene; without one, the built-in demo. */
+    /* The scene: the one kept in flash; failing that, with a server, a line
+     * that says it is on its way, and without one the built-in demo. The
+     * values of before the sleep go in first, so the page comes out as the
+     * glass has it. */
     const bool online = native_net_configured();
-    if (!s_tn || !tn_load(s_tn, online ? WAITING_SCENE_JSON : NATIVE_SCENE_JSON, err, sizeof err)) {
+    char *kept = native_store_load(&s_scene_crc);
+    if (s_tn && s_woke && s_kept_values_len) tn_set_values_json(s_tn, s_kept_values);
+    bool loaded = s_tn && kept && tn_load(s_tn, kept, err, sizeof err);
+    if (kept && !loaded) { ESP_LOGW(TAG, "the kept scene was refused: %s", err); s_scene_crc = 0; }
+    free(kept);
+    if (!loaded) { s_scene_crc = 0; s_woke = false; }
+    if (!s_tn || (!loaded && !tn_load(s_tn, online ? WAITING_SCENE_JSON : NATIVE_SCENE_JSON, err, sizeof err))) {
         ESP_LOGE(TAG, "scene: %s", s_tn ? err : "no memory");
         while (1) vTaskDelay(pdMS_TO_TICKS(1000));
     }
-    ESP_LOGI(TAG, "scene built in %lld ms; heap free %u, largest internal block %u", now_ms() - t0,
-             (unsigned)esp_get_free_heap_size(),
+    if (s_woke && s_kept_page > 0) tn_show_page(s_tn, s_kept_page, false);
+    ESP_LOGI(TAG, "scene built in %lld ms (%s); heap free %u, largest internal block %u", now_ms() - t0,
+             loaded ? "kept in flash" : "built in", (unsigned)esp_get_free_heap_size(),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 
     QueueHandle_t from_net = xQueueCreate(32, sizeof(native_msg_t));
-    if (online && from_net) native_net_start(from_net);
+    if (online && from_net) native_net_start(from_net, s_scene_crc);
     else ESP_LOGW(TAG, "no server or token: the built-in scene stays");
 
+    const int64_t started_ms = now_ms();
+    bool woke_handled = false;
     for (;;) {
         if (from_net) take_messages(from_net);
         int64_t d0 = now_ms();
@@ -366,10 +501,31 @@ void native_run(void)
             print_whole("many partials");
             s_last_print_ms = now_ms();
         }
+        if (!woke_handled && !s_first) {
+            /* What woke the device acts once the page stands: a tap lands where
+             * it fell, a page key turns the page. */
+            woke_handled = true;
+            if (tapped_awake || woke_key) { s_touched_ms = now_ms(); s_user = true; }
+            if (tapped_awake && (tap_x || tap_y)) s_tap_until_ms = now_ms() + 90;
+            if (woke_key) tn_show_page(s_tn, tn_page(s_tn) + woke_key, true);
+        }
         keys_poll();
 #ifdef NATIVE_UI_DEMO
         demo_values();
 #endif
+
+        /* Sleep, unless the server keeps this device awake (config always_on):
+         * once the server has been heard in full, or after waiting long enough
+         * for one that does not answer; and after a touch, not before the time
+         * the server gives a finger to come back (touch_linger_s). */
+        const rest_config_t *c = rest_config_get();
+        if (!c->always_on && !s_first && !s_dirty && now_ms() - s_last_print_ms > 1200) {
+            const int64_t linger_ms = 1000LL * (c->touch_linger_s > 0 ? c->touch_linger_s : LINGER_DEFAULT_S);
+            const bool heard = online ? native_net_settled() : true;
+            const bool waited = now_ms() - started_ms > SETTLE_WAIT_MS;
+            const bool idle = !s_user || now_ms() - s_touched_ms > linger_ms;
+            if (idle && (heard || waited)) go_to_sleep(heard ? "the server has been heard" : "no answer from the server");
+        }
         if (wait > 20) wait = 20;
         vTaskDelay(pdMS_TO_TICKS(wait ? wait : 1));
     }

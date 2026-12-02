@@ -6,15 +6,21 @@
  *   GET  /api/v1/device/<id>/native/scene    the scene document (JSON)
  *   GET  /api/v1/device/<id>/native/events   Server-Sent Events:
  *                                              event: value  data: {"key": k, "value": v}
+ *                                              event: ready  (every value has been said once)
  *                                              event: scene  (the scene changed: fetch it again)
  *   POST /api/v1/device/<id>/native/action   {"id": action id, "value": v}
  *
- * all with the device's bearer token. The renderer is not safe to call from a
- * second task, so what arrives is handed to the UI task as messages.
+ * all with the device's bearer token. It also sends the heartbeat every device
+ * sends (POST .../status, through native_beat() in main.c), which is what
+ * brings back config, the time of day and a firmware update.
+ *
+ * The renderer is not safe to call from a second task, so what arrives is
+ * handed to the UI task as messages.
  */
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -22,6 +28,7 @@
 typedef enum {
     NATIVE_MSG_SCENE,   /* a: the scene JSON */
     NATIVE_MSG_VALUE,   /* a: the key, b: its value as JSON */
+    NATIVE_MSG_CLOCK,   /* n: local time's offset from UTC, seconds */
 } native_msg_kind_t;
 
 /* Both strings are malloc'd; whoever takes the message frees them. */
@@ -29,13 +36,21 @@ typedef struct {
     native_msg_kind_t kind;
     char *a;
     char *b;
+    int32_t n;
 } native_msg_t;
 
 /* True when the device has a server and a token to talk to it with. */
 bool native_net_configured(void);
 
-/* Start the task. Messages for the UI go to `to_ui` (items are native_msg_t). */
-void native_net_start(QueueHandle_t to_ui);
+/* Start the task. Messages for the UI go to `to_ui` (items are native_msg_t).
+ * `scene_crc` is the checksum of the scene the UI already has (0 for none): the
+ * server's scene is only handed over, and kept, when it differs. */
+void native_net_start(QueueHandle_t to_ui, uint32_t scene_crc);
+
+/* True once the server has been heard in full since the start: a heartbeat
+ * answered, every value said, and no action waiting to be sent. The UI sleeps
+ * no sooner. */
+bool native_net_settled(void);
 
 /* Ask the server for an action. Safe from the UI task: it only queues. */
 void native_net_action(const char *id, const char *value_json);
