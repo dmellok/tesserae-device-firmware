@@ -102,7 +102,7 @@ static uint8_t *s_frame;  /* EPD_BUF_BYTES, what the panel takes */
  * and a page turn is a whole refresh, which is clean. The code stays for a
  * panel whose quick waveform is fit to use. */
 #define IT8951_QUICK_FIRST 0
-#if defined(PANEL_DRIVER_IT8951_GRAY) && IT8951_QUICK_FIRST
+#ifdef PANEL_DRIVER_IT8951_GRAY
 /* The same picture in black and white alone. This controller's quick waveform
  * takes only those two, and its grey one is slow: so a change that has greys
  * in it is first printed from here, at once, and its greys follow when the
@@ -117,6 +117,12 @@ static uint8_t *s_bw;
  * out quickly and is printed again, cleanly, once the glass is at rest; and
  * what no one is waiting for is printed cleanly the once. */
 static bool s_tidy_owed;
+/* "glass" on the scene, for trying this panel's waveforms without a flash:
+ * "quick" (the default: quick greys, then clean), "quick-only" (quick greys
+ * and nothing after), "quickest" (A2, then clean), "quickest-only" (A2, and
+ * clean only where greys were cut), "clean" (the clean waveform always). */
+enum { GLASS_QUICK = 0, GLASS_QUICK_ONLY, GLASS_QUICKEST, GLASS_QUICKEST_ONLY, GLASS_CLEAN };
+static int s_glass = GLASS_QUICK;
 static int s_owed_x1, s_owed_y1, s_owed_x2, s_owed_y2;   /* in the frame: what is owed the clean waveform */
 #define TIDY_AFTER_MS 900     /* at rest this long, and no finger: the clean print */
 #define WAITED_FOR_MS 2500    /* a change this soon after a finger is one someone is waiting for */
@@ -198,9 +204,29 @@ static bool scene_upright(const char *json)
     return strncmp(at, "\"portrait\"", 10) == 0;
 }
 
+#ifdef PANEL_DRIVER_IT8951_GRAY
+/* Read off the text like the orientation, before the renderer has it. */
+static void glass_for(const char *json)
+{
+    static const char *NAMES[] = {"\"quick\"", "\"quick-only\"", "\"quickest\"", "\"quickest-only\"", "\"clean\""};
+    const char *at = json ? strstr(json, "\"glass\"") : NULL;
+    int glass = GLASS_QUICK;
+    if (at) {
+        at += strlen("\"glass\"");
+        while (*at == ' ' || *at == ':' || *at == '\n' || *at == '\t') at++;
+        for (int i = 0; i < 5; i++) if (strncmp(at, NAMES[i], strlen(NAMES[i])) == 0) glass = i;
+    }
+    if (glass != s_glass) ESP_LOGI(TAG, "glass: %s", NAMES[glass]);
+    s_glass = glass;
+}
+#else
+static void glass_for(const char *json) { (void)json; }
+#endif
+
 /* Turn the glass for a scene. True when that changed anything. */
 static bool turn_for(const char *json)
 {
+    glass_for(json);
     const int turn = scene_upright(json) ? TURN_STANDING : TURN_LYING;
     if (turn == s_turn && s_ui_w) return false;
     s_turn = turn;
@@ -261,29 +287,35 @@ static void ink_rect(int x1, int y1, int x2, int y2)
          * with none of the turning. A page turn is the whole glass, and this
          * is most of what it waits for. */
         static const uint8_t BAYER[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
-        x1 &= ~1;
-        x2 |= 1;
+        /* The grey a luma comes out as under each of the pattern's sixteen
+         * thresholds, worked out once: a page is 2.6 million of these. */
+        static uint8_t level[16][256];
+        static bool made;
+        if (!made) {
+            for (int t = 0; t < 16; t++)
+                for (int l = 0; l < 256; l++) {
+                    const int v = l * 15;
+                    level[t][l] = (uint8_t)(v / 255 + ((v % 255) * 16 > (t * 2 + 1) * 255 / 2));
+                }
+            made = true;
+        }
+        x1 &= ~3;
+        x2 |= 3;
         for (int y = y1; y <= y2; y++) {
             const uint8_t *row = s_luma + (size_t)y * UI_W;
             uint8_t *fb = s_frame + (size_t)y * (EPD_WIDTH / 2) + x1 / 2;
-#if IT8951_QUICK_FIRST
             uint8_t *bw = s_bw + (size_t)y * (EPD_WIDTH / 2) + x1 / 2;
-#endif
             const uint8_t *th = BAYER[y & 3];
+            const uint8_t *l0 = level[th[0]], *l1 = level[th[1]], *l2 = level[th[2]], *l3 = level[th[3]];
             for (int x = x1; x <= x2; x += 2, fb++) {
-                const int a = row[x] * 15, b = row[x + 1] * 15;
-                const uint8_t na = (uint8_t)(a / 255 + ((a % 255) * 16 > (th[x & 3] * 2 + 1) * 255 / 2));
-                const uint8_t nb = (uint8_t)(b / 255 + ((b % 255) * 16 > (th[(x + 1) & 3] * 2 + 1) * 255 / 2));
-                const uint8_t now = (uint8_t)(na << 4 | nb), was = *fb;
+                /* x1 is a multiple of four, so a pair is columns 0 and 1 of the pattern, or 2 and 3 */
+                const uint8_t now = (x & 2) ? (uint8_t)(l2[row[x]] << 4 | l3[row[x + 1]]) : (uint8_t)(l0[row[x]] << 4 | l1[row[x + 1]]);
+                const uint8_t was = *fb;
                 *fb = now;
-#if IT8951_QUICK_FIRST
                 *bw = (uint8_t)((row[x] >= 128 ? 0xF0 : 0) | (row[x + 1] >= 128 ? 0x0F : 0));
-#endif
                 /* A grey, before or now: a nibble that is neither 0 nor 15. */
                 any_grey |= (now != 0x00 && now != 0xFF && now != 0x0F && now != 0xF0) || (was != 0x00 && was != 0xFF && was != 0x0F && was != 0xF0);
-#if IT8951_QUICK_FIRST
                 bw++;
-#endif
             }
         }
         s_grey_changed = 0;
@@ -314,7 +346,7 @@ static void ink_rect(int x1, int y1, int x2, int y2)
             int shift = (fx & 1) ? 0 : 4;
             const uint8_t was16 = (uint8_t)((*byte >> shift) & 15), now16 = tn_ink_dither(row[x], 16, x, y);
             *byte = (uint8_t)((*byte & ~(15 << shift)) | (now16 << shift));
-#if defined(PANEL_DRIVER_IT8951_GRAY) && IT8951_QUICK_FIRST
+#ifdef PANEL_DRIVER_IT8951_GRAY
             uint8_t *bw = s_bw + (size_t)fy * (EPD_WIDTH / 2) + fx / 2;
             *bw = (uint8_t)((*bw & ~(15 << shift)) | ((row[x] >= 128 ? 15 : 0) << shift));
 #endif
@@ -390,35 +422,34 @@ static void print(void)
         int fx = ax < bx ? ax : bx, fy = ay < by ? ay : by;
         int fw = (ax < bx ? bx - ax : ax - bx) + 1, fh = (ay < by ? by - ay : ay - by) + 1;
         t0 = now_ms();
-#if defined(PANEL_DRIVER_IT8951_GRAY) && !IT8951_QUICK_FIRST
+#ifdef PANEL_DRIVER_IT8951_GRAY
         s_grey_changed = 0;
-        if (now_ms() - s_last_down_ms < WAITED_FOR_MS) {
-            epd_display_partial_mode(s_frame, fx, fy, fw, fh, EPD_RF_GRAY);
-            if (!s_tidy_owed) { s_owed_x1 = fx; s_owed_y1 = fy; s_owed_x2 = fx + fw - 1; s_owed_y2 = fy + fh - 1; }
-            else {
-                if (fx < s_owed_x1) s_owed_x1 = fx;
-                if (fy < s_owed_y1) s_owed_y1 = fy;
-                if (fx + fw - 1 > s_owed_x2) s_owed_x2 = fx + fw - 1;
-                if (fy + fh - 1 > s_owed_y2) s_owed_y2 = fy + fh - 1;
+        {
+            /* How a change is printed is the scene's to say ("glass", see
+             * glass_for): what a finger waits for goes out by a quick
+             * waveform and may be printed again cleanly at rest; the rest
+             * goes out cleanly the once. */
+            const bool waited = now_ms() - s_last_down_ms < WAITED_FOR_MS;
+            bool tidy = false;
+            if (!waited || s_glass == GLASS_CLEAN) {
+                epd_display_partial_mode(s_frame, fx, fy, fw, fh, EPD_RF_GC16);
+            } else if (s_glass == GLASS_QUICKEST || s_glass == GLASS_QUICKEST_ONLY) {
+                epd_display_partial_mode(s_rect_grey ? s_bw : s_frame, fx, fy, fw, fh, EPD_RF_A2);
+                tidy = s_glass == GLASS_QUICKEST || s_rect_grey;   /* greys cut to black and white are always owed */
+            } else {
+                epd_display_partial_mode(s_frame, fx, fy, fw, fh, EPD_RF_GRAY);
+                tidy = s_glass == GLASS_QUICK;
             }
-            s_tidy_owed = true;
-        } else {
-            epd_display_partial_mode(s_frame, fx, fy, fw, fh, EPD_RF_GC16);
-        }
-#elif defined(PANEL_DRIVER_IT8951_GRAY)
-        /* The quick waveform now, from the black and white picture; where
-         * there were greys they are owed, and follow when the glass rests. */
-        epd_display_partial_mode(s_rect_grey ? s_bw : s_frame, fx, fy, fw, fh, EPD_RF_A2);
-        s_grey_changed = 0;
-        if (s_rect_grey) {
-            if (!s_greys_owed) { s_owed_x1 = fx; s_owed_y1 = fy; s_owed_x2 = fx + fw - 1; s_owed_y2 = fy + fh - 1; }
-            else {
-                if (fx < s_owed_x1) s_owed_x1 = fx;
-                if (fy < s_owed_y1) s_owed_y1 = fy;
-                if (fx + fw - 1 > s_owed_x2) s_owed_x2 = fx + fw - 1;
-                if (fy + fh - 1 > s_owed_y2) s_owed_y2 = fy + fh - 1;
+            if (tidy) {
+                if (!s_tidy_owed) { s_owed_x1 = fx; s_owed_y1 = fy; s_owed_x2 = fx + fw - 1; s_owed_y2 = fy + fh - 1; }
+                else {
+                    if (fx < s_owed_x1) s_owed_x1 = fx;
+                    if (fy < s_owed_y1) s_owed_y1 = fy;
+                    if (fx + fw - 1 > s_owed_x2) s_owed_x2 = fx + fw - 1;
+                    if (fy + fh - 1 > s_owed_y2) s_owed_y2 = fy + fh - 1;
+                }
+                s_tidy_owed = true;
             }
-            s_greys_owed = true;
         }
 #else
         epd_display_partial_mode(s_frame, fx, fy, fw, fh, EPD_RF_DU);
@@ -657,7 +688,7 @@ void native_run(int woke_key)
     }
     memset(s_luma, 0xFF, (size_t)UI_W * UI_H);
     memset(s_frame, 0xFF, EPD_BUF_BYTES);
-#if defined(PANEL_DRIVER_IT8951_GRAY) && IT8951_QUICK_FIRST
+#ifdef PANEL_DRIVER_IT8951_GRAY
     s_bw = heap_caps_malloc(EPD_BUF_BYTES, TESSERAE_FB_CAPS);
     if (!s_bw) {
         ESP_LOGE(TAG, "no memory for the picture");
