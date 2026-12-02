@@ -53,7 +53,14 @@
  * (build_flags = -DFW_VERSION=\"x.y.z\"); this is just a fallback so the
  * file still compiles outside PlatformIO. */
 #ifndef FW_VERSION
+#ifdef NATIVE_UI
+/* A hand-built native firmware says a sentinel version, so it is plain in a
+ * server's device list which unit runs one. It is not what keeps a release
+ * from replacing it: the env withholds the OTA capability for that. */
+#define FW_VERSION         "99.0.0-native"
+#else
 #define FW_VERSION         "0.0.0-dev"
+#endif
 #endif
 
 /* Device "kind" reported to Tesserae at onboarding (discover/register). It

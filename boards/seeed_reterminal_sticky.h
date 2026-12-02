@@ -44,7 +44,10 @@
 #define EPD_SSD2677_AUTODETECT 1
 
 #define EPD_SPI_HOST   SPI2_HOST
+/* An env may set its own (the native-UI bench build tries a faster one). */
+#ifndef EPD_SPI_HZ
 #define EPD_SPI_HZ     (4 * 1000 * 1000)
+#endif
 
 /* Panel geometry, in FRAME coordinates: what the server renders and what the
  * user sees. 480x800 portrait, 2bpp packed = 4 px/byte.

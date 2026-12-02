@@ -1,0 +1,388 @@
+/* Native UI: the device's connection to its server. See native_net.h. */
+#include "native_net.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "cJSON.h"
+#include "esp_crt_bundle.h"
+#include "esp_heap_caps.h"
+#include "esp_http_client.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/task.h"
+#include "native_run.h"
+#include "native_store.h"
+#include "rest_config.h"
+#include "wifi_manager.h"
+
+static const char *TAG = "native_net";
+
+#define LINE_MAX_BYTES (16 * 1024)   /* one line of the stream: a list or a history fits */
+#define SCENE_MAX_BYTES (256 * 1024)
+#define SILENCE_MS 60000             /* keepalives come every 15 s */
+#define BEAT_EVERY_MS 60000          /* the heartbeat while awake */
+#define RETRY_MIN_MS 1000
+#define RETRY_MAX_MS 30000
+
+typedef struct { char id[48]; char value[160]; } action_t;
+typedef struct { char key[64]; int w, h, inks; } image_ask_t;
+
+static QueueHandle_t s_to_ui, s_actions, s_images;
+static uint32_t s_scene_crc;          /* of the scene the UI has */
+static volatile bool s_beat_done, s_ready, s_posting;
+
+static esp_http_client_handle_t s_stream;
+static int64_t s_last_rx_ms;
+static char *s_line, *s_data;
+static size_t s_line_len, s_data_len;
+static char s_event[24];
+
+static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
+
+bool native_net_configured(void)
+{
+    const rest_config_t *c = rest_config_get();
+    return rest_config_has_server() && c->device_token[0] != '\0';
+}
+
+static esp_http_client_handle_t client(const char *what, esp_http_client_method_t method, int timeout_ms)
+{
+    char url[320], auth[300];
+    snprintf(url, sizeof url, "%s/api/v1/device/%s/native/%s", rest_config_get()->server_url,
+             rest_config_device_id(), what);
+    snprintf(auth, sizeof auth, "Bearer %s", rest_config_get()->device_token);
+    esp_http_client_config_t cfg = {
+        .url = url,
+        .method = method,
+        .timeout_ms = timeout_ms,
+        .buffer_size = 2048,
+        .keep_alive_enable = true,
+    };
+    if (strncmp(url, "https://", 8) == 0) cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    esp_http_client_handle_t cli = esp_http_client_init(&cfg);
+    if (cli) esp_http_client_set_header(cli, "Authorization", auth);
+    return cli;
+}
+
+static void to_ui_n(native_msg_kind_t kind, char *a, char *b, int32_t n)
+{
+    native_msg_t msg = {.kind = kind, .a = a, .b = b, .n = n};
+    if (xQueueSend(s_to_ui, &msg, pdMS_TO_TICKS(2000)) != pdTRUE) {
+        free(a);
+        free(b);
+    }
+}
+
+static void to_ui(native_msg_kind_t kind, char *a, char *b) { to_ui_n(kind, a, b, 0); }
+
+/* The heartbeat. The server answers with its local time of day beside the unix
+ * time, and their difference is the offset the clock on the glass needs. */
+static void beat(void)
+{
+    native_beat_t b;
+    if (!native_beat(&b)) return;
+    s_beat_done = true;
+    if (b.server_time && b.local_hh >= 0 && b.local_mm >= 0) {
+        int32_t utc = (int32_t)(b.server_time % 86400) / 60 * 60;
+        int32_t off = b.local_hh * 3600 + b.local_mm * 60 - utc;
+        if (off > 14 * 3600) off -= 86400;
+        if (off < -12 * 3600) off += 86400;
+        off = (off + (off >= 0 ? 450 : -450)) / 900 * 900;   /* zones are whole quarter hours */
+        to_ui_n(NATIVE_MSG_CLOCK, NULL, NULL, off);
+    }
+}
+
+/* The scene, whole, to the UI. */
+static bool fetch_scene(void)
+{
+    esp_http_client_handle_t cli = client("scene", HTTP_METHOD_GET, 8000);
+    if (!cli) return false;
+    bool ok = false;
+    char *body = NULL;
+    if (esp_http_client_open(cli, 0) == ESP_OK) {
+        int64_t length = esp_http_client_fetch_headers(cli);
+        int status = esp_http_client_get_status_code(cli);
+        if (status == 200) {
+            size_t cap = length > 0 ? (size_t)length + 1 : 8192, used = 0;
+            body = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            while (body) {
+                if (used + 1 >= cap) {
+                    if (cap >= SCENE_MAX_BYTES) break;
+                    char *grown = heap_caps_realloc(body, cap * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                    if (!grown) break;
+                    body = grown;
+                    cap *= 2;
+                }
+                int n = esp_http_client_read(cli, body + used, (int)(cap - used - 1));
+                if (n <= 0) { ok = n == 0 && used > 0; break; }
+                used += (size_t)n;
+            }
+            if (body) body[used] = '\0';
+        } else {
+            ESP_LOGW(TAG, "scene: http %d", status);
+        }
+    }
+    esp_http_client_close(cli);
+    esp_http_client_cleanup(cli);
+    if (ok) {
+        const size_t len = strlen(body);
+        const uint32_t crc = native_store_crc(body, len);
+        if (crc == s_scene_crc) {
+            ESP_LOGI(TAG, "scene: unchanged");
+            free(body);
+        } else {
+            ESP_LOGI(TAG, "scene: %u bytes, new", (unsigned)len);
+            s_scene_crc = crc;
+            native_store_save(body, len);
+            to_ui(NATIVE_MSG_SCENE, body, NULL);
+        }
+    } else {
+        free(body);
+    }
+    return ok;
+}
+
+static void post_action(const action_t *a)
+{
+    char body[280];
+    int len = snprintf(body, sizeof body, "{\"id\":\"%s\",\"value\":%s}", a->id, a->value);
+    esp_http_client_handle_t cli = client("action", HTTP_METHOD_POST, 5000);
+    if (!cli) return;
+    s_posting = true;
+    esp_http_client_set_header(cli, "Content-Type", "application/json");
+    esp_http_client_set_post_field(cli, body, len);
+    int64_t t0 = now_ms();
+    esp_err_t err = esp_http_client_perform(cli);
+    ESP_LOGI(TAG, "action %s %s: %s, http %d in %lld ms", a->id, a->value, esp_err_to_name(err),
+             esp_http_client_get_status_code(cli), now_ms() - t0);
+    esp_http_client_cleanup(cli);
+    s_posting = false;
+}
+
+/* A picture, whole, to the UI: one byte a pixel for a paper glass. */
+static void fetch_image(const image_ask_t *ask)
+{
+    char what[160];
+    snprintf(what, sizeof what, "image/%s?w=%d&h=%d&inks=%d", ask->key, ask->w, ask->h, ask->inks);
+    const size_t want = (size_t)ask->w * ask->h;
+    uint8_t *px = NULL;
+    size_t used = 0;
+    int status = 0;
+    s_posting = true;
+    int64_t t0 = now_ms();
+    /* A dashboard is rendered when it is asked for, which takes the server a while. */
+    esp_http_client_handle_t cli = client(what, HTTP_METHOD_GET, 25000);
+    if (cli && esp_http_client_open(cli, 0) == ESP_OK) {
+        esp_http_client_fetch_headers(cli);
+        status = esp_http_client_get_status_code(cli);
+        if (status == 200) px = heap_caps_malloc(want, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        while (px && used < want) {
+            int n = esp_http_client_read(cli, (char *)px + used, (int)(want - used));
+            if (n <= 0) break;
+            used += (size_t)n;
+        }
+    }
+    if (cli) {
+        esp_http_client_close(cli);
+        esp_http_client_cleanup(cli);
+    }
+    if (px && used != want) {
+        free(px);
+        px = NULL;
+    }
+    ESP_LOGI(TAG, "picture %s %dx%d: http %d, %s in %lld ms", ask->key, ask->w, ask->h, status,
+             px ? "taken" : "none", now_ms() - t0);
+    to_ui_n(NATIVE_MSG_IMAGE, strdup(ask->key), (char *)px, (ask->w << 16) | ask->h);
+    s_posting = false;
+}
+
+static void stream_close(void)
+{
+    if (s_stream) {
+        esp_http_client_close(s_stream);
+        esp_http_client_cleanup(s_stream);
+        s_stream = NULL;
+    }
+    s_line_len = s_data_len = 0;
+    s_event[0] = '\0';
+    s_ready = false;
+}
+
+static bool stream_open(void)
+{
+    s_stream = client("events", HTTP_METHOD_GET, 8000);
+    if (!s_stream) return false;
+    esp_http_client_set_header(s_stream, "Accept", "text/event-stream");
+    if (esp_http_client_open(s_stream, 0) != ESP_OK) { stream_close(); return false; }
+    int64_t hdr = esp_http_client_fetch_headers(s_stream);
+    int status = esp_http_client_get_status_code(s_stream);
+    if (hdr < 0 || status != 200) {
+        ESP_LOGW(TAG, "events: http %d", status);
+        stream_close();
+        return false;
+    }
+    /* Short reads from here on, so the task comes round to the actions between
+     * them. An idle stream times a read out, which is not a dropped connection. */
+    esp_http_client_set_timeout_ms(s_stream, 150);
+    s_last_rx_ms = now_ms();
+    ESP_LOGI(TAG, "events: connected");
+    return true;
+}
+
+/* One finished event. Returns false when the scene must be fetched again. */
+static bool dispatch(void)
+{
+    bool scene_stands = true;
+    if (strcmp(s_event, "ready") == 0) {
+        s_ready = true;
+    } else if (strcmp(s_event, "scene") == 0) {
+        scene_stands = false;
+    } else if (strcmp(s_event, "value") == 0 && s_data_len > 0) {
+        cJSON *doc = cJSON_Parse(s_data);
+        const cJSON *key = cJSON_GetObjectItemCaseSensitive(doc, "key");
+        const cJSON *value = cJSON_GetObjectItemCaseSensitive(doc, "value");
+        if (cJSON_IsString(key) && value) {
+            char *json = cJSON_PrintUnformatted(value);
+            if (json) to_ui(NATIVE_MSG_VALUE, strdup(key->valuestring), json);
+        }
+        cJSON_Delete(doc);
+    }
+    s_event[0] = '\0';
+    s_data_len = 0;
+    s_data[0] = '\0';
+    return scene_stands;
+}
+
+static bool feed_line(void)
+{
+    s_line[s_line_len] = '\0';
+    if (s_line_len == 0) return dispatch();   /* a blank line ends an event */
+    if (s_line[0] == ':') return true;        /* a comment: the keepalive */
+    if (strncmp(s_line, "event:", 6) == 0) {
+        const char *v = s_line + 6;
+        while (*v == ' ') v++;
+        snprintf(s_event, sizeof s_event, "%s", v);
+    } else if (strncmp(s_line, "data:", 5) == 0) {
+        const char *v = s_line + 5;
+        while (*v == ' ') v++;
+        size_t n = strlen(v);
+        if (s_data_len + n + 1 < LINE_MAX_BYTES) {
+            memcpy(s_data + s_data_len, v, n + 1);
+            s_data_len += n;
+        }
+    }
+    return true;
+}
+
+/* Read what the stream has. 1: fine, 0: the scene changed, -1: the stream dropped. */
+static int stream_pump(void)
+{
+    if (now_ms() - s_last_rx_ms > SILENCE_MS) {
+        ESP_LOGW(TAG, "events: silent, reconnecting");
+        return -1;
+    }
+    int result = 1;
+    char chunk[512];
+    for (int round = 0; round < 8; round++) {
+        int n = esp_http_client_read(s_stream, chunk, sizeof chunk);
+        if (n == -ESP_ERR_HTTP_EAGAIN || n == 0) break;
+        if (n < 0) return -1;
+        s_last_rx_ms = now_ms();
+        for (int i = 0; i < n; i++) {
+            char c = chunk[i];
+            if (c == '\r') continue;
+            if (c == '\n') {
+                if (!feed_line()) result = 0;
+                s_line_len = 0;
+            } else if (s_line_len < LINE_MAX_BYTES - 1) {
+                s_line[s_line_len++] = c;
+            }
+        }
+    }
+    return result;
+}
+
+static void net_task(void *arg)
+{
+    (void)arg;
+    bool have_scene = false;
+    int retry_ms = RETRY_MIN_MS;
+    int64_t next_beat_ms = 0;
+    for (;;) {
+        char ip[20];
+        if (!wifi_manager_get_sta_ip(ip, sizeof ip)) {
+            stream_close();
+            ESP_LOGI(TAG, "Wi-Fi: connecting");
+            if (wifi_sta_connect_stored() != ESP_OK) {
+                vTaskDelay(pdMS_TO_TICKS(5000));
+                continue;
+            }
+        }
+        if (now_ms() >= next_beat_ms) {
+            beat();
+            next_beat_ms = now_ms() + BEAT_EVERY_MS;
+        }
+        bool ok = true;
+        if (!have_scene) ok = have_scene = fetch_scene();
+        if (ok && !s_stream) ok = stream_open();
+        if (!ok) {
+            vTaskDelay(pdMS_TO_TICKS(retry_ms));
+            retry_ms = retry_ms * 2 > RETRY_MAX_MS ? RETRY_MAX_MS : retry_ms * 2;
+            continue;
+        }
+        retry_ms = RETRY_MIN_MS;
+
+        int state = stream_pump();
+        if (state < 0) stream_close();
+        if (state == 0) have_scene = false;
+
+        action_t action;
+        while (xQueueReceive(s_actions, &action, 0) == pdTRUE) post_action(&action);
+        /* One picture a round, so a tap is not kept waiting behind several. */
+        image_ask_t ask;
+        if (xQueueReceive(s_images, &ask, 0) == pdTRUE) fetch_image(&ask);
+    }
+}
+
+void native_net_action(const char *id, const char *value_json)
+{
+    if (!s_actions) return;
+    action_t a;
+    snprintf(a.id, sizeof a.id, "%s", id);
+    snprintf(a.value, sizeof a.value, "%s", value_json && value_json[0] ? value_json : "null");
+    xQueueSend(s_actions, &a, 0);
+}
+
+bool native_net_image(const char *key, int w, int h, int inks)
+{
+    /* The first page is built, and asks, before the task is started. */
+    if (!s_images) s_images = xQueueCreate(12, sizeof(image_ask_t));
+    if (!s_images || w <= 0 || h <= 0 || w > 0xFFFF || h > 0xFFFF) return false;
+    image_ask_t ask = {.w = w, .h = h, .inks = inks};
+    snprintf(ask.key, sizeof ask.key, "%s", key);
+    return xQueueSend(s_images, &ask, 0) == pdTRUE;
+}
+
+bool native_net_settled(void)
+{
+    return s_beat_done && s_ready && !s_posting && s_actions && uxQueueMessagesWaiting(s_actions) == 0 &&
+           s_images && uxQueueMessagesWaiting(s_images) == 0;
+}
+
+void native_net_start(QueueHandle_t to_ui_queue, uint32_t scene_crc)
+{
+    s_to_ui = to_ui_queue;
+    s_scene_crc = scene_crc;
+    s_actions = xQueueCreate(8, sizeof(action_t));
+    if (!s_images) s_images = xQueueCreate(12, sizeof(image_ask_t));
+    s_line = heap_caps_malloc(LINE_MAX_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_data = heap_caps_malloc(LINE_MAX_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_actions || !s_images || !s_line || !s_data) {
+        ESP_LOGE(TAG, "no memory for the connection");
+        return;
+    }
+    s_data[0] = '\0';
+    xTaskCreate(net_task, "native_net", 16 * 1024, NULL, 5, NULL);   /* a firmware update runs on it */
+}
