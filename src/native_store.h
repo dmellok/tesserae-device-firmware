@@ -3,8 +3,9 @@
  * One document in a partition of its own ("scene", in partitions_native.csv),
  * written only when the server's scene differs from the one kept, so a start
  * without the server, and every wake from sleep, has the screen at once. A
- * device whose flash has no such partition (it took this firmware over the
- * air, with its old table) simply keeps nothing.
+ * device whose table has no such partition (it took this firmware over the
+ * air, with the stock table) keeps it in the same stretch of flash, claimed
+ * when the firmware starts; only a flash too small for that keeps nothing.
  */
 #pragma once
 

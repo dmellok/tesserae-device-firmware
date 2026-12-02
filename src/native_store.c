@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_flash.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_partition.h"
@@ -15,9 +16,51 @@ static const char *TAG = "native_store";
 
 typedef struct { uint32_t magic, len, crc; } header_t;
 
+/* Where the scene is kept when the table does not say: the place
+ * partitions_native.csv gives it, straight after the stock table's last entry. */
+#define SCENE_OFFSET 0x830000u
+#define SCENE_SIZE 0x40000u
+#define SCENE_SUBTYPE 0x40
+
+/* The table's own "scene" partition; or, on a device that took this firmware
+ * over the air and so kept the stock table, the same stretch of flash claimed
+ * now. An update cannot rewrite the table, but nothing in the stock table
+ * reaches this far, so the room is there to be used. It is claimed only when
+ * the chip is large enough and no partition of the table touches it. */
 static const esp_partition_t *partition(void)
 {
-    return esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "scene");
+    static const esp_partition_t *found;
+    static bool looked;
+    if (looked) return found;
+    looked = true;
+    found = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "scene");
+    if (found) return found;
+
+    uint32_t chip_bytes = 0;
+    if (esp_flash_get_size(esp_flash_default_chip, &chip_bytes) != ESP_OK || chip_bytes < SCENE_OFFSET + SCENE_SIZE) {
+        ESP_LOGW(TAG, "no scene partition, and the flash is too small to claim one: scenes are not kept");
+        return NULL;
+    }
+    esp_partition_iterator_t it = esp_partition_find(ESP_PARTITION_TYPE_ANY, ESP_PARTITION_SUBTYPE_ANY, NULL);
+    for (; it; it = esp_partition_next(it)) {
+        const esp_partition_t *p = esp_partition_get(it);
+        if (p->flash_chip == esp_flash_default_chip && p->address < SCENE_OFFSET + SCENE_SIZE &&
+            p->address + p->size > SCENE_OFFSET) {
+            ESP_LOGW(TAG, "no scene partition, and \"%s\" is where one would go: scenes are not kept", p->label);
+            esp_partition_iterator_release(it);
+            return NULL;
+        }
+    }
+    const esp_err_t err = esp_partition_register_external(esp_flash_default_chip, SCENE_OFFSET, SCENE_SIZE, "scene",
+                                                          ESP_PARTITION_TYPE_DATA, SCENE_SUBTYPE, &found);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "could not claim room for the scene: %s", esp_err_to_name(err));
+        found = NULL;
+    } else {
+        ESP_LOGI(TAG, "the table has no scene partition: claimed 0x%x at 0x%x for it", (unsigned)SCENE_SIZE,
+                 (unsigned)SCENE_OFFSET);
+    }
+    return found;
 }
 
 bool native_store_available(void) { return partition() != NULL; }
