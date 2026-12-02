@@ -214,7 +214,7 @@ static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *px)
 
 /* The changed rectangle, as inks, into the panel's frame: 2 bits a pixel, four
  * pixels a byte with the first highest, 0 black to 3 white; or 4 bits a pixel,
- * two a byte, the four inks as 0, 5, 10 and 15 of its sixteen greys. */
+ * two a byte, in the panel's sixteen greys. */
 static void ink_rect(int x1, int y1, int x2, int y2)
 {
     long grey = 0;
@@ -228,19 +228,26 @@ static void ink_rect(int x1, int y1, int x2, int y2)
         for (int x = x1; x <= x2; x++) {
             int fx, fy;
             to_frame(x, y, &fx, &fy);
-            const uint8_t now = s_inks == 4 ? tn_ink_level(row[x], 4) : (uint8_t)(row[x] >= 128 ? 3 : 0);
 #if FRAME_BITS == 2
+            const uint8_t now = s_inks == 4 ? tn_ink_level(row[x], 4) : (uint8_t)(row[x] >= 128 ? 3 : 0);
             uint8_t *byte = s_frame + (size_t)fy * (EPD_WIDTH / 4) + fx / 4;
             int shift = 6 - 2 * (fx & 3);
             const uint8_t was = (uint8_t)((*byte >> shift) & 3);
             *byte = (uint8_t)((*byte & ~(3 << shift)) | (now << shift));
 #else
+            /* All sixteen of the panel's greys, dithered between: a soft
+             * shadow stays soft. For the count of grey areas below, a pixel
+             * is the nearest of the four inks. */
             uint8_t *byte = s_frame + (size_t)fy * (EPD_WIDTH / 2) + fx / 2;
             int shift = (fx & 1) ? 0 : 4;
-            const uint8_t was = (uint8_t)(((*byte >> shift) & 15) / 5);
-            *byte = (uint8_t)((*byte & ~(15 << shift)) | ((now * 5) << shift));
+            const uint8_t was16 = (uint8_t)((*byte >> shift) & 15), now16 = tn_ink_dither(row[x], 16, x, y);
+            *byte = (uint8_t)((*byte & ~(15 << shift)) | (now16 << shift));
+            const uint8_t was = (uint8_t)(was16 / 5), now = (uint8_t)(now16 / 5);
+            any_grey |= (now16 != 0 && now16 != 15) || (was16 != 0 && was16 != 15);
 #endif
+#if FRAME_BITS == 2
             any_grey |= now == 1 || now == 2 || was == 1 || was == 2;
+#endif
 
             const bool differs = was != now;
             if (now == last_new) { run_new++; changed_new += differs; } else { run_new = 1; changed_new = differs; last_new = now; }
