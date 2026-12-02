@@ -27,8 +27,9 @@ static const char *TAG = "native_net";
 #define RETRY_MAX_MS 30000
 
 typedef struct { char id[48]; char value[160]; } action_t;
+typedef struct { char key[64]; int w, h, inks; } image_ask_t;
 
-static QueueHandle_t s_to_ui, s_actions;
+static QueueHandle_t s_to_ui, s_actions, s_images;
 static uint32_t s_scene_crc;          /* of the scene the UI has */
 static volatile bool s_beat_done, s_ready, s_posting;
 
@@ -157,6 +158,43 @@ static void post_action(const action_t *a)
     ESP_LOGI(TAG, "action %s %s: %s, http %d in %lld ms", a->id, a->value, esp_err_to_name(err),
              esp_http_client_get_status_code(cli), now_ms() - t0);
     esp_http_client_cleanup(cli);
+    s_posting = false;
+}
+
+/* A picture, whole, to the UI: one byte a pixel for a paper glass. */
+static void fetch_image(const image_ask_t *ask)
+{
+    char what[160];
+    snprintf(what, sizeof what, "image/%s?w=%d&h=%d&inks=%d", ask->key, ask->w, ask->h, ask->inks);
+    const size_t want = (size_t)ask->w * ask->h;
+    uint8_t *px = NULL;
+    size_t used = 0;
+    int status = 0;
+    s_posting = true;
+    int64_t t0 = now_ms();
+    /* A dashboard is rendered when it is asked for, which takes the server a while. */
+    esp_http_client_handle_t cli = client(what, HTTP_METHOD_GET, 25000);
+    if (cli && esp_http_client_open(cli, 0) == ESP_OK) {
+        esp_http_client_fetch_headers(cli);
+        status = esp_http_client_get_status_code(cli);
+        if (status == 200) px = heap_caps_malloc(want, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        while (px && used < want) {
+            int n = esp_http_client_read(cli, (char *)px + used, (int)(want - used));
+            if (n <= 0) break;
+            used += (size_t)n;
+        }
+    }
+    if (cli) {
+        esp_http_client_close(cli);
+        esp_http_client_cleanup(cli);
+    }
+    if (px && used != want) {
+        free(px);
+        px = NULL;
+    }
+    ESP_LOGI(TAG, "picture %s %dx%d: http %d, %s in %lld ms", ask->key, ask->w, ask->h, status,
+             px ? "taken" : "none", now_ms() - t0);
+    to_ui_n(NATIVE_MSG_IMAGE, strdup(ask->key), (char *)px, (ask->w << 16) | ask->h);
     s_posting = false;
 }
 
@@ -302,6 +340,9 @@ static void net_task(void *arg)
 
         action_t action;
         while (xQueueReceive(s_actions, &action, 0) == pdTRUE) post_action(&action);
+        /* One picture a round, so a tap is not kept waiting behind several. */
+        image_ask_t ask;
+        if (xQueueReceive(s_images, &ask, 0) == pdTRUE) fetch_image(&ask);
     }
 }
 
@@ -314,9 +355,20 @@ void native_net_action(const char *id, const char *value_json)
     xQueueSend(s_actions, &a, 0);
 }
 
+bool native_net_image(const char *key, int w, int h, int inks)
+{
+    /* The first page is built, and asks, before the task is started. */
+    if (!s_images) s_images = xQueueCreate(12, sizeof(image_ask_t));
+    if (!s_images || w <= 0 || h <= 0 || w > 0xFFFF || h > 0xFFFF) return false;
+    image_ask_t ask = {.w = w, .h = h, .inks = inks};
+    snprintf(ask.key, sizeof ask.key, "%s", key);
+    return xQueueSend(s_images, &ask, 0) == pdTRUE;
+}
+
 bool native_net_settled(void)
 {
-    return s_beat_done && s_ready && !s_posting && s_actions && uxQueueMessagesWaiting(s_actions) == 0;
+    return s_beat_done && s_ready && !s_posting && s_actions && uxQueueMessagesWaiting(s_actions) == 0 &&
+           s_images && uxQueueMessagesWaiting(s_images) == 0;
 }
 
 void native_net_start(QueueHandle_t to_ui_queue, uint32_t scene_crc)
@@ -324,9 +376,10 @@ void native_net_start(QueueHandle_t to_ui_queue, uint32_t scene_crc)
     s_to_ui = to_ui_queue;
     s_scene_crc = scene_crc;
     s_actions = xQueueCreate(8, sizeof(action_t));
+    if (!s_images) s_images = xQueueCreate(12, sizeof(image_ask_t));
     s_line = heap_caps_malloc(LINE_MAX_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     s_data = heap_caps_malloc(LINE_MAX_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!s_actions || !s_line || !s_data) {
+    if (!s_actions || !s_images || !s_line || !s_data) {
         ESP_LOGE(TAG, "no memory for the connection");
         return;
     }

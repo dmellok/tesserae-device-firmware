@@ -52,13 +52,14 @@
 #ifndef NATIVE_UI_ROTATE
 #define NATIVE_UI_ROTATE 90
 #endif
-#if NATIVE_UI_ROTATE == 0
-#define UI_W EPD_WIDTH
-#define UI_H EPD_HEIGHT
-#else
-#define UI_W EPD_HEIGHT
-#define UI_H EPD_WIDTH
-#endif
+/* Which way the page lies is the scene's to say ("orientation": "portrait"
+ * stands it up). NATIVE_UI_ROTATE is the turn of a page lying down; one that
+ * stands is the panel's own frame, unturned. */
+#define TURN_LYING (NATIVE_UI_ROTATE ? NATIVE_UI_ROTATE : 90)
+static int s_turn = TURN_LYING;
+static int s_ui_w = EPD_HEIGHT, s_ui_h = EPD_WIDTH;
+#define UI_W s_ui_w
+#define UI_H s_ui_h
 
 #define SETTLE_MS 4000      /* greys owed and still for this long: one whole refresh */
 #define CLEAN_AFTER 60      /* this many partials in a row: one whole refresh */
@@ -120,25 +121,59 @@ static uint32_t tick(void) { return (uint32_t)now_ms(); }
 /* A pixel of the UI to its place in the panel's frame. */
 static inline void to_frame(int x, int y, int *fx, int *fy)
 {
-#if NATIVE_UI_ROTATE == 0
-    *fx = x; *fy = y;
-#elif NATIVE_UI_ROTATE == 90
-    *fx = EPD_WIDTH - 1 - y; *fy = x;
-#else
-    *fx = y; *fy = EPD_HEIGHT - 1 - x;
-#endif
+    if (s_turn == 0) { *fx = x; *fy = y; }
+    else if (s_turn == 90) { *fx = EPD_WIDTH - 1 - y; *fy = x; }
+    else { *fx = y; *fy = EPD_HEIGHT - 1 - x; }
 }
 
 /* And a touch, which the driver reports in the frame, to the UI. */
 static inline void to_ui(int fx, int fy, int *x, int *y)
 {
-#if NATIVE_UI_ROTATE == 0
-    *x = fx; *y = fy;
-#elif NATIVE_UI_ROTATE == 90
-    *x = fy; *y = EPD_WIDTH - 1 - fx;
-#else
-    *x = EPD_HEIGHT - 1 - fy; *y = fx;
-#endif
+    if (s_turn == 0) { *x = fx; *y = fy; }
+    else if (s_turn == 90) { *x = fy; *y = EPD_WIDTH - 1 - fx; }
+    else { *x = EPD_HEIGHT - 1 - fy; *y = fx; }
+}
+
+static lv_display_t *s_display;
+
+/* True when a scene asks to stand upright. Read off the text, before the
+ * renderer has it: the glass must be the right way round to build on. */
+static bool scene_upright(const char *json)
+{
+    const char *at = json ? strstr(json, "\"orientation\"") : NULL;
+    if (!at) return false;
+    at += strlen("\"orientation\"");
+    while (*at == ' ' || *at == ':' || *at == '\n' || *at == '\t') at++;
+    return strncmp(at, "\"portrait\"", 10) == 0;
+}
+
+/* Turn the glass for a scene. True when that changed anything. */
+static bool turn_for(const char *json)
+{
+    const int turn = scene_upright(json) ? 0 : TURN_LYING;
+    if (turn == s_turn && s_ui_w) return false;
+    s_turn = turn;
+    s_ui_w = turn == 0 ? EPD_WIDTH : EPD_HEIGHT;
+    s_ui_h = turn == 0 ? EPD_HEIGHT : EPD_WIDTH;
+    if (s_display) {
+        memset(s_luma, 0xFF, (size_t)UI_W * UI_H);
+        lv_display_set_resolution(s_display, UI_W, UI_H);
+        lv_display_set_buffers(s_display, s_luma, NULL, (uint32_t)UI_W * UI_H, LV_DISPLAY_RENDER_MODE_DIRECT);
+    }
+    ESP_LOGI(TAG, "the page %s: %dx%d", turn == 0 ? "stands" : "lies down", UI_W, UI_H);
+    return true;
+}
+
+/* Pictures the renderer has asked the server for and not yet had. A page is
+ * not printed for the first time while one is on its way: after a sleep the
+ * glass still shows it, and the page without it would not be taken as the same. */
+static int s_pictures_out;
+#define PICTURES_WAIT_MS 9000
+
+static void on_image_wanted(const char *key, int32_t w, int32_t h, void *ctx)
+{
+    (void)ctx;
+    if (native_net_image(key, (int)w, (int)h, s_inks)) s_pictures_out++;
 }
 
 static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *px)
@@ -288,9 +323,16 @@ static void take_messages(QueueHandle_t queue)
         if (msg.kind == NATIVE_MSG_CLOCK) {
             if (msg.n != s_kept_clock_offset_s) ESP_LOGI(TAG, "local time is UTC%+d min", (int)(msg.n / 60));
             s_kept_clock_offset_s = msg.n;
+        } else if (msg.kind == NATIVE_MSG_IMAGE) {
+            if (s_pictures_out > 0) s_pictures_out--;
+            const int w = msg.n >> 16, h = msg.n & 0xFFFF;
+            if (msg.b && !tn_set_image(s_tn, msg.a, w, h, (const uint8_t *)msg.b))
+                ESP_LOGW(TAG, "picture %s %dx%d was not taken", msg.a, w, h);
         } else if (msg.kind == NATIVE_MSG_SCENE) {
             char err[96];
             int64_t t0 = now_ms();
+            s_pictures_out = 0;   /* the old page's pictures are no longer waited for */
+            turn_for(msg.a);
             if (tn_load(s_tn, msg.a, err, sizeof err)) {
                 s_scene_crc = native_store_crc(msg.a, strlen(msg.a));
                 ESP_LOGI(TAG, "scene from the server built in %lld ms", now_ms() - t0);
@@ -423,7 +465,10 @@ void native_run(int woke_key)
     s_woke = s_kept_magic == KEPT_MAGIC && esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_UNDEFINED;
     if (!s_woke) { s_kept_magic = 0; s_kept_values_len = 0; }
     s_time_held = s_woke;
-    ESP_LOGW(TAG, "NATIVE_UI: %dx%d, turned %d, %s", UI_W, UI_H, NATIVE_UI_ROTATE, s_woke ? "a wake" : "a cold start");
+    /* The scene kept in flash says which way the page lies. */
+    char *kept = native_store_load(&s_scene_crc);
+    turn_for(kept);
+    ESP_LOGW(TAG, "NATIVE_UI: %dx%d, turned %d, %s", UI_W, UI_H, s_turn, s_woke ? "a wake" : "a cold start");
     s_luma = heap_caps_malloc((size_t)UI_W * UI_H, TESSERAE_FB_CAPS);
     s_frame = heap_caps_malloc(EPD_BUF_BYTES, TESSERAE_FB_CAPS);
     if (!s_luma || !s_frame) {
@@ -443,7 +488,7 @@ void native_run(int woke_key)
 
     lv_init();
     lv_tick_set_cb(tick);
-    lv_display_t *display = lv_display_create(UI_W, UI_H);
+    lv_display_t *display = s_display = lv_display_create(UI_W, UI_H);
     lv_display_set_color_format(display, LV_COLOR_FORMAT_L8);
     lv_display_set_buffers(display, s_luma, NULL, (uint32_t)UI_W * UI_H, LV_DISPLAY_RENDER_MODE_DIRECT);
     lv_display_set_flush_cb(display, flush);
@@ -453,7 +498,7 @@ void native_run(int woke_key)
         lv_indev_set_read_cb(indev, pointer);
     }
 
-    tn_host_t host = {.action = on_action, .local_time = local_time};
+    tn_host_t host = {.action = on_action, .local_time = local_time, .image_wanted = on_image_wanted};
     if (ssd1677_gray_is_ssd2677()) {
         s_inks = 2;
         ESP_LOGW(TAG, "SSD2677: black and white, so its partial refresh can be used");
@@ -466,7 +511,6 @@ void native_run(int woke_key)
      * values of before the sleep go in first, so the page comes out as the
      * glass has it. */
     const bool online = native_net_configured();
-    char *kept = native_store_load(&s_scene_crc);
     if (s_tn && s_woke && s_kept_values_len) tn_set_values_json(s_tn, s_kept_values);
     bool loaded = s_tn && kept && tn_load(s_tn, kept, err, sizeof err);
     if (kept && !loaded) { ESP_LOGW(TAG, "the kept scene was refused: %s", err); s_scene_crc = 0; }
@@ -491,7 +535,9 @@ void native_run(int woke_key)
         if (from_net) take_messages(from_net);
         int64_t d0 = now_ms();
         uint32_t wait = lv_timer_handler();
-        if (s_dirty && s_round_done) {
+        if (s_first && s_pictures_out > 0 && online && now_ms() - started_ms < PICTURES_WAIT_MS) {
+            /* The first picture of the page waits for its pictures. */
+        } else if (s_dirty && s_round_done) {
             ESP_LOGI(TAG, "drawn in %lld ms", now_ms() - d0);
             print();
         } else if (s_greys_owed && now_ms() - s_last_print_ms > SETTLE_MS) {

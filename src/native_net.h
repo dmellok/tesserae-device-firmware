@@ -9,6 +9,8 @@
  *                                              event: ready  (every value has been said once)
  *                                              event: scene  (the scene changed: fetch it again)
  *   POST /api/v1/device/<id>/native/action   {"id": action id, "value": v}
+ *   GET  /api/v1/device/<id>/native/image/<key>?w=&h=&inks=
+ *                                            a picture, as raw pixels of the glass
  *
  * all with the device's bearer token. It also sends the heartbeat every device
  * sends (POST .../status, through native_beat() in main.c), which is what
@@ -29,6 +31,7 @@ typedef enum {
     NATIVE_MSG_SCENE,   /* a: the scene JSON */
     NATIVE_MSG_VALUE,   /* a: the key, b: its value as JSON */
     NATIVE_MSG_CLOCK,   /* n: local time's offset from UTC, seconds */
+    NATIVE_MSG_IMAGE,   /* a: the key, b: the pixels (NULL: there is none), n: width << 16 | height */
 } native_msg_kind_t;
 
 /* Both strings are malloc'd; whoever takes the message frees them. */
@@ -54,3 +57,8 @@ bool native_net_settled(void);
 
 /* Ask the server for an action. Safe from the UI task: it only queues. */
 void native_net_action(const char *id, const char *value_json);
+
+/* Ask the server for the picture a key names, w x h in the glass's inks. It
+ * comes back as a NATIVE_MSG_IMAGE, with no pixels when there is none. False
+ * when it could not even be asked for. Safe from the UI task. */
+bool native_net_image(const char *key, int w, int h, int inks);
