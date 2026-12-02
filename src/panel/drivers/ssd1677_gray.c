@@ -1916,10 +1916,32 @@ static void ssd2677_partial_two_tone(const uint8_t *image, int x, int y, int w, 
 
     gpio_set_level(EPD_PIN_CS, 0);
     send_cmd(S26_DATA);
+    /* A byte of pixels that stay as they are, as its sixteen bits of
+     * (old, new) pairs: each bit twice. Most of a frame is this. */
+    static uint16_t same[256];
+    if (!same[255])
+        for (int v = 0; v < 256; v++) {
+            uint16_t pairs = 0;
+            for (int i = 7; i >= 0; i--) pairs = (uint16_t)((pairs << 2) | (((v >> i) & 1) * 3));
+            same[v] = pairs;
+        }
+
     for (int cy = 0; cy < EPD_PANEL_SCAN_H; cy++) {
         uint8_t *sh = s_shadow + (size_t)cy * SHADOW_STRIDE;
         for (int b = 0; b < SHADOW_STRIDE; b++) {
             const uint8_t oldb = sh[b];
+            /* The scan runs along one side of the frame, so a byte's eight
+             * pixels lie in a line: with both its ends on one side of the
+             * rectangle, none of it is inside. */
+            int ax, ay, bx, by;
+            s26_frame_xy(b * 8, cy, &ax, &ay);
+            s26_frame_xy(b * 8 + 7, cy, &bx, &by);
+            if ((ax < x && bx < x) || (ax >= x + w && bx >= x + w) || (ay < y && by < y) ||
+                (ay >= y + h && by >= y + h)) {
+                row[b * 2]     = (uint8_t)(same[oldb] >> 8);
+                row[b * 2 + 1] = (uint8_t)same[oldb];
+                continue;
+            }
             uint8_t newb = oldb;
             for (int k = 0; k < 8; k++) {
                 int fx, fy;
