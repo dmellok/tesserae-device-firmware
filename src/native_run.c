@@ -362,7 +362,12 @@ static void print(void)
      * way to turn a page. A turn goes out in the grey waveform like any other
      * change, in a second and a half, and the glass is owed a whole refresh
      * for when it has been left alone a while. */
-    if (large && !s_first) s_clean_owed = true;
+    {   /* owed for a page that was turned, not for a change that was merely large */
+        static int printed_page = -1;
+        const int page_now = tn_page(s_tn);
+        if (!s_first && printed_page >= 0 && page_now != printed_page) s_clean_owed = true;
+        printed_page = page_now;
+    }
     large = false;
 #endif
     if (s_first || large || !epd_supports_partial() || !epd_partial_is_rect_safe(EPD_RF_DU)) {
