@@ -52,6 +52,9 @@
 #include "touch3_run.h"     /* touch v3: device-drawn primitives (no-op w/o touch) */
 #include "sse_client.h"     /* proto2 push transport (kiosk mode only) */
 #include "overlay.h"        /* pure overlay engine (used by OVERLAY_SELFTEST) */
+#ifdef NATIVE_UI
+#include "native_run.h"
+#endif
 #include "touch3.h"         /* pure touch-v3 engine (used by TOUCH3_SELFTEST) */
 #include "deck_cache.h"     /* + sdcard.h/deck.h: DECK_SD_SELFTEST round trip */
 #include "sdcard.h"
@@ -2667,6 +2670,12 @@ void app_main(void)
      * + divider. No networking. Enable with -DBATTERY_DEBUG_SWEEP. */
     ESP_LOGW(TAG, "BATTERY_DEBUG_SWEEP: logging ADC channels (no networking)");
     battery_debug_sweep();   /* never returns */
+#endif
+
+#ifdef NATIVE_UI
+    /* Native-UI bring-up: the on-device renderer draws a built-in scene, taps
+     * and all. No networking. See native_run.h. */
+    native_run();   /* never returns */
 #endif
 
 #ifdef EPD_SELFTEST

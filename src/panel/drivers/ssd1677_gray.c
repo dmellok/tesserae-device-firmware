@@ -531,6 +531,37 @@ static esp_err_t ssd1677_port_init(void)
 static uint8_t *s_shadow;              /* 1bpp, controller rows, 1 = white */
 static bool     s_shadow_valid;        /* false until the next full paint   */
 static bool     s_partial_since_full;  /* a partial ran: temp + border dirty */
+/* True while the controller's RAM still holds what the last partial left: both
+ * planes equal to the shadow everywhere, but for 0x26 inside s_ram_win, which
+ * has the bits from before that partial. The next partial then only brings
+ * that window of 0x26 up to date instead of writing both planes panel-wide.
+ * Anything that resets the controller or writes grey planes clears it. */
+static bool     s_ram_mono;
+static struct { int cx0, cx1, cy0, cy1; } s_ram_win;   /* cx1, cy1 exclusive */
+/* The fast partial (SSD1677_FAST_PARTIAL, below the two-tone one) loads a
+ * waveform of its own into the controller's registers and leaves drive codes,
+ * not a picture, in its RAM. s_ram_codes: both planes are zero everywhere but
+ * inside s_ram_win. s_lut_dirty: the registers hold that waveform and its
+ * voltages, so the next full paint starts from a fresh init. */
+static bool     s_ram_codes;
+static bool     s_lut_dirty;
+#ifndef SSD1677_FAST_PARTIAL
+#define SSD1677_FAST_PARTIAL 0
+#endif
+/* The fast partial does not wait for the controller to take its drive voltages
+ * down after the last step (that is most of a short refresh's time). Whatever
+ * talks to the controller next waits here first. */
+static bool     s_power_down_pending;
+static void fast_power_settled(void)
+{
+    if (s_power_down_pending) { wait_idle(); s_power_down_pending = false; }
+}
+#if SSD1677_FAST_PARTIAL
+/* What the glass shows, two bits a pixel in the frame's own layout: the fast
+ * partial has to know a pixel's grey, not only its light or dark half, to
+ * tell what to drive. Kept with the shadow and valid when it is. */
+static uint8_t *s_shown;
+#endif
 static void shadow_rebuild(const uint8_t *image);
 #endif
 
@@ -542,6 +573,12 @@ static void ssd1677_init(void)
 #endif
 #if EPD_HAVE_SSD2677
     if (ssd2677_detect()) { ssd2677_init(); return; }
+#endif
+#ifndef EPD_MONO
+    s_ram_mono = false;   /* a reset leaves nothing in RAM to build on */
+    s_ram_codes = false;
+    s_lut_dirty = false;  /* and puts the waveform registers back */
+    s_power_down_pending = false;
 #endif
     hw_reset();
     wait_idle();
@@ -699,6 +736,16 @@ static void ssd1677_display(const uint8_t *image)
     mono_send_plane(image);
     trigger_refresh_mode(SSD_UPD_MONO, "refresh");
 #else
+    fast_power_settled();
+    if (s_lut_dirty) {
+        /* A fast partial left its own waveform and voltages in the registers.
+         * The 4-gray refresh reads the panel's own, so start from a reset. */
+        bus_release();
+        ssd1677_init();
+        bus_hold();
+    }
+    s_ram_mono = false;   /* the RAM takes the two grey planes */
+    s_ram_codes = false;
     gray_send_plane(SSD_DTM1, image, 1);
     gray_send_plane(SSD_DTM2, image, 2);
     /* A partial refresh (0xFF) reloads the measured temperature and parks the
@@ -761,6 +808,9 @@ static void ssd1677_clear(uint8_t color)
 
     gpio_set_level(EPD_PIN_CS, 0);
     send_cmd(SSD_DTM1);
+    fast_power_settled();
+    s_ram_mono = false;   /* the RAM takes two solid planes */
+    s_ram_codes = false;
     gray_send_solid_rows(p1, EPD_PANEL_SCAN_H);
     gpio_set_level(EPD_PIN_CS, 1);
 
@@ -943,9 +993,16 @@ static void ssd1677_sleep(void)
     } else
 #endif
     {
+#ifndef EPD_MONO
+        fast_power_settled();
+#endif
         static const uint8_t DEEP[] = {0x01};
         cmd_data(SSD_SLEEP, DEEP, sizeof DEEP);
     }
+#ifndef EPD_MONO
+    s_ram_mono = false;   /* the rail is cut below: the RAM does not survive it */
+    s_ram_codes = false;
+#endif
     vTaskDelay(pdMS_TO_TICKS(100));
 #if EPD_HAVE_EN
 #  ifdef BOARD_FRONTLIGHT_M5PM1
@@ -1021,6 +1078,11 @@ static void shadow_rebuild(const uint8_t *image)
             row[b] = o;
         }
     }
+#if SSD1677_FAST_PARTIAL
+    if (!s_shown) s_shown = heap_caps_malloc(EPD_BUF_BYTES, TESSERAE_FB_CAPS);
+    if (!s_shown) { ESP_LOGW(TAG, "no memory for the shown frame"); s_shadow_valid = false; return; }
+    memcpy(s_shown, image, EPD_BUF_BYTES);
+#endif
     s_shadow_valid = true;
 }
 
@@ -1039,6 +1101,223 @@ static void set_ram_window(int cx0, int cx1, int cy0, int cy1)
     cmd_data(SSD_RAM_X_ADDR, xa, sizeof xa);
     cmd_data(SSD_RAM_Y_ADDR, ya, sizeof ya);
 }
+
+/* ---------- fast partial (opt-in: -DSSD1677_FAST_PARTIAL=1) ----------
+ *
+ * The two-tone partial below runs the panel's own partial waveform, which
+ * takes about 620 ms whatever changed and prints black and white only. This
+ * one loads short waveforms of its own into the controller's registers and
+ * drives only the pixels that change, in up to two steps:
+ *
+ * 1. To the ends. A pixel that changed and is not yet at the black or white
+ *    end of its new ink's half is driven there:
+ *
+ *      code  0x26 0x24   drive
+ *       0     0    0     none (the pixel keeps what it shows)
+ *       1     0    1     towards black, SSD1677_FAST_BLACK_FRAMES frames
+ *       2     1    0     towards white, SSD1677_FAST_WHITE_FRAMES frames
+ *
+ * 2. Greys, only when a changed pixel is to be grey. From the end step 1 left
+ *    it at, a short pulse the other way: towards black for the light grey
+ *    (SSD1677_FAST_LIGHT_FRAMES, code 1), towards white for the dark one
+ *    (SSD1677_FAST_DARK_FRAMES, code 2).
+ *
+ * The two planes of RAM say each pixel's code, so outside the window both are
+ * zero. The register layout (0x32: five rows of ten bytes of voltage choices,
+ * two bits a frame, 01 towards black and 10 towards white on this panel; ten
+ * groups of five timing bytes; five frame rates), the voltages and the update
+ * byte 0xCF are those of the open-x4-epaper community SDK's grey pass for
+ * this controller (MIT). Making greys as a second step after a black-and-white
+ * one, and the two pulse lengths (five and four frames, measured on a
+ * reTerminal Sticky against the greys of the panel's own waveform), follow
+ * Tessera's SSD1677 grey-parts driver (github.com/MaxGramser/
+ * homeassistant_espscreen, components/paper_glass/grey_parts.h, AGPL-3.0).
+ * The frame counts of step 1 are this driver's own, tuned by eye on a unit
+ * (2026-12-02: 16 and 16 gave a black as black as a full refresh's, a clean
+ * white and no ghosting over repeated toggles).
+ *
+ * Greys made by a pulse are a little less even than a full refresh's. Not
+ * temperature compensated. Unverified off the bench, which is why it is
+ * opt-in. */
+#if SSD1677_FAST_PARTIAL
+#ifndef SSD1677_FAST_BLACK_FRAMES
+#define SSD1677_FAST_BLACK_FRAMES 16
+#endif
+#ifndef SSD1677_FAST_WHITE_FRAMES
+#define SSD1677_FAST_WHITE_FRAMES 16
+#endif
+#ifndef SSD1677_FAST_LIGHT_FRAMES
+#define SSD1677_FAST_LIGHT_FRAMES 5
+#endif
+#ifndef SSD1677_FAST_DARK_FRAMES
+#define SSD1677_FAST_DARK_FRAMES 4
+#endif
+#define FAST_LUT_BYTES 105
+#define FAST_MAX_FRAMES 40   /* ten groups of four one-frame phases */
+
+/* Update bytes for the register waveform. Most of a short refresh is not the
+ * driving but the controller bringing its drive voltages up and taking them
+ * down again (measured on a unit, 2026-12-02: with 0xCF, which does both, 16
+ * frames took 313 ms and 5 frames 256 ms: about 5 ms a frame and 230 ms around
+ * them). So each step displays and leaves the voltages up, and after the last
+ * one the controller is told to take them down without being waited for
+ * (fast_power_settled). */
+#define FAST_UPD_STAY  0xcc   /* clock and analog on, display, stay on */
+#define FAST_UPD_SHOW  0x0c   /* display, with what is already on */
+#define FAST_UPD_DOWN  0x03   /* analog off, clock off */
+
+/* Load a waveform that drives code 1 towards black and code 2 towards white
+ * for the given numbers of frames, and refresh with it. */
+static void fast_refresh(int black, int white, uint8_t update, const char *what)
+{
+    uint8_t lut[FAST_LUT_BYTES];
+    memset(lut, 0, sizeof lut);
+    if (black > FAST_MAX_FRAMES) black = FAST_MAX_FRAMES;
+    if (white > FAST_MAX_FRAMES) white = FAST_MAX_FRAMES;
+    for (int f = 0; f < black; f++) lut[10 + f / 4] |= (uint8_t)(1 << (6 - 2 * (f % 4)));
+    for (int f = 0; f < white; f++) lut[20 + f / 4] |= (uint8_t)(2 << (6 - 2 * (f % 4)));
+    const int frames = black > white ? black : white;
+    for (int f = 0; f < frames; f++) lut[50 + (f / 4) * 5 + f % 4] = 1;
+    for (int i = 100; i < 105; i++) lut[i] = 0x8f;
+
+    static const uint8_t BORDER_HIZ[] = {0xc0};
+    static const uint8_t VGH[] = {0x17};
+    static const uint8_t VSH_VSL[] = {0x41, 0xa8, 0x32};
+    static const uint8_t VCOM[] = {0x30};
+    cmd_data(SSD_BORDER, BORDER_HIZ, sizeof BORDER_HIZ);
+    cmd_data(0x32, lut, sizeof lut);
+    cmd_data(0x03, VGH, sizeof VGH);
+    cmd_data(0x04, VSH_VSL, sizeof VSH_VSL);
+    cmd_data(0x2c, VCOM, sizeof VCOM);
+    s_lut_dirty = true;
+    trigger_refresh_mode(update, what);
+}
+
+/* Zero one window of both planes: code 0, not driven. */
+static void fast_zero_window(int cx0, int cx1, int cy0, int cy1)
+{
+    static const uint8_t ZEROS[EPD_PANEL_SCAN_W / 8] = {0};
+    static const uint8_t PLANES[] = {SSD_DTM1, SSD_DTM2};
+    for (size_t p = 0; p < sizeof PLANES; p++) {
+        set_ram_window(cx0, cx1 - 1, cy0, cy1 - 1);
+        gpio_set_level(EPD_PIN_CS, 0);
+        send_cmd(PLANES[p]);
+        for (int cy = cy0; cy < cy1; cy++) send_data(ZEROS, (size_t)((cx1 - cx0) / 8));
+        gpio_set_level(EPD_PIN_CS, 1);
+    }
+}
+
+/* One pixel of the shown frame, at controller coordinates (scan_px's inverse). */
+static inline void shown_put(int cx, int cy, uint8_t level)
+{
+    const int my = mirror_y(cy);
+#if EPD_SSD1677_TRANSPOSE
+    const int fx = my, fy = cx;
+#else
+    const int fx = cx, fy = my;
+#endif
+    uint8_t *b = s_shown + (size_t)fy * (EPD_WIDTH / 4) + (fx >> 2);
+    const int shift = (3 - (fx & 3)) * 2;
+    *b = (uint8_t)((*b & ~(3 << shift)) | (level << shift));
+}
+
+/* Write the codes of one step into both planes of the window. Returns bit 0
+ * when this step has a pixel to drive, and bit 1 when step 2 will have. */
+static int fast_write_codes(const uint8_t *image, int cx0, int cx1, int cy0, int cy1, int step)
+{
+    const int nb = (cx1 - cx0) / 8;
+    int found = 0;
+    for (int plane = 0; plane < 2; plane++) {
+        set_ram_window(cx0, cx1 - 1, cy0, cy1 - 1);
+        gpio_set_level(EPD_PIN_CS, 0);
+        send_cmd(plane == 0 ? SSD_DTM1 : SSD_DTM2);
+        for (int cy = cy0; cy < cy1; cy++) {
+            uint8_t row[EPD_PANEL_SCAN_W / 8];
+            for (int b = 0; b < nb; b++) {
+                uint8_t bits = 0;
+                for (int k = 0; k < 8; k++) {
+                    const int cx = cx0 + b * 8 + k;
+                    const uint8_t was = scan_px(s_shown, cx, cy), now = scan_px(image, cx, cy);
+                    bool black = false, white = false;   /* code 1, code 2 */
+                    if (was != now) {
+                        if (step == 1) {
+                            black = now <= 1 && was != 0;
+                            white = now >= 2 && was != 3;
+                            if (now == 1 || now == 2) found |= 2;
+                        } else {
+                            black = now == 2;   /* the light grey, from white */
+                            white = now == 1;   /* the dark grey, from black */
+                        }
+                    }
+                    bits = (uint8_t)((bits << 1) | ((plane == 0 ? black : white) ? 1 : 0));
+                }
+                row[b] = bits;
+                if (bits) found |= 1;
+            }
+            send_data(row, (size_t)nb);
+        }
+        gpio_set_level(EPD_PIN_CS, 1);
+    }
+    return found;
+}
+
+/* The window in controller pixels, column range byte-aligned, ends exclusive. */
+static void ssd1677_partial_fast(const uint8_t *image, int cx0, int cx1, int cy0, int cy1)
+{
+    int64_t t0 = esp_timer_get_time();
+    bus_hold();
+    fast_power_settled();
+
+    if (s_ram_codes) fast_zero_window(s_ram_win.cx0, s_ram_win.cx1, s_ram_win.cy0, s_ram_win.cy1);
+    else             fast_zero_window(0, EPD_PANEL_SCAN_W, 0, EPD_PANEL_SCAN_H);
+    s_ram_codes = true;
+    s_ram_mono = false;
+    s_ram_win.cx0 = cx0; s_ram_win.cx1 = cx1; s_ram_win.cy0 = cy0; s_ram_win.cy1 = cy1;
+
+    const int found = fast_write_codes(image, cx0, cx1, cy0, cy1, 1);
+    /* Step 2 always follows when a changed pixel is to be grey (bit 1), and
+     * it is what takes the voltages down again. */
+    if (found & 1)
+        fast_refresh(SSD1677_FAST_BLACK_FRAMES, SSD1677_FAST_WHITE_FRAMES, FAST_UPD_STAY, "fast partial, to the ends");
+    const bool greys = (found & 2) != 0;
+    if (greys) {
+        fast_write_codes(image, cx0, cx1, cy0, cy1, 2);
+        /* With the voltages already up from step 1, display alone. */
+        fast_refresh(SSD1677_FAST_LIGHT_FRAMES, SSD1677_FAST_DARK_FRAMES,
+                     (found & 1) ? FAST_UPD_SHOW : FAST_UPD_STAY, "fast partial, greys");
+    }
+    /* Leave the window at the full panel for whatever paints next, before the
+     * controller is busy again. */
+    set_ram_window(0, EPD_PANEL_SCAN_W - 1, 0, EPD_PANEL_SCAN_H - 1);
+    if (found) {
+        /* Voltages down, in the controller's own time. */
+        static const uint8_t DOWN[] = {FAST_UPD_DOWN};
+        cmd_data(SSD_UPD_CTRL, DOWN, sizeof DOWN);
+        cmd_data(SSD_TRIGGER, NULL, 0);
+        s_power_down_pending = true;
+    }
+
+    /* What the glass shows now, for the next partial: the frame and the shadow. */
+    for (int cy = cy0; cy < cy1; cy++) {
+        uint8_t *sh = s_shadow + (size_t)cy * SHADOW_STRIDE + cx0 / 8;
+        for (int cx = cx0; cx < cx1; cx += 8) {
+            uint8_t o = 0;
+            for (int k = 0; k < 8; k++) {
+                const uint8_t now = scan_px(image, cx + k, cy);
+                shown_put(cx + k, cy, now);
+                o = (uint8_t)((o << 1) | mono_bit_of_gray(now));
+            }
+            *sh++ = o;
+        }
+    }
+
+    bus_release();
+    s_partial_since_full = true;
+    ESP_LOGI(TAG, "fast partial scan cols %d..%d rows %d..%d in %lld ms%s%s",
+             cx0, cx1 - 1, cy0, cy1 - 1, (long long)((esp_timer_get_time() - t0) / 1000),
+             (found & 1) ? "" : ", nothing to the ends", greys ? ", greys" : "");
+}
+#endif /* SSD1677_FAST_PARTIAL */
 
 static void ssd1677_partial_two_tone(const uint8_t *image, int x, int y, int w, int h)
 {
@@ -1081,30 +1360,50 @@ static void ssd1677_partial_two_tone(const uint8_t *image, int x, int y, int w, 
     const int nb = (cx1 - cx0) / 8;      /* bytes per window row */
     const int cy1 = cy0 + cyh;           /* exclusive */
 
+#if SSD1677_FAST_PARTIAL
+    ssd1677_partial_fast(image, cx0, cx1, cy0, cy1);
+    return;
+#endif
+
     int64_t t0 = esp_timer_get_time();
     bus_hold();
 
-    /* Seed BOTH planes, panel-wide, from the shadow first. The partial
-     * waveform runs over the whole panel, not just the window we write:
-     * every pixel whose 0x24 and 0x26 bits differ gets driven. After a gray
-     * paint the RAM holds the two gray planes, which differ for every grey
-     * pixel, so a window update dimmed the rest of the page (seen on the
-     * bench). With both planes equal to the mono shadow everywhere, every
-     * pixel outside the window is "no change" and keeps whatever grey the
-     * glass shows. Two plane writes cost about 200 ms on this bus, paid on
-     * every partial because the panel is power-cycled between them. */
-    set_ram_window(0, EPD_PANEL_SCAN_W - 1, 0, EPD_PANEL_SCAN_H - 1);
-    gpio_set_level(EPD_PIN_CS, 0);
-    send_cmd(SSD_DTM1);
-    for (int cy = 0; cy < EPD_PANEL_SCAN_H; cy++)
-        send_data(s_shadow + (size_t)cy * SHADOW_STRIDE, SHADOW_STRIDE);
-    gpio_set_level(EPD_PIN_CS, 1);
-    set_ram_window(0, EPD_PANEL_SCAN_W - 1, 0, EPD_PANEL_SCAN_H - 1);
-    gpio_set_level(EPD_PIN_CS, 0);
-    send_cmd(SSD_DTM2);
-    for (int cy = 0; cy < EPD_PANEL_SCAN_H; cy++)
-        send_data(s_shadow + (size_t)cy * SHADOW_STRIDE, SHADOW_STRIDE);
-    gpio_set_level(EPD_PIN_CS, 1);
+    if (s_ram_mono) {
+        /* The RAM is as the last partial left it (see s_ram_mono): only that
+         * partial's window of 0x26 is behind, so only it is written. This is
+         * the common case while the panel stays up between partials, and it
+         * saves the two panel-wide plane writes below (about 200 ms). */
+        const int pnb = (s_ram_win.cx1 - s_ram_win.cx0) / 8;
+        set_ram_window(s_ram_win.cx0, s_ram_win.cx1 - 1, s_ram_win.cy0, s_ram_win.cy1 - 1);
+        gpio_set_level(EPD_PIN_CS, 0);
+        send_cmd(SSD_DTM2);
+        for (int cy = s_ram_win.cy0; cy < s_ram_win.cy1; cy++)
+            send_data(s_shadow + (size_t)cy * SHADOW_STRIDE + s_ram_win.cx0 / 8, (size_t)pnb);
+        gpio_set_level(EPD_PIN_CS, 1);
+    } else {
+        /* Seed BOTH planes, panel-wide, from the shadow first. The partial
+         * waveform runs over the whole panel, not just the window we write:
+         * every pixel whose 0x24 and 0x26 bits differ gets driven. After a gray
+         * paint the RAM holds the two gray planes, which differ for every grey
+         * pixel, so a window update dimmed the rest of the page (seen on the
+         * bench). With both planes equal to the mono shadow everywhere, every
+         * pixel outside the window is "no change" and keeps whatever grey the
+         * glass shows. Two plane writes cost about 200 ms on this bus, paid on
+         * the first partial after a full paint or an init, and on every
+         * partial where the panel is power-cycled between them. */
+        set_ram_window(0, EPD_PANEL_SCAN_W - 1, 0, EPD_PANEL_SCAN_H - 1);
+        gpio_set_level(EPD_PIN_CS, 0);
+        send_cmd(SSD_DTM1);
+        for (int cy = 0; cy < EPD_PANEL_SCAN_H; cy++)
+            send_data(s_shadow + (size_t)cy * SHADOW_STRIDE, SHADOW_STRIDE);
+        gpio_set_level(EPD_PIN_CS, 1);
+        set_ram_window(0, EPD_PANEL_SCAN_W - 1, 0, EPD_PANEL_SCAN_H - 1);
+        gpio_set_level(EPD_PIN_CS, 0);
+        send_cmd(SSD_DTM2);
+        for (int cy = 0; cy < EPD_PANEL_SCAN_H; cy++)
+            send_data(s_shadow + (size_t)cy * SHADOW_STRIDE, SHADOW_STRIDE);
+        gpio_set_level(EPD_PIN_CS, 1);
+    }
 
     /* New bits into 0x24 for the window only, row by row (the row buffer
      * lives on the stack, in internal RAM, which is what the SPI path wants).
@@ -1143,6 +1442,8 @@ static void ssd1677_partial_two_tone(const uint8_t *image, int x, int y, int w, 
     set_ram_window(0, EPD_PANEL_SCAN_W - 1, 0, EPD_PANEL_SCAN_H - 1);
     bus_release();
     s_partial_since_full = true;
+    s_ram_mono = true;
+    s_ram_win.cx0 = cx0; s_ram_win.cx1 = cx1; s_ram_win.cy0 = cy0; s_ram_win.cy1 = cy1;
     ESP_LOGI(TAG, "partial (%d,%d %dx%d) -> scan cols %d..%d rows %d..%d in %lld ms",
              x, y, w, h, cx0, cx1 - 1, cy0, cy1 - 1,
              (long long)((esp_timer_get_time() - t0) / 1000));
