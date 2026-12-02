@@ -17,6 +17,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Native screens: the renderer gains graphs as bars or with a second series, a stepper with large keys, a segmented control, keys with a word under the icon, keys and boxes that need a long press, boxes that act as switches, and numbers with a unit in any text.
 
+- Native screens: the renderer follows colours that are values (a page can take the colours of an album's cover), and rings, bars and numbers ease to a value that arrives on a lit glass. Nothing changes on paper.
+
 - SSD1677 (the reTerminal Sticky's first controller), opt-in with `-DSSD1677_FAST_PARTIAL=1` and on in the native env: a partial refresh from a waveform the driver loads itself, which drives only the pixels that change (16 frames to black or white) and then gives the ones that are to be grey a short pulse. On a unit a card's update took about 320 ms where the panel's own partial waveform took about 890 ms and printed black and white only. Not temperature compensated and not run outside a room; the frame firmware does not use it.
 
 - SSD2677 (later reTerminal Sticky units): the native UI draws in black and white on this controller, where its own partial refresh has no greys to disturb, and turns that partial on (`EPD_SSD2677_PARTIAL=1` in the native env only). About 550 ms an update against 1.6 s for a full repaint. The frame firmware is unchanged: partials stay off there.
