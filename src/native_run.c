@@ -95,7 +95,14 @@ static const char *TAG = "native";
 
 static uint8_t *s_luma;   /* UI_W x UI_H, what LVGL draws */
 static uint8_t *s_frame;  /* EPD_BUF_BYTES, what the panel takes */
-#ifdef PANEL_DRIVER_IT8951_GRAY
+/* Quick waveform first, greys after. OFF: tried on an E1003 (2026-12-03) and
+ * the driver's own note held, its A2 ghosts too heavily on this glass to use.
+ * Pages came out one on top of another and the glass went dark. Every partial
+ * now goes out in the grey waveform the driver names as its interactive one,
+ * and a page turn is a whole refresh, which is clean. The code stays for a
+ * panel whose quick waveform is fit to use. */
+#define IT8951_QUICK_FIRST 0
+#if defined(PANEL_DRIVER_IT8951_GRAY) && IT8951_QUICK_FIRST
 /* The same picture in black and white alone. This controller's quick waveform
  * takes only those two, and its grey one is slow: so a change that has greys
  * in it is first printed from here, at once, and its greys follow when the
@@ -118,6 +125,8 @@ static int s_partials;         /* since the last whole refresh */
 static long s_grey_changed;    /* pixels of grey area the last ink_rect changed */
 static bool s_rect_grey;       /* the last ink_rect had a grey in it, before or now */
 static bool s_greys_owed;      /* a partial cut an area of grey to black and white */
+static bool s_clean_owed;      /* a page was turned without a whole refresh: one is owed at rest */
+#define CLEAN_AT_REST_MS 20000
 static int64_t s_last_print_ms;
 
 /* ---- what is kept over a deep sleep (RTC memory) ---------------------------
@@ -244,17 +253,25 @@ static void ink_rect(int x1, int y1, int x2, int y2)
         x2 |= 1;
         for (int y = y1; y <= y2; y++) {
             const uint8_t *row = s_luma + (size_t)y * UI_W;
-            uint8_t *fb = s_frame + (size_t)y * (EPD_WIDTH / 2) + x1 / 2, *bw = s_bw + (size_t)y * (EPD_WIDTH / 2) + x1 / 2;
+            uint8_t *fb = s_frame + (size_t)y * (EPD_WIDTH / 2) + x1 / 2;
+#if IT8951_QUICK_FIRST
+            uint8_t *bw = s_bw + (size_t)y * (EPD_WIDTH / 2) + x1 / 2;
+#endif
             const uint8_t *th = BAYER[y & 3];
-            for (int x = x1; x <= x2; x += 2, fb++, bw++) {
+            for (int x = x1; x <= x2; x += 2, fb++) {
                 const int a = row[x] * 15, b = row[x + 1] * 15;
                 const uint8_t na = (uint8_t)(a / 255 + ((a % 255) * 16 > (th[x & 3] * 2 + 1) * 255 / 2));
                 const uint8_t nb = (uint8_t)(b / 255 + ((b % 255) * 16 > (th[(x + 1) & 3] * 2 + 1) * 255 / 2));
                 const uint8_t now = (uint8_t)(na << 4 | nb), was = *fb;
                 *fb = now;
+#if IT8951_QUICK_FIRST
                 *bw = (uint8_t)((row[x] >= 128 ? 0xF0 : 0) | (row[x + 1] >= 128 ? 0x0F : 0));
+#endif
                 /* A grey, before or now: a nibble that is neither 0 nor 15. */
                 any_grey |= (now != 0x00 && now != 0xFF && now != 0x0F && now != 0xF0) || (was != 0x00 && was != 0xFF && was != 0x0F && was != 0xF0);
+#if IT8951_QUICK_FIRST
+                bw++;
+#endif
             }
         }
         s_grey_changed = 0;
@@ -285,7 +302,7 @@ static void ink_rect(int x1, int y1, int x2, int y2)
             int shift = (fx & 1) ? 0 : 4;
             const uint8_t was16 = (uint8_t)((*byte >> shift) & 15), now16 = tn_ink_dither(row[x], 16, x, y);
             *byte = (uint8_t)((*byte & ~(15 << shift)) | (now16 << shift));
-#ifdef PANEL_DRIVER_IT8951_GRAY
+#if defined(PANEL_DRIVER_IT8951_GRAY) && IT8951_QUICK_FIRST
             uint8_t *bw = s_bw + (size_t)fy * (EPD_WIDTH / 2) + fx / 2;
             *bw = (uint8_t)((*bw & ~(15 << shift)) | ((row[x] >= 128 ? 15 : 0) << shift));
 #endif
@@ -313,6 +330,7 @@ static void print_whole(const char *why)
     epd_display(s_frame);
     s_partials = 0;
     s_greys_owed = false;
+    s_clean_owed = false;
     ESP_LOGI(TAG, "whole refresh (%s) in %lld ms", why, now_ms() - t0);
 }
 
@@ -340,8 +358,11 @@ static void print(void)
     long area = (long)(x2 - x1 + 1) * (y2 - y1 + 1);
     bool large = area * 2 > (long)UI_W * UI_H;
 #ifdef PANEL_DRIVER_IT8951_GRAY
-    /* On this controller a whole refresh is seconds and its quick waveform is
-     * not: a page turn goes the quick way too, and its greys follow. */
+    /* A whole refresh is five seconds on this glass (measured), which is no
+     * way to turn a page. A turn goes out in the grey waveform like any other
+     * change, in a second and a half, and the glass is owed a whole refresh
+     * for when it has been left alone a while. */
+    if (large && !s_first) s_clean_owed = true;
     large = false;
 #endif
     if (s_first || large || !epd_supports_partial() || !epd_partial_is_rect_safe(EPD_RF_DU)) {
@@ -355,7 +376,11 @@ static void print(void)
         int fx = ax < bx ? ax : bx, fy = ay < by ? ay : by;
         int fw = (ax < bx ? bx - ax : ax - bx) + 1, fh = (ay < by ? by - ay : ay - by) + 1;
         t0 = now_ms();
-#ifdef PANEL_DRIVER_IT8951_GRAY
+#if defined(PANEL_DRIVER_IT8951_GRAY) && !IT8951_QUICK_FIRST
+        /* The grey waveform this glass takes cleanly, for every partial. */
+        epd_display_partial_mode(s_frame, fx, fy, fw, fh, EPD_RF_GRAY);
+        s_grey_changed = 0;
+#elif defined(PANEL_DRIVER_IT8951_GRAY)
         /* The quick waveform now, from the black and white picture; where
          * there were greys they are owed, and follow when the glass rests. */
         epd_display_partial_mode(s_rect_grey ? s_bw : s_frame, fx, fy, fw, fh, EPD_RF_A2);
@@ -609,7 +634,7 @@ void native_run(int woke_key)
     }
     memset(s_luma, 0xFF, (size_t)UI_W * UI_H);
     memset(s_frame, 0xFF, EPD_BUF_BYTES);
-#ifdef PANEL_DRIVER_IT8951_GRAY
+#if defined(PANEL_DRIVER_IT8951_GRAY) && IT8951_QUICK_FIRST
     s_bw = heap_caps_malloc(EPD_BUF_BYTES, TESSERAE_FB_CAPS);
     if (!s_bw) {
         ESP_LOGE(TAG, "no memory for the picture");
@@ -689,7 +714,7 @@ void native_run(int woke_key)
         } else if (s_dirty && s_round_done) {
             ESP_LOGI(TAG, "drawn in %lld ms", now_ms() - d0);
             print();
-#ifdef PANEL_DRIVER_IT8951_GRAY
+#if defined(PANEL_DRIVER_IT8951_GRAY) && IT8951_QUICK_FIRST
         } else if (s_greys_owed && now_ms() - s_last_print_ms > GREYS_AFTER_MS && now_ms() - s_last_down_ms > GREYS_AFTER_MS) {
             /* The glass is at rest and no finger is on it: the greys of what
              * was printed quickly, in the waveform that keeps them. */
@@ -703,6 +728,9 @@ void native_run(int woke_key)
             print_whole("greys owed, and the glass came to rest");
             s_last_print_ms = now_ms();
 #endif
+        } else if (s_clean_owed && now_ms() - s_last_print_ms > CLEAN_AT_REST_MS && now_ms() - s_last_down_ms > CLEAN_AT_REST_MS) {
+            print_whole("a page was turned, and the glass has been left alone");
+            s_last_print_ms = now_ms();
         } else if (s_partials >= CLEAN_AFTER && now_ms() - s_last_print_ms > SETTLE_MS) {
             print_whole("many partials");
             s_last_print_ms = now_ms();
