@@ -15,6 +15,8 @@ otadata,   data, ota,      0x10000,   0x2000,
 ota_0,     app,  ota_0,    0x20000,   0x400000,
 ota_1,     app,  ota_1,    0x420000,  0x400000,
 coredump,  data, coredump, 0x820000,  0x10000,
-# The native UI keeps its scene here (src/native_store.c). Only this table has it:
-# a device that came to the native build over the air keeps its old table and no scene.
+# The native UI keeps its scene here (src/native_store.c). A device that came to
+# the native build over the air keeps the stock table, which ends where this
+# begins; the firmware then claims this same stretch itself. Keep the offset and
+# size in step with SCENE_OFFSET and SCENE_SIZE there.
 scene,     data, 0x40,     0x830000,  0x40000,
