@@ -108,8 +108,18 @@ static uint8_t *s_frame;  /* EPD_BUF_BYTES, what the panel takes */
  * in it is first printed from here, at once, and its greys follow when the
  * glass has come to rest. A tap is answered in the quick one's time. */
 static uint8_t *s_bw;
-static int s_owed_x1, s_owed_y1, s_owed_x2, s_owed_y2;   /* in the frame: where greys are owed */
 #define GREYS_AFTER_MS 700
+#endif
+#ifdef PANEL_DRIVER_IT8951_GRAY
+/* This glass has a waveform that is quick and one that is clean, and no one
+ * that is both (seen on an E1003, 2026-12-03: its quick greys leave a box
+ * round what they printed, and ghosts). So what a finger is waiting for goes
+ * out quickly and is printed again, cleanly, once the glass is at rest; and
+ * what no one is waiting for is printed cleanly the once. */
+static bool s_tidy_owed;
+static int s_owed_x1, s_owed_y1, s_owed_x2, s_owed_y2;   /* in the frame: what is owed the clean waveform */
+#define TIDY_AFTER_MS 900     /* at rest this long, and no finger: the clean print */
+#define WAITED_FOR_MS 2500    /* a change this soon after a finger is one someone is waiting for */
 #endif
 static tn_t *s_tn;
 /* The inks the glass prints with: four greys, or black and white alone on a
@@ -128,6 +138,8 @@ static bool s_greys_owed;      /* a partial cut an area of grey to black and whi
 static bool s_clean_owed;      /* a page was turned without a whole refresh: one is owed at rest */
 #define CLEAN_AT_REST_MS 20000
 static int64_t s_last_print_ms;
+/* The finger: when it was last reported down, and when this touch began. */
+static int64_t s_last_down_ms = -1000, s_down_since_ms = -1000;
 
 /* ---- what is kept over a deep sleep (RTC memory) ---------------------------
  * The glass keeps its picture and the chip forgets everything. So the values,
@@ -331,6 +343,9 @@ static void print_whole(const char *why)
     s_partials = 0;
     s_greys_owed = false;
     s_clean_owed = false;
+#ifdef PANEL_DRIVER_IT8951_GRAY
+    s_tidy_owed = false;
+#endif
     ESP_LOGI(TAG, "whole refresh (%s) in %lld ms", why, now_ms() - t0);
 }
 
@@ -362,13 +377,7 @@ static void print(void)
      * way to turn a page. A turn goes out in the grey waveform like any other
      * change, in a second and a half, and the glass is owed a whole refresh
      * for when it has been left alone a while. */
-    {   /* owed for a page that was turned, not for a change that was merely large */
-        static int printed_page = -1;
-        const int page_now = tn_page(s_tn);
-        if (!s_first && printed_page >= 0 && page_now != printed_page) s_clean_owed = true;
-        printed_page = page_now;
-    }
-    large = false;
+    large = false;   /* a page turn is printed like any other change: see s_tidy_owed */
 #endif
     if (s_first || large || !epd_supports_partial() || !epd_partial_is_rect_safe(EPD_RF_DU)) {
         print_whole(s_first ? "first picture" : large ? "most of the glass changed" : "no partial now");
@@ -382,9 +391,20 @@ static void print(void)
         int fw = (ax < bx ? bx - ax : ax - bx) + 1, fh = (ay < by ? by - ay : ay - by) + 1;
         t0 = now_ms();
 #if defined(PANEL_DRIVER_IT8951_GRAY) && !IT8951_QUICK_FIRST
-        /* The grey waveform this glass takes cleanly, for every partial. */
-        epd_display_partial_mode(s_frame, fx, fy, fw, fh, EPD_RF_GRAY);
         s_grey_changed = 0;
+        if (now_ms() - s_last_down_ms < WAITED_FOR_MS) {
+            epd_display_partial_mode(s_frame, fx, fy, fw, fh, EPD_RF_GRAY);
+            if (!s_tidy_owed) { s_owed_x1 = fx; s_owed_y1 = fy; s_owed_x2 = fx + fw - 1; s_owed_y2 = fy + fh - 1; }
+            else {
+                if (fx < s_owed_x1) s_owed_x1 = fx;
+                if (fy < s_owed_y1) s_owed_y1 = fy;
+                if (fx + fw - 1 > s_owed_x2) s_owed_x2 = fx + fw - 1;
+                if (fy + fh - 1 > s_owed_y2) s_owed_y2 = fy + fh - 1;
+            }
+            s_tidy_owed = true;
+        } else {
+            epd_display_partial_mode(s_frame, fx, fy, fw, fh, EPD_RF_GC16);
+        }
 #elif defined(PANEL_DRIVER_IT8951_GRAY)
         /* The quick waveform now, from the black and white picture; where
          * there were greys they are owed, and follow when the glass rests. */
@@ -414,8 +434,6 @@ static void print(void)
     s_last_print_ms = now_ms();
 }
 
-/* The finger: when it was last reported down, and when this touch began. */
-static int64_t s_last_down_ms = -1000, s_down_since_ms = -1000;
 
 static void pointer(lv_indev_t *indev, lv_indev_data_t *data)
 {
@@ -733,9 +751,14 @@ void native_run(int woke_key)
             print_whole("greys owed, and the glass came to rest");
             s_last_print_ms = now_ms();
 #endif
-        } else if (s_clean_owed && now_ms() - s_last_print_ms > CLEAN_AT_REST_MS && now_ms() - s_last_down_ms > CLEAN_AT_REST_MS) {
-            print_whole("a page was turned, and the glass has been left alone");
+#ifdef PANEL_DRIVER_IT8951_GRAY
+        } else if (s_tidy_owed && now_ms() - s_last_print_ms > TIDY_AFTER_MS && now_ms() - s_last_down_ms > TIDY_AFTER_MS) {
+            int64_t g0 = now_ms();
+            epd_display_partial_mode(s_frame, s_owed_x1, s_owed_y1, s_owed_x2 - s_owed_x1 + 1, s_owed_y2 - s_owed_y1 + 1, EPD_RF_GC16);
+            s_tidy_owed = false;
+            ESP_LOGI(TAG, "printed again cleanly, %dx%d, in %lld ms", s_owed_x2 - s_owed_x1 + 1, s_owed_y2 - s_owed_y1 + 1, now_ms() - g0);
             s_last_print_ms = now_ms();
+#endif
         } else if (s_partials >= CLEAN_AFTER && now_ms() - s_last_print_ms > SETTLE_MS) {
             print_whole("many partials");
             s_last_print_ms = now_ms();
@@ -758,7 +781,12 @@ void native_run(int woke_key)
          * for one that does not answer; and after a touch, not before the time
          * the server gives a finger to come back (touch_linger_s). */
         const rest_config_t *c = rest_config_get();
-        if (!c->always_on && !s_first && !s_dirty && !s_greys_owed && now_ms() - s_last_print_ms > 1200 && !on_external_power()) {
+#ifdef PANEL_DRIVER_IT8951_GRAY
+        const bool owed = s_greys_owed || s_tidy_owed;
+#else
+        const bool owed = s_greys_owed;
+#endif
+        if (!c->always_on && !s_first && !s_dirty && !owed && now_ms() - s_last_print_ms > 1200 && !on_external_power()) {
             const int64_t linger_ms = 1000LL * (c->touch_linger_s > 0 ? c->touch_linger_s : LINGER_DEFAULT_S);
             const bool heard = online ? native_net_settled() : true;
             const bool waited = now_ms() - started_ms > SETTLE_WAIT_MS;
