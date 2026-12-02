@@ -53,7 +53,16 @@
  * (build_flags = -DFW_VERSION=\"x.y.z\"); this is just a fallback so the
  * file still compiles outside PlatformIO. */
 #ifndef FW_VERSION
+#ifdef NATIVE_UI
+/* A build with the native UI is the same device kind as the frame firmware, so
+ * its server offers it the frame firmware's releases. A hand-built one says a
+ * version no release is newer than, or the first heartbeat would replace it
+ * over the air with a build that has no native UI (seen on a unit, 2026-12-02:
+ * "0.0.0-dev" was updated to 1.68.0 within a minute of pairing). */
+#define FW_VERSION         "99.0.0-native"
+#else
 #define FW_VERSION         "0.0.0-dev"
+#endif
 #endif
 
 /* Device "kind" reported to Tesserae at onboarding (discover/register). It
