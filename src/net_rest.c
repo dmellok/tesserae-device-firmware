@@ -20,6 +20,7 @@
 #include "log_capture.h"  /* logs capability on /status */
 #include "ota_report.h"
 #include "overlay.h"      /* OVERLAY_MAX_TARGETS (advertised capability cap) */
+#include "waveform_run.h" /* experimental custom-waveform state on /status */
 #include "touch3_run.h"   /* BOARD_TOUCH3 */
 #include "wake_align.h"   /* drift EWMA fed from every Date-header discipline */
 #include "wifi_manager.h"
@@ -864,6 +865,17 @@ rest_status_t rest_get_frame(rest_frame_out_t *out, uint32_t timeout_ms)
         json_get_str(man, "url", out->manifest_url, sizeof out->manifest_url);
         out->has_manifest = out->manifest_digest[0] != '\0';
     }
+#ifdef EPD_S6_WAVEFORM
+    out->waveform[0] = '\0';
+    cJSON *wf = cJSON_GetObjectItemCaseSensitive(r, "waveform");
+    if (cJSON_IsObject(wf)) {
+        char *raw = cJSON_PrintUnformatted(wf);
+        if (raw) {
+            if (strlen(raw) < sizeof out->waveform) strcpy(out->waveform, raw);
+            cJSON_free(raw);
+        }
+    }
+#endif
     /* Touch v3: layout_digest, top-level or nested under "touch". Its absence
      * means this frame carries no v3 spec (touch3.h). */
     json_get_str(r, "layout_digest", out->layout_digest,
@@ -1262,6 +1274,9 @@ rest_status_t rest_post_status(int rssi, const char *ip,
     }
     add_collection_report(o);
     add_logs_capability(o);
+#ifdef EPD_S6_WAVEFORM
+    waveform_run_add_status(o);
+#endif
     uint32_t diag_id = 0;
     bool diag_sent = add_diag_report(o, &diag_id);
     char *body = cJSON_PrintUnformatted(o);
@@ -1396,6 +1411,18 @@ rest_status_t rest_post_status(int rssi, const char *ip,
         out->deck_present = true;
         json_get_str(deck, "version", out->deck_version, sizeof out->deck_version);
     }
+#ifdef EPD_S6_WAVEFORM
+    /* "waveform": {"enabled": bool, "want_set": digest}. Top-level and read
+     * every beat; nothing is persisted, so switching the device off on the
+     * server takes effect on the next wake. */
+    out->wf_enabled = false;
+    out->wf_want_set[0] = '\0';
+    cJSON *wfs = cJSON_GetObjectItemCaseSensitive(r, "waveform");
+    if (cJSON_IsObject(wfs)) {
+        out->wf_enabled = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(wfs, "enabled"));
+        json_get_str(wfs, "want_set", out->wf_want_set, sizeof out->wf_want_set);
+    }
+#endif
     /* "logs": {"upload": true} asks for this wake's log batch. Top-level and
      * one-shot; never part of config, so nothing is persisted. */
     cJSON *logs = cJSON_GetObjectItemCaseSensitive(r, "logs");
@@ -1473,3 +1500,20 @@ rest_status_t rest_post_log_tagged(const char *body, size_t len, uint32_t timeou
                                        timeout_ms, true);
     return last_was_2xx() ? REST_OK : st;
 }
+
+#ifdef EPD_S6_WAVEFORM
+rest_status_t rest_post_waveform_set(const uint8_t *set, size_t len, const char *digest,
+                                     uint32_t timeout_ms)
+{
+    const rest_config_t *c = rest_config_get();
+    if (!c->server_url[0] || !c->device_token[0]) return REST_NET_ERR;
+    char url[256], auth[300];
+    snprintf(url, sizeof url, "%s/api/v1/device/%s/waveform/set", c->server_url,
+             rest_config_device_id());
+    snprintf(auth, sizeof auth, "Bearer %s", c->device_token);
+    rest_hdr_t hdrs[2] = { { "Authorization", auth }, { "X-Tesserae-Waveform-Set", digest } };
+    rest_status_t st = do_request_body(HTTP_METHOD_POST, url, hdrs, 2, (const char *)set, len,
+                                       "application/octet-stream", NULL, timeout_ms, true);
+    return last_was_2xx() ? REST_OK : st;
+}
+#endif

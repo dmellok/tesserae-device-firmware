@@ -52,6 +52,8 @@
 #include "touch3_run.h"     /* touch v3: device-drawn primitives (no-op w/o touch) */
 #include "sse_client.h"     /* proto2 push transport (kiosk mode only) */
 #include "overlay.h"        /* pure overlay engine (used by OVERLAY_SELFTEST) */
+#include "s6_probe.h"       /* experimental waveform bench probe (EPD_S6_LUT_PROBE) */
+#include "waveform_run.h"   /* experimental custom-waveform refresh */
 #include "touch3.h"         /* pure touch-v3 engine (used by TOUCH3_SELFTEST) */
 #include "deck_cache.h"     /* + sdcard.h/deck.h: DECK_SD_SELFTEST round trip */
 #include "sdcard.h"
@@ -2669,6 +2671,11 @@ void app_main(void)
     battery_debug_sweep();   /* never returns */
 #endif
 
+#if defined(EPD_S6_LUT_PROBE) && defined(EPD_S6_WAVEFORM)
+    /* Experimental waveform bench probe (s6_probe.c): no networking. */
+    s6_probe_run();   /* never returns */
+#endif
+
 #ifdef EPD_SELFTEST
     /* Panel-driver bring-up: no WiFi, no MQTT. Init the active panel and paint
      * the 6 colour bars, then sleep and halt. Use this to validate a new/ported
@@ -4178,6 +4185,11 @@ void app_main(void)
                 proto2_frame_downloaded(new_etag, fo.manifest_digest,
                                         fo.manifest_url);
                 touch3_frame_downloaded(new_etag, fo.layout_digest);
+#ifdef EPD_S6_WAVEFORM
+                /* Experimental: stage an offered waveform table while the
+                 * radio is still up (waveform_run.h). */
+                waveform_run_frame_meta(fo.waveform, c->server_url);
+#endif
             }
         } else {
             ESP_LOGE(TAG, "frame fetch failed for %s", fullurl);
@@ -4233,6 +4245,9 @@ void app_main(void)
              * already have and before the radio goes down for the paint. It
              * carries the previous wake's tail, paint included. */
             if (so.logs_upload) log_capture_upload();
+#ifdef EPD_S6_WAVEFORM
+            waveform_run_status(so.wf_enabled, so.wf_want_set);
+#endif
             /* A confirmed / rolled_back resolved at boot went out with this
              * heartbeat; its OTA log follows. */
             ota_log_flush_if_due();
@@ -4455,9 +4470,13 @@ void app_main(void)
             int64_t t0 = esp_timer_get_time();
             uint32_t ls0 = epd_light_sleep_count();
             uint32_t pf0 = diag_run_paint_failures();
-            epd_display_frame(frame, frame_len);
+            /* Experimental custom waveform, only for an opted-in device with
+             * a usable offer; otherwise, and on any doubt, the stock one. */
+            if (!waveform_run_paint(frame, frame_len))
+                epd_display_frame(frame, frame_len);
             epd_sleep();
             paint_failed = diag_run_paint_failures() != pf0;
+            if (!paint_failed) waveform_run_painted(new_etag);
             ESP_LOGI(TAG, "paint done in %lld ms (%lu light-sleep naps)%s",
                      (esp_timer_get_time() - t0) / 1000,
                      (unsigned long)(epd_light_sleep_count() - ls0),

@@ -90,6 +90,12 @@ jobs:
       - name: Touch v3 logic tests
         run: sh tools/test_touch3.sh
 
+      - name: Spectra 6 waveform-table gate tests
+        run: sh tools/test_s6_lut.sh
+
+      - name: Custom waveform decision tests
+        run: sh tools/test_waveform.sh
+
       # Catches a codepoint map regenerated from a different Phosphor release
       # than the bundled font -- otherwise only visible as wrong icons on glass.
       - name: Touch v3 icon chain (map + font + rasterizer)

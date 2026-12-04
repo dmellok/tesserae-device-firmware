@@ -8,6 +8,7 @@
  * (main.c, splash.c, ...) are unchanged and panel-agnostic.
  */
 #include "epd_driver.h"
+#include "waveform_run.h"
 #include "panel/epd_panel.h"
 
 /* A dual-depth frame can be either length, and the overlay and touch engines
@@ -21,10 +22,13 @@
 
 esp_err_t epd_port_init(void)          { return epd_active_driver()->port_init(); }
 void epd_init(void)                    { epd_active_driver()->init(); }
-void epd_clear(uint8_t color)          { epd_active_driver()->clear(color); }
-void epd_display(const uint8_t *image) { epd_active_driver()->display(image); }
-void epd_show_color_bars(void)         { epd_active_driver()->show_color_bars(); }
-void epd_show_palette_sweep(void)      { epd_active_driver()->show_palette_sweep(); }
+/* Every paint through this facade uses the stock waveform. The experimental
+ * custom-waveform path (waveform_run.h) drives the panel driver directly and
+ * needs to know when a stock refresh has reset the glass. */
+void epd_clear(uint8_t color)          { epd_active_driver()->clear(color); waveform_run_stock_painted(); }
+void epd_display(const uint8_t *image) { epd_active_driver()->display(image); waveform_run_stock_painted(); }
+void epd_show_color_bars(void)         { epd_active_driver()->show_color_bars(); waveform_run_stock_painted(); }
+void epd_show_palette_sweep(void)      { epd_active_driver()->show_palette_sweep(); waveform_run_stock_painted(); }
 void epd_sleep(void)                   { epd_active_driver()->sleep(); }
 
 bool epd_supports_gray(void)

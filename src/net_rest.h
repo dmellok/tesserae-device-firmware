@@ -73,6 +73,11 @@ typedef struct {
      * is purely an optimisation: matching the held digest lets touch3 skip the
      * spec pull for a data-only redraw (touch3.h). */
     char     layout_digest[33];
+#ifdef EPD_S6_WAVEFORM
+    /* Experimental custom waveform (waveform.h): the raw "waveform" object,
+     * "" when the server made no offer. */
+    char     waveform[640];
+#endif
 } rest_frame_out_t;
 
 typedef struct {
@@ -100,6 +105,10 @@ typedef struct {
     bool     ota_present;       /* response contained a top-level ota field */
     ota_verify_reason_t ota_reason;
     ota_manifest_t ota_manifest; /* populated only when ota_reason == OK */
+#endif
+#ifdef EPD_S6_WAVEFORM
+    bool     wf_enabled;        /* "waveform": {"enabled": true}: opted in */
+    char     wf_want_set[17];   /* "waveform": {"want_set": digest}, "" absent */
 #endif
     bool     logs_upload;       /* "logs": {"upload": true}: upload the log
                                  * batch this wake (log_capture_upload) */
@@ -338,3 +347,11 @@ rest_status_t rest_post_tap(const char *region_id, const char *gesture,
                             int x0, int y0, int x1, int y1,
                             char *outcome, size_t outcome_cap,
                             uint32_t timeout_ms);
+
+#ifdef EPD_S6_WAVEFORM
+/* Experimental custom waveform: upload this panel's stock waveform set
+ * (800 bytes) so the server can build a table from it. The set is the panel
+ * maker's data; it goes to the operator's own server and nowhere else. */
+rest_status_t rest_post_waveform_set(const uint8_t *set, size_t len, const char *digest,
+                                     uint32_t timeout_ms);
+#endif
