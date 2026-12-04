@@ -114,3 +114,40 @@ int32_t fc_interval_clamp(int32_t requested_s, int32_t min_s,
  * minimum-delay wake rather than allowing network frames to starve the Album. */
 int64_t fc_interrupt_resume_at(int64_t scheduled_at, int64_t now,
                                int32_t interval_s);
+
+/* Manifest fetch policy.
+ *
+ * The server renders an album's frames the first time its manifest is asked
+ * for, which can take longer than a request should be held. A current server
+ * waits about 8 s and then answers 503 with Retry-After while it carries on
+ * rendering; an older one holds the request until every frame is rendered
+ * (and keeps rendering if the client hangs up). 15 s, the timeout this
+ * request used to have, lost to the older server on a five-photo album for a
+ * 1872x1404 panel (#88, dmellok/tesserae#247).
+ *
+ * FC_MANIFEST_TIMEOUT_MS is the per-request timeout. FC_MANIFEST_WAIT_MAX_MS
+ * is the latest point in a wake, measured from the first request, at which
+ * another attempt may still start, so a wake spends at most that plus one
+ * timeout on the manifest. Past it the sync is left to the next wake, by
+ * which time the server has finished. */
+#define FC_MANIFEST_TIMEOUT_MS    30000u
+#define FC_MANIFEST_WAIT_MAX_MS   45000u
+#define FC_MANIFEST_MAX_ATTEMPTS  4
+#define FC_MANIFEST_RENDERING_HTTP 503
+
+/* What to do after a manifest request that brought no manifest: the
+ * milliseconds to wait before asking again, or -1 to give up for this wake.
+ *
+ *   http_status    status of the response, 0 when there was none (timeout,
+ *                  connection lost)
+ *   retry_after_s  the response's Retry-After, 0 when absent
+ *   attempt        which request this was, from 1
+ *   spent_ms       time since the first request was sent
+ *
+ * A 503 is waited out for Retry-After (5 s when the header is missing) as
+ * long as the next attempt would start inside FC_MANIFEST_WAIT_MAX_MS. A
+ * request with no response is retried once, after 2 s. Anything else (401,
+ * 404, 500, a malformed 200) is not retried: asking again would not change
+ * the answer. */
+int32_t fc_manifest_retry_delay_ms(int http_status, int retry_after_s,
+                                   int attempt, uint32_t spent_ms);

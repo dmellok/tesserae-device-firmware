@@ -332,3 +332,23 @@ int64_t fc_interrupt_resume_at(int64_t scheduled_at, int64_t now,
     if (now <= 0 || interval_s <= 0 || now > INT64_MAX - interval_s) return 0;
     return now + interval_s;
 }
+
+int32_t fc_manifest_retry_delay_ms(int http_status, int retry_after_s,
+                                   int attempt, uint32_t spent_ms)
+{
+    if (attempt < 1 || attempt >= FC_MANIFEST_MAX_ATTEMPTS) return -1;
+
+    uint32_t delay_ms;
+    if (http_status == FC_MANIFEST_RENDERING_HTTP) {
+        if (retry_after_s > (int)(FC_MANIFEST_WAIT_MAX_MS / 1000u)) return -1;
+        delay_ms = retry_after_s > 0 ? (uint32_t)retry_after_s * 1000u : 5000u;
+    } else if (http_status == 0) {
+        if (attempt > 1) return -1;
+        delay_ms = 2000u;
+    } else {
+        return -1;
+    }
+    if (spent_ms > FC_MANIFEST_WAIT_MAX_MS ||
+        delay_ms > FC_MANIFEST_WAIT_MAX_MS - spent_ms) return -1;
+    return (int32_t)delay_ms;
+}
