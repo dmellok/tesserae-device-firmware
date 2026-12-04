@@ -678,6 +678,9 @@ work of several open-source projects, with thanks:
 - **[waveshareteam/ESP32-S3-PhotoPainter](https://github.com/waveshareteam/ESP32-S3-PhotoPainter)**
   and **[aitjcize/esp32-photoframe](https://github.com/aitjcize/esp32-photoframe)**
   for the PhotoPainter's ED2208-GCA panel and AXP2101 PMIC bring-up.
+- **[Free-Ink/freeink-sdk](https://github.com/Free-Ink/freeink-sdk)** — the
+  Xteink X4's pin map and SSD1677 sequences, and its 4-level grey waveform
+  table (`src/panel/drivers/ssd1677_x4_lut.h`, MIT).
 
 Bundled third-party code: the public-domain font8x8, and the MIT
 [qrcodegen](https://github.com/nayuki/QR-Code-generator) (`src/vendor/`).

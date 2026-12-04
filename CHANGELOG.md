@@ -26,6 +26,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 - `EPD_SPI_HZ` on the reTerminal Sticky can be set by an env. The native env runs the panel's bus at 16 MHz; every other env keeps 4 MHz.
 
+### Fixed
+- Xteink X4: 4-level grey now works. The 96000-byte grey frame did not fit in RAM next to Wi-Fi on the X4's ESP32-C3, and when both planes did reach the panel the temperature-selected waveform showed only two levels. A grey frame is now streamed into the SSD1677 as it downloads, each row written to both of the controller's RAM planes at its own address, so no frame-sized buffer is needed (the boards from 1.68.0 that take their planes one after the other still keep the second). The X4 refreshes it with its factory 4-level waveform, from the MIT-licensed [FreeInk SDK](https://github.com/Free-Ink/freeink-sdk), and the driver waits for the refresh to finish before the panel is powered down. As before, the panel is refreshed only once the whole frame has arrived; new on every board that streams grey, a row the panel refuses stops the download, and a refresh that fails counts as a failed fetch, so the ETag is not saved and the next poll fetches the frame again. The X4 now also uses the controller's deep-sleep mode 2 after a paint. Run on an X4 by the contributor: four distinct bands, a grey refresh in about 1.1 s. Thanks to @G2Dolphin (#96).
+
 ## [1.68.0] - 2026-11-30
 
 ### Added
