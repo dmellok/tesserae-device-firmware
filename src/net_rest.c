@@ -23,6 +23,7 @@
 #include "touch3_run.h"   /* BOARD_TOUCH3 */
 #include "wake_align.h"   /* drift EWMA fed from every Date-header discipline */
 #include "wifi_manager.h"
+#include "esp_timer.h"     /* request duration in the transport-error log */
 #include "epd_driver.h"     /* epd_supports_gray: the "gamuts" capability */
 #if BOARD_TOUCH3
 #include "touch3.h"           /* T3_TOUCH_V, T3_MAX_PRIMS */
@@ -387,7 +388,9 @@ static rest_status_t do_request_body(esp_http_client_method_t method,
         esp_http_client_set_post_field(cli, body, (int)body_len);
     }
 
+    int64_t began_us = esp_timer_get_time();
     esp_err_t err = esp_http_client_perform(cli);
+    uint32_t took_ms = (uint32_t)((esp_timer_get_time() - began_us) / 1000);
     int http = esp_http_client_get_status_code(cli);
     esp_http_client_cleanup(cli);
     s_last_http = http > 0 ? http : 0;
@@ -400,7 +403,12 @@ static rest_status_t do_request_body(esp_http_client_method_t method,
      * Without this, a 401 (e.g. a revoked token) surfaces as REST_NET_ERR and
      * the token is never wiped / re-onboarded. */
     if (http <= 0) {
-        ESP_LOGW(TAG, "%s: transport error: %s", url, esp_err_to_name(err));
+        /* How long it took against the timeout says which failure this was:
+         * a server that never answered runs to the timeout, a refused or
+         * dropped connection fails well inside it. */
+        ESP_LOGW(TAG, "%s: transport error: %s after %u ms (timeout %u ms)",
+                 url, esp_err_to_name(err), (unsigned)took_ms,
+                 (unsigned)timeout_ms);
         return REST_NET_ERR;
     }
 
@@ -905,6 +913,16 @@ rest_status_t rest_get_deck_manifest(char *buf, size_t cap, size_t *out_len,
     buf[s_rx_len] = '\0';
     if (out_len) *out_len = s_rx_len;
     return REST_OK;
+}
+
+int rest_last_http_status(void)
+{
+    return s_last_http;
+}
+
+int rest_last_retry_after_s(void)
+{
+    return s_retry_after > 0 ? s_retry_after : 0;
 }
 
 rest_status_t rest_get_collection_manifest(char *buf, size_t cap,

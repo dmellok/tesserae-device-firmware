@@ -256,6 +256,32 @@ int main(int argc, char **argv)
     CHECK(fc_interrupt_resume_at(900, 1000, 3600) == 900);
     CHECK(fc_interrupt_resume_at(0, 0, 3600) == 0);
 
+    /* Manifest fetch policy (#88). A server still rendering the album says so
+     * with 503 + Retry-After; wait it out inside the wake's budget. */
+    CHECK(fc_manifest_retry_delay_ms(503, 12, 1, 8100) == 12000);
+    CHECK(fc_manifest_retry_delay_ms(503, 2, 2, 20000) == 2000);
+    CHECK(fc_manifest_retry_delay_ms(503, 0, 1, 8000) == 5000);    /* no header */
+    /* ...but not past it: the next wake finds the server done. */
+    CHECK(fc_manifest_retry_delay_ms(503, 60, 1, 8000) == -1);
+    CHECK(fc_manifest_retry_delay_ms(503, 40, 1, 8000) == -1);
+    CHECK(fc_manifest_retry_delay_ms(503, 37, 1, 8000) == 37000);  /* lands on the limit */
+    CHECK(fc_manifest_retry_delay_ms(503, 5, 1, 46000) == -1);
+    CHECK(fc_manifest_retry_delay_ms(503, 2, FC_MANIFEST_MAX_ATTEMPTS, 1000) == -1);
+    /* No response at all (the 15 s timeout in the field report): once more,
+     * because an older server keeps rendering after the client hangs up. */
+    CHECK(fc_manifest_retry_delay_ms(0, 0, 1, FC_MANIFEST_TIMEOUT_MS) == 2000);
+    CHECK(fc_manifest_retry_delay_ms(0, 0, 2, 62000) == -1);
+    CHECK(fc_manifest_retry_delay_ms(0, 0, 2, 10000) == -1);       /* only once */
+    CHECK(fc_manifest_retry_delay_ms(0, 0, 1, 44000) == -1);       /* no room left */
+    /* An answer that a retry cannot change is never retried. */
+    CHECK(fc_manifest_retry_delay_ms(401, 0, 1, 100) == -1);
+    CHECK(fc_manifest_retry_delay_ms(404, 0, 1, 100) == -1);
+    CHECK(fc_manifest_retry_delay_ms(500, 30, 1, 100) == -1);
+    CHECK(fc_manifest_retry_delay_ms(200, 0, 1, 100) == -1);       /* unusable body */
+    CHECK(fc_manifest_retry_delay_ms(503, 5, 0, 100) == -1);
+    /* The whole policy fits one wake: the last start plus one timeout. */
+    CHECK(FC_MANIFEST_WAIT_MAX_MS + FC_MANIFEST_TIMEOUT_MS <= 90000u);
+
     printf("frame_collection: %d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;
 }

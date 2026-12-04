@@ -255,6 +255,13 @@ rest_status_t rest_get_collection_manifest(char *buf, size_t cap,
                                            size_t *out_len,
                                            uint32_t timeout_ms);
 
+/* The last request's HTTP status (0 when no response arrived: timeout, DNS,
+ * connection lost) and its Retry-After in seconds (0 when the header was
+ * absent). For callers that decide whether to ask again, which rest_status_t
+ * alone cannot tell them: a 503 and a 500 are both REST_HTTP_ERR. */
+int rest_last_http_status(void);
+int rest_last_retry_after_s(void);
+
 /* ---- overlay render mode (overlay.h; boards with partial refresh) ---- */
 
 /* GET /api/v1/device/<id>/frame/overlay/<digest>. REST_OK copies the spec
