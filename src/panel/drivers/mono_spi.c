@@ -1590,8 +1590,9 @@ static bool mono_gray_stream_begin(void)
     return true;
 }
 
-static void mono_gray_stream_row(const uint8_t *row2bpp, uint8_t *plane2_row)
+static bool mono_gray_stream_row(const uint8_t *row2bpp, int y, uint8_t *plane2_row)
 {
+    (void)y;   /* the panel advances its write cursor */
     uint8_t p1[EPD_WIDTH / 8];
     const uint8_t *in = row2bpp;
 
@@ -1609,12 +1610,13 @@ static void mono_gray_stream_row(const uint8_t *row2bpp, uint8_t *plane2_row)
         plane2_row[b] = o2;
     }
     send_data(p1, sizeof p1);
+    return true;
 }
 
-static void mono_gray_stream_end(const uint8_t *plane2)
+static bool mono_gray_stream_end(const uint8_t *plane2, bool complete)
 {
     gpio_set_level(EPD_PIN_CS, 1);                  /* close DTM1 */
-    if (plane2) {
+    if (complete) {
         gpio_set_level(EPD_PIN_CS, 0);
         send_cmd(DTM2);
         for (int y = 0; y < EPD_HEIGHT; y++)
@@ -1630,6 +1632,7 @@ static void mono_gray_stream_end(const uint8_t *plane2)
     }
     s_panel_mode    = PANEL_UNINIT;
     s_panel_powered = false;
+    return complete;
 }
 #endif /* DUAL_DEPTH */
 
@@ -2048,6 +2051,7 @@ const epd_driver_t mono_spi_driver = {
     .display            = mono_display,
 #if DUAL_DEPTH
     .display_gray       = mono_display_gray,
+    .gray_stream_buffer_plane2 = true,
     .gray_stream_begin  = mono_gray_stream_begin,
     .gray_stream_row    = mono_gray_stream_row,
     .gray_stream_end    = mono_gray_stream_end,
