@@ -45,7 +45,9 @@
 /* IT8951 VCOM, in mV (magnitude of the negative VCOM). FastEPD uses 1500
  * (-1.5 V) as a safe value for large panels; the ED103TC2's rated VCOM may
  * differ slightly (tune if contrast is off). */
+#ifndef EPD_VCOM_MV
 #define EPD_VCOM_MV     1500
+#endif
 
 /* Battery sense (reTerminal E1003): GPIO1 = ADC1 channel 0, 2:1 divider, load
  * switch on GPIO40 (active-high). Verified on hardware via an ADC1 channel
@@ -177,7 +179,9 @@
  * which the dev-info reads need). Seeed drives the whole controller at
  * 10 MHz (GxEPD2_reTerminal_E1003.ino); the 1.3 MB frame takes ~2.6 s of
  * clocking at 4 MHz vs ~1 s here. */
+#ifndef EPD_IT8951_DATA_HZ
 #define EPD_IT8951_DATA_HZ  (10 * 1000 * 1000)
+#endif
 
 /* GT911 at 400 kHz like every Seeed E1003 source (E1003_TouchDraw.ino:322);
  * the SHT4x on the same bus keeps its own 100 kHz device clock. */

@@ -39,14 +39,25 @@
 #include "native_net.h"
 #include "native_scene.h"
 #include "native_store.h"
+#ifdef PANEL_DRIVER_SSD1677_GRAY
 #include "panel/drivers/ssd1677_gray.h"
+#endif
 #include "tn.h"
 #include "rest_config.h"
 #include "touch_gt911.h"
 #include "touch_wakestub.h"
+#include "sy6974.h"
 
-#if !defined(BOARD_HAS_TOUCH) || EPD_BUF_BYTES != (EPD_WIDTH * EPD_HEIGHT) / 4
-#error "NATIVE_UI needs a board with touch and a 2bpp grey frame (the reTerminal Sticky)"
+/* The frame the panel takes: two bits a pixel (the reTerminal Sticky) or four
+ * (the reTerminal E1003). Either way the UI prints the renderer's four inks. */
+#if !defined(BOARD_HAS_TOUCH)
+#error "NATIVE_UI needs a board with touch"
+#elif EPD_BUF_BYTES == (EPD_WIDTH * EPD_HEIGHT) / 4
+#define FRAME_BITS 2
+#elif EPD_BUF_BYTES == (EPD_WIDTH * EPD_HEIGHT) / 2
+#define FRAME_BITS 4
+#else
+#error "NATIVE_UI needs a grey frame of 2 or 4 bits a pixel"
 #endif
 
 #ifndef NATIVE_UI_ROTATE
@@ -55,9 +66,17 @@
 /* Which way the page lies is the scene's to say ("orientation": "portrait"
  * stands it up). NATIVE_UI_ROTATE is the turn of a page lying down; one that
  * stands is the panel's own frame, unturned. */
+#if EPD_WIDTH > EPD_HEIGHT
+/* A panel whose own frame lies down: a page that stands is the one turned. */
+#define TURN_LYING 0
+#define TURN_STANDING 90
+static int s_ui_w = EPD_WIDTH, s_ui_h = EPD_HEIGHT;
+#else
 #define TURN_LYING (NATIVE_UI_ROTATE ? NATIVE_UI_ROTATE : 90)
-static int s_turn = TURN_LYING;
+#define TURN_STANDING 0
 static int s_ui_w = EPD_HEIGHT, s_ui_h = EPD_WIDTH;
+#endif
+static int s_turn = TURN_LYING;
 #define UI_W s_ui_w
 #define UI_H s_ui_h
 
@@ -76,6 +95,38 @@ static const char *TAG = "native";
 
 static uint8_t *s_luma;   /* UI_W x UI_H, what LVGL draws */
 static uint8_t *s_frame;  /* EPD_BUF_BYTES, what the panel takes */
+/* Quick waveform first, greys after. OFF: tried on an E1003 (2026-12-03) and
+ * the driver's own note held, its A2 ghosts too heavily on this glass to use.
+ * Pages came out one on top of another and the glass went dark. Every partial
+ * now goes out in the grey waveform the driver names as its interactive one,
+ * and a page turn is a whole refresh, which is clean. The code stays for a
+ * panel whose quick waveform is fit to use. */
+#define IT8951_QUICK_FIRST 0
+#ifdef PANEL_DRIVER_IT8951_GRAY
+/* The same picture in black and white alone. This controller's quick waveform
+ * takes only those two, and its grey one is slow: so a change that has greys
+ * in it is first printed from here, at once, and its greys follow when the
+ * glass has come to rest. A tap is answered in the quick one's time. */
+static uint8_t *s_bw;
+#define GREYS_AFTER_MS 700
+#endif
+#ifdef PANEL_DRIVER_IT8951_GRAY
+/* This glass has a waveform that is quick and one that is clean, and no one
+ * that is both (seen on an E1003, 2026-12-03: its quick greys leave a box
+ * round what they printed, and ghosts). So what a finger is waiting for goes
+ * out quickly and is printed again, cleanly, once the glass is at rest; and
+ * what no one is waiting for is printed cleanly the once. */
+static bool s_tidy_owed;
+/* "glass" on the scene, for trying this panel's waveforms without a flash:
+ * "quick" (the default: quick greys, then clean), "quick-only" (quick greys
+ * and nothing after), "quickest" (A2, then clean), "quickest-only" (A2, and
+ * clean only where greys were cut), "clean" (the clean waveform always). */
+enum { GLASS_QUICK = 0, GLASS_QUICK_ONLY, GLASS_QUICKEST, GLASS_QUICKEST_ONLY, GLASS_CLEAN };
+static int s_glass = GLASS_QUICK;
+static int s_owed_x1, s_owed_y1, s_owed_x2, s_owed_y2;   /* in the frame: what is owed the clean waveform */
+#define TIDY_AFTER_MS 900     /* at rest this long, and no finger: the clean print */
+#define WAITED_FOR_MS 2500    /* a change this soon after a finger is one someone is waiting for */
+#endif
 static tn_t *s_tn;
 /* The inks the glass prints with: four greys, or black and white alone on a
  * unit whose partial refresh cannot keep a grey (the SSD2677). */
@@ -88,8 +139,13 @@ static int s_x1, s_y1, s_x2, s_y2;
 static bool s_first = true;
 static int s_partials;         /* since the last whole refresh */
 static long s_grey_changed;    /* pixels of grey area the last ink_rect changed */
+static bool s_rect_grey;       /* the last ink_rect had a grey in it, before or now */
 static bool s_greys_owed;      /* a partial cut an area of grey to black and white */
+static bool s_clean_owed;      /* a page was turned without a whole refresh: one is owed at rest */
+#define CLEAN_AT_REST_MS 20000
 static int64_t s_last_print_ms;
+/* The finger: when it was last reported down, and when this touch began. */
+static int64_t s_last_down_ms = -1000, s_down_since_ms = -1000;
 
 /* ---- what is kept over a deep sleep (RTC memory) ---------------------------
  * The glass keeps its picture and the chip forgets everything. So the values,
@@ -148,10 +204,30 @@ static bool scene_upright(const char *json)
     return strncmp(at, "\"portrait\"", 10) == 0;
 }
 
+#ifdef PANEL_DRIVER_IT8951_GRAY
+/* Read off the text like the orientation, before the renderer has it. */
+static void glass_for(const char *json)
+{
+    static const char *NAMES[] = {"\"quick\"", "\"quick-only\"", "\"quickest\"", "\"quickest-only\"", "\"clean\""};
+    const char *at = json ? strstr(json, "\"glass\"") : NULL;
+    int glass = GLASS_QUICK;
+    if (at) {
+        at += strlen("\"glass\"");
+        while (*at == ' ' || *at == ':' || *at == '\n' || *at == '\t') at++;
+        for (int i = 0; i < 5; i++) if (strncmp(at, NAMES[i], strlen(NAMES[i])) == 0) glass = i;
+    }
+    if (glass != s_glass) ESP_LOGI(TAG, "glass: %s", NAMES[glass]);
+    s_glass = glass;
+}
+#else
+static void glass_for(const char *json) { (void)json; }
+#endif
+
 /* Turn the glass for a scene. True when that changed anything. */
 static bool turn_for(const char *json)
 {
-    const int turn = scene_upright(json) ? 0 : TURN_LYING;
+    glass_for(json);
+    const int turn = scene_upright(json) ? TURN_STANDING : TURN_LYING;
     if (turn == s_turn && s_ui_w) return false;
     s_turn = turn;
     s_ui_w = turn == 0 ? EPD_WIDTH : EPD_HEIGHT;
@@ -161,7 +237,7 @@ static bool turn_for(const char *json)
         lv_display_set_resolution(s_display, UI_W, UI_H);
         lv_display_set_buffers(s_display, s_luma, NULL, (uint32_t)UI_W * UI_H, LV_DISPLAY_RENDER_MODE_DIRECT);
     }
-    ESP_LOGI(TAG, "the page %s: %dx%d", turn == 0 ? "stands" : "lies down", UI_W, UI_H);
+    ESP_LOGI(TAG, "the page %s: %dx%d", turn == TURN_STANDING ? "stands" : "lies down", UI_W, UI_H);
     return true;
 }
 
@@ -174,7 +250,12 @@ static int s_pictures_out;
 static void on_image_wanted(const char *key, int32_t w, int32_t h, void *ctx)
 {
     (void)ctx;
-    if (native_net_image(key, (int)w, (int)h, s_inks)) s_pictures_out++;
+#if FRAME_BITS == 4
+    const int greys = 16;   /* the panel prints sixteen: a picture is asked for in all of them */
+#else
+    const int greys = s_inks;
+#endif
+    if (native_net_image(key, (int)w, (int)h, greys)) s_pictures_out++;
 }
 
 static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *px)
@@ -194,10 +275,54 @@ static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *px)
 }
 
 /* The changed rectangle, as inks, into the panel's frame: 2 bits a pixel, four
- * pixels a byte with the first highest, 0 black to 3 white. */
+ * pixels a byte with the first highest, 0 black to 3 white; or 4 bits a pixel,
+ * two a byte, in the panel's sixteen greys. */
 static void ink_rect(int x1, int y1, int x2, int y2)
 {
     long grey = 0;
+    bool any_grey = false;
+#if FRAME_BITS == 4 && defined(PANEL_DRIVER_IT8951_GRAY)
+    if (s_turn == 0) {
+        /* The page lies as the frame does: whole bytes, two pixels at a time,
+         * with none of the turning. A page turn is the whole glass, and this
+         * is most of what it waits for. */
+        static const uint8_t BAYER[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+        /* The grey a luma comes out as under each of the pattern's sixteen
+         * thresholds, worked out once: a page is 2.6 million of these. */
+        static uint8_t level[16][256];
+        static bool made;
+        if (!made) {
+            for (int t = 0; t < 16; t++)
+                for (int l = 0; l < 256; l++) {
+                    const int v = l * 15;
+                    level[t][l] = (uint8_t)(v / 255 + ((v % 255) * 16 > (t * 2 + 1) * 255 / 2));
+                }
+            made = true;
+        }
+        x1 &= ~3;
+        x2 |= 3;
+        for (int y = y1; y <= y2; y++) {
+            const uint8_t *row = s_luma + (size_t)y * UI_W;
+            uint8_t *fb = s_frame + (size_t)y * (EPD_WIDTH / 2) + x1 / 2;
+            uint8_t *bw = s_bw + (size_t)y * (EPD_WIDTH / 2) + x1 / 2;
+            const uint8_t *th = BAYER[y & 3];
+            const uint8_t *l0 = level[th[0]], *l1 = level[th[1]], *l2 = level[th[2]], *l3 = level[th[3]];
+            for (int x = x1; x <= x2; x += 2, fb++) {
+                /* x1 is a multiple of four, so a pair is columns 0 and 1 of the pattern, or 2 and 3 */
+                const uint8_t now = (x & 2) ? (uint8_t)(l2[row[x]] << 4 | l3[row[x + 1]]) : (uint8_t)(l0[row[x]] << 4 | l1[row[x + 1]]);
+                const uint8_t was = *fb;
+                *fb = now;
+                *bw = (uint8_t)((row[x] >= 128 ? 0xF0 : 0) | (row[x + 1] >= 128 ? 0x0F : 0));
+                /* A grey, before or now: a nibble that is neither 0 nor 15. */
+                any_grey |= (now != 0x00 && now != 0xFF && now != 0x0F && now != 0xF0) || (was != 0x00 && was != 0xFF && was != 0x0F && was != 0xF0);
+                bw++;
+            }
+        }
+        s_grey_changed = 0;
+        s_rect_grey = any_grey;
+        return;
+    }
+#endif
     for (int y = y1; y <= y2; y++) {
         const uint8_t *row = s_luma + (size_t)y * UI_W;
         /* How many pixels in a row had this grey, before and now: a run is an
@@ -207,10 +332,30 @@ static void ink_rect(int x1, int y1, int x2, int y2)
         for (int x = x1; x <= x2; x++) {
             int fx, fy;
             to_frame(x, y, &fx, &fy);
+#if FRAME_BITS == 2
+            const uint8_t now = s_inks == 4 ? tn_ink_level(row[x], 4) : (uint8_t)(row[x] >= 128 ? 3 : 0);
             uint8_t *byte = s_frame + (size_t)fy * (EPD_WIDTH / 4) + fx / 4;
             int shift = 6 - 2 * (fx & 3);
-            const uint8_t was = (uint8_t)((*byte >> shift) & 3), now = s_inks == 4 ? tn_ink_level(row[x], 4) : (uint8_t)(row[x] >= 128 ? 3 : 0);
+            const uint8_t was = (uint8_t)((*byte >> shift) & 3);
             *byte = (uint8_t)((*byte & ~(3 << shift)) | (now << shift));
+#else
+            /* All sixteen of the panel's greys, dithered between: a soft
+             * shadow stays soft. For the count of grey areas below, a pixel
+             * is the nearest of the four inks. */
+            uint8_t *byte = s_frame + (size_t)fy * (EPD_WIDTH / 2) + fx / 2;
+            int shift = (fx & 1) ? 0 : 4;
+            const uint8_t was16 = (uint8_t)((*byte >> shift) & 15), now16 = tn_ink_dither(row[x], 16, x, y);
+            *byte = (uint8_t)((*byte & ~(15 << shift)) | (now16 << shift));
+#ifdef PANEL_DRIVER_IT8951_GRAY
+            uint8_t *bw = s_bw + (size_t)fy * (EPD_WIDTH / 2) + fx / 2;
+            *bw = (uint8_t)((*bw & ~(15 << shift)) | ((row[x] >= 128 ? 15 : 0) << shift));
+#endif
+            const uint8_t was = (uint8_t)(was16 / 5), now = (uint8_t)(now16 / 5);
+            any_grey |= (now16 != 0 && now16 != 15) || (was16 != 0 && was16 != 15);
+#endif
+#if FRAME_BITS == 2
+            any_grey |= now == 1 || now == 2 || was == 1 || was == 2;
+#endif
 
             const bool differs = was != now;
             if (now == last_new) { run_new++; changed_new += differs; } else { run_new = 1; changed_new = differs; last_new = now; }
@@ -220,6 +365,7 @@ static void ink_rect(int x1, int y1, int x2, int y2)
         }
     }
     s_grey_changed = grey;
+    s_rect_grey = any_grey;
 }
 
 static void print_whole(const char *why)
@@ -228,6 +374,10 @@ static void print_whole(const char *why)
     epd_display(s_frame);
     s_partials = 0;
     s_greys_owed = false;
+    s_clean_owed = false;
+#ifdef PANEL_DRIVER_IT8951_GRAY
+    s_tidy_owed = false;
+#endif
     ESP_LOGI(TAG, "whole refresh (%s) in %lld ms", why, now_ms() - t0);
 }
 
@@ -241,7 +391,9 @@ static void print(void)
 
     if (s_first && s_woke && esp_rom_crc32_le(0, s_frame, EPD_BUF_BYTES) == s_kept_frame_crc) {
         /* The glass shows exactly this, from before the sleep. */
+#ifdef PANEL_DRIVER_SSD1677_GRAY
         ssd1677_gray_adopt(s_frame);
+#endif
         s_first = false;
         s_time_held = false;
         ESP_LOGI(TAG, "the glass already shows this page: nothing printed");
@@ -252,6 +404,13 @@ static void print(void)
 
     long area = (long)(x2 - x1 + 1) * (y2 - y1 + 1);
     bool large = area * 2 > (long)UI_W * UI_H;
+#ifdef PANEL_DRIVER_IT8951_GRAY
+    /* A whole refresh is five seconds on this glass (measured), which is no
+     * way to turn a page. A turn goes out in the grey waveform like any other
+     * change, in a second and a half, and the glass is owed a whole refresh
+     * for when it has been left alone a while. */
+    large = false;   /* a page turn is printed like any other change: see s_tidy_owed */
+#endif
     if (s_first || large || !epd_supports_partial() || !epd_partial_is_rect_safe(EPD_RF_DU)) {
         print_whole(s_first ? "first picture" : large ? "most of the glass changed" : "no partial now");
         s_first = false;
@@ -263,20 +422,49 @@ static void print(void)
         int fx = ax < bx ? ax : bx, fy = ay < by ? ay : by;
         int fw = (ax < bx ? bx - ax : ax - bx) + 1, fh = (ay < by ? by - ay : ay - by) + 1;
         t0 = now_ms();
+#ifdef PANEL_DRIVER_IT8951_GRAY
+        s_grey_changed = 0;
+        {
+            /* How a change is printed is the scene's to say ("glass", see
+             * glass_for): what a finger waits for goes out by a quick
+             * waveform and may be printed again cleanly at rest; the rest
+             * goes out cleanly the once. */
+            const bool waited = now_ms() - s_last_down_ms < WAITED_FOR_MS;
+            bool tidy = false;
+            if (!waited || s_glass == GLASS_CLEAN) {
+                epd_display_partial_mode(s_frame, fx, fy, fw, fh, EPD_RF_GC16);
+            } else if (s_glass == GLASS_QUICKEST || s_glass == GLASS_QUICKEST_ONLY) {
+                epd_display_partial_mode(s_rect_grey ? s_bw : s_frame, fx, fy, fw, fh, EPD_RF_A2);
+                tidy = s_glass == GLASS_QUICKEST || s_rect_grey;   /* greys cut to black and white are always owed */
+            } else {
+                epd_display_partial_mode(s_frame, fx, fy, fw, fh, EPD_RF_GRAY);
+                tidy = s_glass == GLASS_QUICK;
+            }
+            if (tidy) {
+                if (!s_tidy_owed) { s_owed_x1 = fx; s_owed_y1 = fy; s_owed_x2 = fx + fw - 1; s_owed_y2 = fy + fh - 1; }
+                else {
+                    if (fx < s_owed_x1) s_owed_x1 = fx;
+                    if (fy < s_owed_y1) s_owed_y1 = fy;
+                    if (fx + fw - 1 > s_owed_x2) s_owed_x2 = fx + fw - 1;
+                    if (fy + fh - 1 > s_owed_y2) s_owed_y2 = fy + fh - 1;
+                }
+                s_tidy_owed = true;
+            }
+        }
+#else
         epd_display_partial_mode(s_frame, fx, fy, fw, fh, EPD_RF_DU);
+#endif
         s_partials++;
 #if !(defined(SSD1677_FAST_PARTIAL) && SSD1677_FAST_PARTIAL)
         /* The fast partial makes greys itself; the panel's own cuts them. */
         if (s_grey_changed >= GREY_AREA) s_greys_owed = true;
 #endif
         ESP_LOGI(TAG, "partial %dx%d at %d,%d: ink %lld ms, panel %lld ms, %ld px of grey area changed%s", fw, fh, fx,
-                 fy, inked, now_ms() - t0, s_grey_changed, s_greys_owed ? " (whole refresh owed)" : "");
+                 fy, inked, now_ms() - t0, s_grey_changed, s_greys_owed ? " (greys owed)" : "");
     }
     s_last_print_ms = now_ms();
 }
 
-/* The finger: when it was last reported down, and when this touch began. */
-static int64_t s_last_down_ms = -1000, s_down_since_ms = -1000;
 
 static void pointer(lv_indev_t *indev, lv_indev_data_t *data)
 {
@@ -464,6 +652,25 @@ static void go_to_sleep(const char *why)
     native_deep_sleep();
 }
 
+/* True while something is on the USB port, on a board whose charger says so.
+ * A panel on its charger has no reason to sleep, and one that does is slow to
+ * a finger: a deep sleep's wake is a whole start, seconds of it on a large
+ * panel. Asked of the charger every few seconds, on the UI task with the touch
+ * controller whose bus it shares. */
+static bool on_external_power(void)
+{
+    static int64_t asked_ms = -100000;
+    static bool powered;
+    if (now_ms() - asked_ms > 5000) {
+        sy6974_status_t st;
+        const bool was = powered;
+        powered = sy6974_read(&st) && st.vbus_present;
+        if (powered != was) ESP_LOGI(TAG, "%s", powered ? "on external power: staying awake" : "on battery: sleeping when idle");
+        asked_ms = now_ms();
+    }
+    return powered;
+}
+
 void native_run(int woke_key)
 {
     s_woke = s_kept_magic == KEPT_MAGIC && esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_UNDEFINED;
@@ -481,6 +688,14 @@ void native_run(int woke_key)
     }
     memset(s_luma, 0xFF, (size_t)UI_W * UI_H);
     memset(s_frame, 0xFF, EPD_BUF_BYTES);
+#ifdef PANEL_DRIVER_IT8951_GRAY
+    s_bw = heap_caps_malloc(EPD_BUF_BYTES, TESSERAE_FB_CAPS);
+    if (!s_bw) {
+        ESP_LOGE(TAG, "no memory for the picture");
+        while (1) vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    memset(s_bw, 0xFF, EPD_BUF_BYTES);
+#endif
 
     ESP_ERROR_CHECK(epd_port_init());
     epd_init();
@@ -503,10 +718,12 @@ void native_run(int woke_key)
     }
 
     tn_host_t host = {.action = on_action, .local_time = local_time, .image_wanted = on_image_wanted};
+#ifdef PANEL_DRIVER_SSD1677_GRAY
     if (ssd1677_gray_is_ssd2677()) {
         s_inks = 2;
         ESP_LOGW(TAG, "SSD2677: black and white, so its partial refresh can be used");
     }
+#endif
     s_tn = tn_create(display, s_inks == 4 ? TN_GLASS_INK4 : TN_GLASS_INK2, &host);
     char err[96];
     int64_t t0 = now_ms();
@@ -551,9 +768,28 @@ void native_run(int woke_key)
         } else if (s_dirty && s_round_done) {
             ESP_LOGI(TAG, "drawn in %lld ms", now_ms() - d0);
             print();
+#if defined(PANEL_DRIVER_IT8951_GRAY) && IT8951_QUICK_FIRST
+        } else if (s_greys_owed && now_ms() - s_last_print_ms > GREYS_AFTER_MS && now_ms() - s_last_down_ms > GREYS_AFTER_MS) {
+            /* The glass is at rest and no finger is on it: the greys of what
+             * was printed quickly, in the waveform that keeps them. */
+            int64_t g0 = now_ms();
+            epd_display_partial_mode(s_frame, s_owed_x1, s_owed_y1, s_owed_x2 - s_owed_x1 + 1, s_owed_y2 - s_owed_y1 + 1, EPD_RF_GRAY);
+            s_greys_owed = false;
+            ESP_LOGI(TAG, "greys of %dx%d in %lld ms", s_owed_x2 - s_owed_x1 + 1, s_owed_y2 - s_owed_y1 + 1, now_ms() - g0);
+            s_last_print_ms = now_ms();
+#else
         } else if (s_greys_owed && now_ms() - s_last_print_ms > SETTLE_MS) {
             print_whole("greys owed, and the glass came to rest");
             s_last_print_ms = now_ms();
+#endif
+#ifdef PANEL_DRIVER_IT8951_GRAY
+        } else if (s_tidy_owed && now_ms() - s_last_print_ms > TIDY_AFTER_MS && now_ms() - s_last_down_ms > TIDY_AFTER_MS) {
+            int64_t g0 = now_ms();
+            epd_display_partial_mode(s_frame, s_owed_x1, s_owed_y1, s_owed_x2 - s_owed_x1 + 1, s_owed_y2 - s_owed_y1 + 1, EPD_RF_GC16);
+            s_tidy_owed = false;
+            ESP_LOGI(TAG, "printed again cleanly, %dx%d, in %lld ms", s_owed_x2 - s_owed_x1 + 1, s_owed_y2 - s_owed_y1 + 1, now_ms() - g0);
+            s_last_print_ms = now_ms();
+#endif
         } else if (s_partials >= CLEAN_AFTER && now_ms() - s_last_print_ms > SETTLE_MS) {
             print_whole("many partials");
             s_last_print_ms = now_ms();
@@ -576,7 +812,12 @@ void native_run(int woke_key)
          * for one that does not answer; and after a touch, not before the time
          * the server gives a finger to come back (touch_linger_s). */
         const rest_config_t *c = rest_config_get();
-        if (!c->always_on && !s_first && !s_dirty && now_ms() - s_last_print_ms > 1200) {
+#ifdef PANEL_DRIVER_IT8951_GRAY
+        const bool owed = s_greys_owed || s_tidy_owed;
+#else
+        const bool owed = s_greys_owed;
+#endif
+        if (!c->always_on && !s_first && !s_dirty && !owed && now_ms() - s_last_print_ms > 1200 && !on_external_power()) {
             const int64_t linger_ms = 1000LL * (c->touch_linger_s > 0 ? c->touch_linger_s : LINGER_DEFAULT_S);
             const bool heard = online ? native_net_settled() : true;
             const bool waited = now_ms() - started_ms > SETTLE_WAIT_MS;
