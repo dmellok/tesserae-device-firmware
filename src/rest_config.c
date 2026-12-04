@@ -28,6 +28,7 @@ static const char *TAG = "rest_cfg";
 #define NVS_KEY_COL_RV     "col_rv"     /* last server-announced version */
 #define NVS_KEY_TZ         "tz"         /* IANA timezone (proto2) */
 #define NVS_KEY_KIOSK      "kiosk"      /* always-on power policy */
+#define NVS_KEY_NATIVE     "native"     /* the device draws its own screen */
 #define NVS_KEY_AWAKE_S    "awake_s"    /* poll cadence while always-on */
 /* Cloud relay (docs/relay/contract.md). Short keys: NVS caps them at 15 chars. */
 #define NVS_KEY_RLY_URL    "rly_url"
@@ -162,6 +163,8 @@ void rest_config_load(void)
         load_str(h, NVS_KEY_TZ, s_cfg.tz, sizeof s_cfg.tz);
         uint8_t ko = 0;
         if (nvs_get_u8(h, NVS_KEY_KIOSK, &ko) == ESP_OK) s_cfg.always_on = (ko != 0);
+        uint8_t nat = 0;
+        if (nvs_get_u8(h, NVS_KEY_NATIVE, &nat) == ESP_OK) s_cfg.native_ui = (nat != 0);
         int32_t aw = 0;
         /* Re-clamp on the way IN as well as on the way in from the server: a
          * value written by an older build (or a corrupted page) must not be
@@ -270,6 +273,7 @@ esp_err_t rest_config_save(void)
                                          s_cfg.collection_srv_ver);
     if (err == ESP_OK) err = nvs_set_str(h, NVS_KEY_TZ, s_cfg.tz);
     if (err == ESP_OK) err = nvs_set_u8(h, NVS_KEY_KIOSK, s_cfg.always_on ? 1 : 0);
+    if (err == ESP_OK) err = nvs_set_u8(h, NVS_KEY_NATIVE, s_cfg.native_ui ? 1 : 0);
     if (err == ESP_OK) err = nvs_set_i32(h, NVS_KEY_AWAKE_S, s_cfg.awake_poll_s);
     if (err == ESP_OK) err = nvs_set_str(h, NVS_KEY_RLY_URL,  s_cfg.relay_url);
     if (err == ESP_OK) err = nvs_set_str(h, NVS_KEY_RLY_CODE, s_cfg.relay_code);
@@ -421,6 +425,11 @@ void rest_config_set_tz(const char *tz)
 void rest_config_set_always_on(bool on)
 {
     s_cfg.always_on = on;
+}
+
+void rest_config_set_native_ui(bool on)
+{
+    s_cfg.native_ui = on;
 }
 
 void rest_config_set_awake_poll_s(int32_t seconds)

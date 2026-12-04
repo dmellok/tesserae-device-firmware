@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- Native screens, experimental: a new `seeed-reterminal-sticky-native` env for the reTerminal Sticky that can draw its own screen instead of showing fetched frames. It draws a scene from its server with the [tesserae-native](https://github.com/dmellok/tesserae-native) renderer (LVGL, in `external/tesserae-native` as a submodule), takes taps, and prints what changed with a partial refresh. The build is the frame firmware too: the server says which way a device runs (`config.native` on the heartbeat), a device that has never been told draws frames, and a change restarts it into the other. In native mode it still sends the heartbeat and takes config and the time of day from it (the env withholds the OTA capability for now, like the bench builds: it shares its device kind with the frame firmware, whose releases would replace it); it keeps its scene in flash (a `scene` partition, `partitions_native.csv`); and it sleeps on the server's interval unless `always_on` is set, waking on a tap or a page key. On a wake it rebuilds the page from what it kept and, when that is what the glass shows, prints nothing until something changes. Not in the release matrix. The protocol is in the server's `docs/dev/client-protocol.md`, "Native screens".
+
+- Native screens: the device fetches the pictures a scene names (an album cover, a camera's still, a dashboard or a widget rendered by the server) and holds a page's first print a few seconds for them, so a wake still finds the glass as it left it. A scene's `"orientation": "portrait"` stands the page up; the page turns when a scene with the other orientation arrives. The renderer gains parts a card is composed from and free drawing (boxes, lines and arcs with their own colours, faces and placement).
+
+- Native screens: a device that took the native build over the air, and so kept the stock partition table, keeps its scene all the same. The stock table ends where the native table's `scene` partition begins, so the firmware claims that stretch of flash itself when the table has no such partition, after checking that the chip is large enough and that no partition touches it. Such a device no longer asks the server for its page on every wake, and no longer needs a flash over USB for it.
+
+- Native screens: a tap prints once. A key shows a pressed look while a finger is on it, and printing that kept the glass busy for the half second in which the tap's result arrived, so a tap on a key printed twice; nothing is printed now for the first quarter second of a touch. A finger counts as lifted 40 ms after its last report, not 70. On the SSD2677 a partial refresh sends the whole frame, and putting it together now skips the bytes outside the changed rectangle. The panel's own partial refresh takes about 400 ms whatever waveform code or frame rate it is given, so that is the floor on this controller.
+
+- Native screens: the renderer gains graphs as bars or with a second series, a stepper with large keys, a segmented control, keys with a word under the icon, keys and boxes that need a long press, boxes that act as switches, and numbers with a unit in any text.
+
+- Native screens: the renderer follows colours that are values (a page can take the colours of an album's cover), and rings, bars and numbers ease to a value that arrives on a lit glass. Nothing changes on paper.
+
+- SSD1677 (the reTerminal Sticky's first controller), opt-in with `-DSSD1677_FAST_PARTIAL=1` and on in the native env: a partial refresh from a waveform the driver loads itself, which drives only the pixels that change (16 frames to black or white) and then gives the ones that are to be grey a short pulse. On a unit a card's update took about 320 ms where the panel's own partial waveform took about 890 ms and printed black and white only. Not temperature compensated and not run outside a room; the frame firmware does not use it.
+
+- SSD2677 (later reTerminal Sticky units): the native UI draws in black and white on this controller, where its own partial refresh has no greys to disturb, and turns that partial on (`EPD_SSD2677_PARTIAL=1` in the native env only). About 550 ms an update against 1.6 s for a full repaint. The frame firmware is unchanged: partials stay off there.
+
+### Changed
+- `EPD_SPI_HZ` on the reTerminal Sticky can be set by an env. The native env runs the panel's bus at 16 MHz; every other env keeps 4 MHz.
+
 ## [1.68.0] - 2026-11-30
 
 ### Added

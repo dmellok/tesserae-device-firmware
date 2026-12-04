@@ -61,6 +61,8 @@ typedef struct {
     char    collection_synced_ver[FC_VERSION_CAP];
     char    collection_srv_ver[FC_VERSION_CAP];
     char    tz[40];               /* IANA timezone (server config; proto2 status body) */
+    bool    native_ui;            /* server config: the device draws its own screen
+                                   * (native_run.h); false = fetched frames */
     bool    always_on;            /* server config: kiosk mode (no deep sleep on
                                    * this device; SSE push viable). Admin choice
                                    * -- the firmware adds only a low-battery
@@ -204,6 +206,9 @@ void rest_config_set_tz(const char *tz);
 
 /* Kiosk (always-on) flag from server config. Persist with rest_config_save. */
 void rest_config_set_always_on(bool on);
+/* Server config "native": draw the screen on the device (a build with the
+ * native UI) instead of fetching frames. Persisted; read at boot. */
+void rest_config_set_native_ui(bool on);
 
 /* Awake poll cadence from server config, in seconds. Clamped to
  * AWAKE_POLL_MIN_S..AWAKE_POLL_MAX_S; anything outside that is ignored and the

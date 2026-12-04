@@ -12,9 +12,19 @@ if(TESSERAE_ICON_FONT)
     list(APPEND TESSERAE_EMBED_FILES "fonts/Phosphor-Bold.ttf")
 endif()
 
+# The native-UI bring-up (native_run.c) and the renderer component it draws
+# with, only where an env asks (-D TESSERAE_NATIVE=1 with TESSERAE_NATIVE_DIR).
+set(TESSERAE_NATIVE_SRCS "")
+set(TESSERAE_NATIVE_REQUIRES "")
+if(TESSERAE_NATIVE)
+    list(APPEND TESSERAE_NATIVE_SRCS "native_run.c" "native_net.c" "native_store.c")
+    list(APPEND TESSERAE_NATIVE_REQUIRES tesserae_native)
+endif()
+
 idf_component_register(
     SRCS
         "main.c"
+        ${TESSERAE_NATIVE_SRCS}
         "epd_driver.c"
         "panel/registry.c"
         "panel/drivers/waveshare_1085g_dual.c"
@@ -127,6 +137,7 @@ idf_component_register(
         mbedtls
         lwip
         mdns
+        ${TESSERAE_NATIVE_REQUIRES}
 )
 
 # Firmware #34: let SD cards that refuse CMD59 or time out on the SD status

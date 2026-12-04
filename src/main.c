@@ -52,6 +52,9 @@
 #include "touch3_run.h"     /* touch v3: device-drawn primitives (no-op w/o touch) */
 #include "sse_client.h"     /* proto2 push transport (kiosk mode only) */
 #include "overlay.h"        /* pure overlay engine (used by OVERLAY_SELFTEST) */
+#ifdef NATIVE_UI
+#include "native_run.h"
+#endif
 #include "touch3.h"         /* pure touch-v3 engine (used by TOUCH3_SELFTEST) */
 #include "deck_cache.h"     /* + sdcard.h/deck.h: DECK_SD_SELFTEST round trip */
 #include "sdcard.h"
@@ -823,6 +826,14 @@ static void rails_wake(void)
 #endif
 }
 
+#ifdef NATIVE_UI
+/* Set by native_deep_sleep(): the native UI decides for itself whether to stay
+ * awake, and always wants a tap to wake it. */
+static bool s_native_sleep;
+#else
+#define s_native_sleep false
+#endif
+
 static void sleep_forever_or_until_timer(void)
 {
     buzzer_idle();   /* never leave the piezo driven across a sleep (#258) */
@@ -830,7 +841,7 @@ static void sleep_forever_or_until_timer(void)
      * (config.always_on, read on every /status poll). Runs until config or a
      * draining cell says otherwise, then falls through to the normal sleep
      * below on sleep_interval_s -- no reboot needed either way. */
-    if (rest_config_get()->always_on) always_on_loop();
+    if (rest_config_get()->always_on && !s_native_sleep) always_on_loop();
 
     /* Card off before every deep sleep (and before a dev-loop restart);
      * no-op when nothing is mounted. */
@@ -905,7 +916,7 @@ static void sleep_forever_or_until_timer(void)
      * mode and arms ext0 itself, and the mask below stays 0 (#327). Off by
      * default -> touch_wake_mask stays 0 and this is just the buttons. */
     uint64_t touch_wake_mask = 0;
-    if (rest_config_get()->touch_enabled) {
+    if (rest_config_get()->touch_enabled || s_native_sleep) {
         touch_prepare_sleep(rest_config_get()->touch_gesture);
         touch_wake_mask = touch_sleep_wake_mask();   /* 0 when INT is armed as ext0 */
     } else {
@@ -2555,6 +2566,104 @@ static bool relay_poll_and_paint(void)
     return painted;
 }
 
+#ifdef NATIVE_UI
+/* ---------- the native UI's share of the wake cycle (native_run.h) ----------
+ *
+ * The native UI does not run the cycle below it in app_main, so what that
+ * cycle does for every device on each wake is done here on its heartbeat: the
+ * status report, the config it brings back, a queued log upload, and a firmware
+ * update. The frame path's own code is left as it is; this repeats the few
+ * steps it needs rather than reshaping them. */
+bool native_beat(native_beat_t *out)
+{
+    memset(out, 0, sizeof *out);
+    out->local_hh = out->local_mm = -1;
+#if TESSERAE_OTA_CAPABILITY_ENABLED
+    /* As on the frame path: an image on its first boot is confirmed once
+     * Wi-Fi is up, before the heartbeat that reports it. */
+    static bool resolved;
+    if (!resolved) {
+        ota_boot_confirm_if_pending();
+        ota_report_resolve_boot(FW_VERSION);
+        resolved = true;
+    }
+#endif
+    rest_status_out_t *so = calloc(1, sizeof *so);   /* too large for a task's stack */
+    if (!so) return false;
+    char ip[16] = {0};
+    wifi_manager_get_sta_ip(ip, sizeof ip);
+    rest_status_t ss = rest_post_status(current_rssi(), ip, EPD_WIDTH, EPD_HEIGHT,
+                                        rest_config_get()->sleep_s, 0, FW_VERSION, so, 8000);
+    if (ss != REST_OK) {
+        ESP_LOGW(TAG, "native: status post failed (%d)", ss);
+        free(so);
+        return false;
+    }
+    bool dirty = false;
+    if (so->logs_upload) log_capture_upload();
+    ota_log_flush_if_due();
+    if (so->sleep_interval_s > 0 && so->sleep_interval_s != rest_config_get()->sleep_s) {
+        rest_config_set_sleep_s(so->sleep_interval_s);
+        dirty = true;
+    }
+#if BOARD_HAS_TOUCH
+    if (so->touch_enabled >= 0 || so->touch_linger_s >= 0 || so->touch_gesture >= 0) {
+        const rest_config_t *tc = rest_config_get();
+        bool    en  = (so->touch_enabled  >= 0) ? (so->touch_enabled != 0) : tc->touch_enabled;
+        int32_t lin = (so->touch_linger_s >= 0) ? so->touch_linger_s       : tc->touch_linger_s;
+        bool    ges = (so->touch_gesture  >= 0) ? (so->touch_gesture != 0) : tc->touch_gesture;
+        if (en != tc->touch_enabled || lin != tc->touch_linger_s || ges != tc->touch_gesture) {
+            rest_config_set_touch(en, lin, ges);
+            dirty = true;
+        }
+    }
+#endif
+    out->server_time = so->server_time;
+#if BOARD_OVERLAY_PARTIAL
+    out->local_hh = so->local_hh;
+    out->local_mm = so->local_mm;
+#endif
+#if TESSERAE_OTA_CAPABILITY_ENABLED
+    if (so->ota_present && so->ota_reason == OTA_VERIFY_OK) {
+        char attempt[8];
+        snprintf(attempt, sizeof attempt, "%02x%02x%02x", so->ota_manifest.sha256[0],
+                 so->ota_manifest.sha256[1], so->ota_manifest.sha256[2]);
+        ota_report_set(OTA_REPORT_DOWNLOADING, "", so->ota_manifest.fw_version, attempt);
+        ESP_LOGI(TAG, "native: installing firmware %s", so->ota_manifest.fw_version);
+        ota_install_result_t install = ota_install_apply(&so->ota_manifest);
+        if (install == OTA_INSTALL_APPLIED) {
+            ota_report_set(OTA_REPORT_PENDING_CONFIRM, "", so->ota_manifest.fw_version, attempt);
+            rest_config_save();
+            ESP_LOGI(TAG, "rebooting into verified OTA image");
+            ota_log_flush_if_due();
+            esp_restart();
+        }
+        ota_report_install_failure(&so->ota_manifest, install, attempt);
+        ESP_LOGW(TAG, "OTA install failed: %s", ota_install_result_name(install));
+        ota_log_flush_if_due();
+    } else if (so->ota_present) {
+        ota_report_set(OTA_REPORT_REJECTED, ota_verify_reason_name(so->ota_reason),
+                       so->ota_manifest.fw_version, NULL);
+        ESP_LOGW(TAG, "OTA descriptor rejected: %s", ota_verify_reason_name(so->ota_reason));
+    }
+#endif
+    if (dirty) rest_config_save();
+    free(so);
+    return true;
+}
+
+/* Deep sleep until the server's interval is up, a tap or a key. The glass
+ * keeps its picture; native_run() has put away what it needs to pick up from. */
+void native_deep_sleep(void)
+{
+    s_native_sleep = true;
+    epd_sleep();
+    wifi_sta_stop();
+    sleep_forever_or_until_timer();
+    esp_restart();   /* not reached: every way out of the call above sleeps or restarts */
+}
+#endif /* NATIVE_UI */
+
 void app_main(void)
 {
     /* Hold our own power on before anything else: on a latched board (Xteink
@@ -3512,6 +3621,15 @@ void app_main(void)
 
     ESP_ERROR_CHECK(wifi_manager_init());
     rest_config_load();
+#ifdef NATIVE_UI
+    /* A build with the native UI runs one of two ways, as its server says
+     * (config "native", kept in rest_config): drawing its own screen from here
+     * on, or everything below, which is the frame firmware unchanged. A device
+     * that has never been told draws frames, so setup, pairing and a server
+     * that knows nothing of native screens all work as on any other build. */
+    if (!maintenance_requested && !settings_mode && rest_config_get()->native_ui)
+        native_run(woke_btn == BTN_LEFT ? -1 : woke_btn == BTN_RIGHT ? 1 : 0);   /* never returns */
+#endif
     if (splash_shown) forget_etags_after_splash();
 
     if (maintenance_requested) {
