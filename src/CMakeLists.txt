@@ -17,7 +17,7 @@ endif()
 set(TESSERAE_NATIVE_SRCS "")
 set(TESSERAE_NATIVE_REQUIRES "")
 if(TESSERAE_NATIVE)
-    list(APPEND TESSERAE_NATIVE_SRCS "native_run.c" "native_net.c" "native_store.c")
+    list(APPEND TESSERAE_NATIVE_SRCS "native_run.c" "native_run_lit.c" "scene_trim.c" "native_net.c" "native_store.c")
     list(APPEND TESSERAE_NATIVE_REQUIRES tesserae_native)
 endif()
 
@@ -39,6 +39,8 @@ idf_component_register(
         "panel/drivers/ssd1683_dual.c"
         "panel/drivers/parallel_epd_gray.c"
         "panel/drivers/st7305_rlcd.c"
+        "panel/drivers/st7789_lcd.c"
+        "touch_xpt2046.c"
         "panel/busy_sleep.c"
         "rtc_pcf8563.c"
         "time_ready.c"

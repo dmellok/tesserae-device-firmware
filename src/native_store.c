@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "esp_flash.h"
+#include "app_config.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_partition.h"
@@ -73,7 +74,7 @@ char *native_store_load(uint32_t *crc)
     header_t h;
     if (!p || esp_partition_read(p, 0, &h, sizeof h) != ESP_OK) return NULL;
     if (h.magic != MAGIC || h.len == 0 || h.len > p->size - sizeof h) return NULL;
-    char *json = heap_caps_malloc(h.len + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    char *json = heap_caps_malloc(h.len + 1, TESSERAE_FB_CAPS);
     if (!json) return NULL;
     if (esp_partition_read(p, sizeof h, json, h.len) != ESP_OK || native_store_crc(json, h.len) != h.crc) {
         ESP_LOGW(TAG, "the kept scene does not check out; ignored");
