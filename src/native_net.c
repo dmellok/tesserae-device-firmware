@@ -7,6 +7,7 @@
 
 #include "cJSON.h"
 #include "esp_crt_bundle.h"
+#include "app_config.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
@@ -19,8 +20,15 @@
 
 static const char *TAG = "native_net";
 
+#if CONFIG_SPIRAM
 #define LINE_MAX_BYTES (16 * 1024)   /* one line of the stream: a list or a history fits */
 #define SCENE_MAX_BYTES (256 * 1024)
+#else
+/* Without PSRAM all of this comes out of the chip's own RAM, beside Wi-Fi and
+ * the renderer: a line and a scene are held to what a small glass needs. */
+#define LINE_MAX_BYTES (4 * 1024)
+#define SCENE_MAX_BYTES (48 * 1024)
+#endif
 #define SILENCE_MS 60000             /* keepalives come every 15 s */
 #define BEAT_EVERY_MS 60000          /* the heartbeat while awake */
 #define RETRY_MIN_MS 1000
@@ -106,11 +114,11 @@ static bool fetch_scene(void)
         int status = esp_http_client_get_status_code(cli);
         if (status == 200) {
             size_t cap = length > 0 ? (size_t)length + 1 : 8192, used = 0;
-            body = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            body = heap_caps_malloc(cap, TESSERAE_FB_CAPS);
             while (body) {
                 if (used + 1 >= cap) {
                     if (cap >= SCENE_MAX_BYTES) break;
-                    char *grown = heap_caps_realloc(body, cap * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                    char *grown = heap_caps_realloc(body, cap * 2, TESSERAE_FB_CAPS);
                     if (!grown) break;
                     body = grown;
                     cap *= 2;
@@ -177,7 +185,7 @@ static void fetch_image(const image_ask_t *ask)
     if (cli && esp_http_client_open(cli, 0) == ESP_OK) {
         esp_http_client_fetch_headers(cli);
         status = esp_http_client_get_status_code(cli);
-        if (status == 200) px = heap_caps_malloc(want, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (status == 200) px = heap_caps_malloc(want, TESSERAE_FB_CAPS);
         while (px && used < want) {
             int n = esp_http_client_read(cli, (char *)px + used, (int)(want - used));
             if (n <= 0) break;
@@ -377,8 +385,8 @@ void native_net_start(QueueHandle_t to_ui_queue, uint32_t scene_crc)
     s_scene_crc = scene_crc;
     s_actions = xQueueCreate(8, sizeof(action_t));
     if (!s_images) s_images = xQueueCreate(12, sizeof(image_ask_t));
-    s_line = heap_caps_malloc(LINE_MAX_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    s_data = heap_caps_malloc(LINE_MAX_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_line = heap_caps_malloc(LINE_MAX_BYTES, TESSERAE_FB_CAPS);
+    s_data = heap_caps_malloc(LINE_MAX_BYTES, TESSERAE_FB_CAPS);
     if (!s_actions || !s_images || !s_line || !s_data) {
         ESP_LOGE(TAG, "no memory for the connection");
         return;

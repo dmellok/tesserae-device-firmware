@@ -18,6 +18,8 @@
  *     has been still for SETTLE_MS; or after CLEAN_AFTER partials, to clear
  *     what they leave behind. A clock that changes its minute owes none.
  */
+#include "app_config.h"
+#ifndef BOARD_LIT_GLASS   /* a lit glass has its own loop: native_run_lit.c */
 #include "native_run.h"
 
 #include <stdlib.h>
@@ -828,3 +830,5 @@ void native_run(int woke_key)
         vTaskDelay(pdMS_TO_TICKS(wait ? wait : 1));
     }
 }
+
+#endif /* !BOARD_LIT_GLASS */

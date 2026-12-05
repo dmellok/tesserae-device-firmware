@@ -66,7 +66,13 @@ static const char *TAG = "rest";
  * and once the server ships the two glyph atlases their maps add ~3 KB each, so
  * a full spec lands around 18-25 KB and would have been silently TRUNCATED
  * (parse then fails, controls vanish, and the only clue is one WARN). */
+#if defined(BOARD_LIT_GLASS) && !CONFIG_SPIRAM
+/* A lit glass without PSRAM draws its own screen: what comes back here is a
+ * status reply of a few hundred bytes, and the renderer needs the RAM. */
+#define REST_RX_MAX 8192
+#else
 #define REST_RX_MAX 32768
+#endif
 
 typedef struct { const char *name, *value; } rest_hdr_t;
 

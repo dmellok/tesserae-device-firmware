@@ -1,0 +1,23 @@
+/* A lit glass (BOARD_LIT_GLASS): a colour panel with a backlight and a touch
+ * layer, as the native UI's lit loop (native_run_lit.c) sees it. A board's
+ * panel driver and touch reader give these four; the loop knows nothing of
+ * the controller or the bus behind them, so the next lit board brings its own
+ * and the loop stays as it is.
+ */
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+#include "app_config.h"
+
+#ifdef BOARD_LIT_GLASS
+/* Bring the panel up, dark. False if it could not be. Once a boot. */
+bool lit_glass_init(void);
+/* Paint a rectangle, corners included, from RGB565 pixels with the high byte
+ * first (the order the panel takes them in). Returns when they are sent.
+ * `px` must be memory the bus can send from (MALLOC_CAP_DMA). */
+void lit_glass_blit(int x1, int y1, int x2, int y2, const uint8_t *px);
+/* The backlight, 0 to 100. */
+void lit_glass_brightness(int percent);
+/* Where a finger is, in the glass's pixels. False when there is none. */
+bool lit_glass_touch(int *x, int *y);
+#endif

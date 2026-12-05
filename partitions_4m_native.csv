@@ -1,0 +1,10 @@
+# A 4 MB flash that runs the native UI: one app and, after it, the partition
+# the scene is kept in (src/native_store.c). No second app slot, so no update
+# over the air: a native build does not take one yet (see the native envs in
+# platformio.ini), and two slots that each hold LVGL and its fonts do not fit.
+#
+# Name,    Type, SubType,  Offset,    Size,      Flags
+nvs,       data, nvs,      0x9000,    0x6000,
+phy_init,  data, phy,      0xf000,    0x1000,
+factory,   app,  factory,  0x10000,   0x3B0000,
+scene,     data, 0x40,     0x3C0000,  0x40000,
