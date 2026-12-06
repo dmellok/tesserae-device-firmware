@@ -163,7 +163,8 @@ static void post_action(const action_t *a)
     esp_http_client_set_post_field(cli, body, len);
     int64_t t0 = now_ms();
     esp_err_t err = esp_http_client_perform(cli);
-    ESP_LOGI(TAG, "action %s %s: %s, http %d in %lld ms", a->id, a->value, esp_err_to_name(err),
+    /* The action's name, never what it carries: that may be a door code. */
+    ESP_LOGI(TAG, "action %s: %s, http %d in %lld ms", a->id, esp_err_to_name(err),
              esp_http_client_get_status_code(cli), now_ms() - t0);
     esp_http_client_cleanup(cli);
     s_posting = false;
