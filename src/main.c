@@ -2652,6 +2652,28 @@ bool native_beat(native_beat_t *out)
     return true;
 }
 
+/* Set by native_enter_maintenance(), read once by the boot after it. Kept in
+ * RTC memory, which a restart leaves alone and a power-on does not. */
+#define NATIVE_MAINT_MAGIC 0x4d41494eu   /* "MAIN" */
+RTC_NOINIT_ATTR static uint32_t s_native_maint;
+
+void native_enter_maintenance(void)
+{
+    ESP_LOGI(TAG, "native: Refresh held; restarting into BLE maintenance");
+    s_native_maint = NATIVE_MAINT_MAGIC;
+    wifi_sta_stop();
+    esp_restart();
+    while (1) vTaskDelay(pdMS_TO_TICKS(1000));   /* not reached */
+}
+
+/* True, once, on the boot that follows native_enter_maintenance(). */
+static bool native_maintenance_asked(esp_reset_reason_t reason)
+{
+    const bool asked = reason == ESP_RST_SW && s_native_maint == NATIVE_MAINT_MAGIC;
+    s_native_maint = 0;
+    return asked;
+}
+
 /* Deep sleep until the server's interval is up, a tap or a key. The glass
  * keeps its picture; native_run() has put away what it needs to pick up from. */
 void native_deep_sleep(void)
@@ -3600,6 +3622,12 @@ void app_main(void)
      * init so the erase path is race-free. */
     battery_goodbye_check(settings_mode);
     bool maintenance_requested = maybe_factory_reset_hold(woke_btn, first_boot);
+#ifdef NATIVE_UI
+    /* The native UI saw the hold while it was up and restarted for it. The
+     * check above has already run on a key still held: on into the factory
+     * reset, or back here on its release. */
+    if (native_maintenance_asked(reset_reason)) maintenance_requested = true;
+#endif
 
 #if TESSERAE_BLE_PHOTO_ENABLED
     rest_config_load();
@@ -3644,6 +3672,14 @@ void app_main(void)
         /* The maintenance screen replaced the last frame. Force the ordinary
          * cycle below to restore display content even when its ETag is unchanged. */
         rest_config_set_frame_etag("");
+#ifdef NATIVE_UI
+        /* A device that draws its own screen goes back to drawing it: a
+         * restart, which finds no key held and nothing asked. */
+        if (rest_config_get()->native_ui) {
+            ESP_LOGI(TAG, "maintenance over; back to the native screen");
+            esp_restart();
+        }
+#endif
     }
 
 #if TESSERAE_BLE_PHOTO_ENABLED

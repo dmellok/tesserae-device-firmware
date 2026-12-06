@@ -54,9 +54,12 @@
  * file still compiles outside PlatformIO. */
 #ifndef FW_VERSION
 #ifdef NATIVE_UI
-/* A hand-built native firmware says a sentinel version, so it is plain in a
- * server's device list which unit runs one. It is not what keeps a release
- * from replacing it: the env withholds the OTA capability for that. */
+/* A hand-built firmware with the native UI says a sentinel version, so it is
+ * plain in a server's device list which unit runs one. A release build gets
+ * its version from the workflow. The sentinel does not keep a release from
+ * replacing a hand-built image: a server with automatic updates on offers it
+ * the latest release whatever it reports. Use the -soak env, which has no
+ * update path, for a build that must stay put. */
 #define FW_VERSION         "99.0.0-native"
 #else
 #define FW_VERSION         "0.0.0-dev"

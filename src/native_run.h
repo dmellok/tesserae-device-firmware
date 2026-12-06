@@ -39,3 +39,10 @@ typedef struct {
  * restarts the device), and the way into deep sleep. */
 bool native_beat(native_beat_t *out);
 void native_deep_sleep(void);
+
+/* The Refresh key was held for BLE_MAINTENANCE_HOLD_S while the UI was up:
+ * leave the UI for Bluetooth maintenance. It goes by way of a restart, so the
+ * session starts from the same clean state as one asked for at a wake, and a
+ * key still held then runs on into the factory reset as on any build. Never
+ * returns. */
+void native_enter_maintenance(void);
