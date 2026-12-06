@@ -502,7 +502,7 @@ static void pointer(lv_indev_t *indev, lv_indev_data_t *data)
 static void on_action(const char *id, const char *value, void *ctx)
 {
     (void)ctx;
-    ESP_LOGI(TAG, "action %s %s", id, value);
+    ESP_LOGI(TAG, "action %s", id);   /* not its value: that may be a door code */
     buzzer_feedback();
     native_net_action(id, value);
 }
