@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- Native screen controls reuse their HTTPS connection during a short series of taps. On USB power, they also keep the connection open while idle so the first tap can reach the server sooner.
+
 ## [1.69.0] - 2026-12-06
 
 ### Added

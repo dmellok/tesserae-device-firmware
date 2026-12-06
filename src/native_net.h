@@ -50,6 +50,9 @@ bool native_net_configured(void);
  * server's scene is only handed over, and kept, when it differs. */
 void native_net_start(QueueHandle_t to_ui, uint32_t scene_crc);
 
+/* Let the network task keep the control connection warm while USB is powered. */
+void native_net_set_external_power(bool powered);
+
 /* True once the server has been heard in full since the start: a heartbeat
  * answered, every value said, and no action waiting to be sent. The UI sleeps
  * no sooner. */
