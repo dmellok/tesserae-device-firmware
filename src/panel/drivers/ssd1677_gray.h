@@ -33,6 +33,18 @@ extern const epd_driver_t ssd1677_gray_driver;
  * there keeps to black and white (see EPD_SSD2677_PARTIAL in the driver). */
 bool ssd1677_gray_is_ssd2677(void);
 
+/* The native UI's way with the panel, on or off: the driver's own fast partial
+ * (which makes greys), the SSD2677's two-tone partial, and the UI's bus rate.
+ * Call it before epd_init(). It does nothing in a build without the native UI,
+ * and a build with it prints frames exactly as one without until this is
+ * called. See "the native UI's way with the panel" in the driver. */
+void ssd1677_gray_ui_mode(bool on);
+
+/* True when a partial refresh can leave a grey as a grey (the fast partial).
+ * False where it prints black and white only and greys wait for a whole
+ * refresh. */
+bool ssd1677_gray_partial_greys(void);
+
 /* Tell the driver the glass already shows `image` (a full frame), without
  * painting it: after the MCU's deep sleep the picture is still on the glass
  * but the driver has forgotten it, and would answer the next partial with a

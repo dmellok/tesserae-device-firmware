@@ -125,10 +125,9 @@ jobs:
           - seeed-reterminal-e1001-gray
           - seeed-reterminal-e1001-gray-legacy
           - seeed-reterminal-e1002
+          # These two carry the native UI, and so the renderer submodule (see checkout).
           - seeed-reterminal-e1003
           - seeed-reterminal-sticky
-          # The native UI: built here so it keeps building, not released.
-          - seeed-reterminal-sticky-native
           - seeed-reterminal-e1004
           - waveshare-photopainter-73
           - seeed-ee02
@@ -158,8 +157,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # The renderer and its LVGL, for the one env that builds them.
-          submodules: ${{ matrix.env == 'seeed-reterminal-sticky-native' && 'recursive' || 'false' }}
+          # The renderer and its LVGL, for the two envs that build them.
+          submodules: ${{ (matrix.env == 'seeed-reterminal-sticky' || matrix.env == 'seeed-reterminal-e1003') && 'recursive' || 'false' }}
 
       - uses: actions/setup-python@v5
         with:

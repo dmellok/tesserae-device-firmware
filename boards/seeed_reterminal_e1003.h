@@ -183,6 +183,18 @@
 #define EPD_IT8951_DATA_HZ  (10 * 1000 * 1000)
 #endif
 
+/* While the device draws its own screen (the native UI; see "the native UI's
+ * way with the panel" in it8951_gray.c): the waveforms for the room the panel
+ * hangs in, not for 14 C, and pixels at 20 MHz. Bench timings are in the
+ * commit that first set them for the native build. Frames from the server keep
+ * the values above. */
+#ifndef IT8951_UI_TEMP_C
+#define IT8951_UI_TEMP_C    24
+#endif
+#ifndef IT8951_UI_DATA_HZ
+#define IT8951_UI_DATA_HZ   (20 * 1000 * 1000)
+#endif
+
 /* GT911 at 400 kHz like every Seeed E1003 source (E1003_TouchDraw.ino:322);
  * the SHT4x on the same bus keeps its own 100 kHz device clock. */
 #define BOARD_TOUCH_I2C_HZ  400000

@@ -124,6 +124,51 @@ static bool s_port_inited = false;
 #  define EPD_HAVE_SSD2677 0
 #endif
 
+/* ---------- the native UI's way with the panel ----------
+ *
+ * Two ways of printing part of the frame, and a faster bus, belong to the
+ * native UI (native_run.c) and not to a frame from the server:
+ *
+ *   SSD1677_FAST_PARTIAL  the driver's own short waveform (see "fast partial"
+ *                         below), which also makes greys.
+ *   EPD_SSD2677_PARTIAL   the later controller's two-tone partial, which is
+ *                         safe only where the whole frame is black and white.
+ *   SSD1677_UI_SPI_HZ     the bus rate while the UI runs; a partial's time is
+ *                         mostly sending its window.
+ *
+ * A build with the native UI (-DNATIVE_UI) carries all three and turns them on
+ * at run time, in ssd1677_gray_ui_mode(), only when the device draws its own
+ * screen. As a frame firmware the same build prints exactly as a build without
+ * them. Setting either flag to 1 in an env still turns that path on for good,
+ * for the bench. */
+#ifndef SSD1677_FAST_PARTIAL
+#define SSD1677_FAST_PARTIAL 0
+#endif
+#ifndef EPD_SSD2677_PARTIAL
+#define EPD_SSD2677_PARTIAL 0
+#endif
+#if defined(NATIVE_UI) && !defined(EPD_MONO)
+#  define UI_MODE_BUILT 1
+#else
+#  define UI_MODE_BUILT 0
+#endif
+#if SSD1677_FAST_PARTIAL || UI_MODE_BUILT
+#  define FAST_PARTIAL_BUILT 1
+#else
+#  define FAST_PARTIAL_BUILT 0
+#endif
+#if EPD_SSD2677_PARTIAL || UI_MODE_BUILT
+#  define S26_PARTIAL_BUILT 1
+#else
+#  define S26_PARTIAL_BUILT 0
+#endif
+#ifndef SSD1677_UI_SPI_HZ
+#define SSD1677_UI_SPI_HZ EPD_SPI_HZ
+#endif
+static bool s_fast_partial __attribute__((unused)) = SSD1677_FAST_PARTIAL;
+static bool s_s26_partial  __attribute__((unused)) = EPD_SSD2677_PARTIAL;
+static int  s_spi_hz = EPD_SPI_HZ;
+
 #if EPD_HAVE_SSD2677
 #include "esp_attr.h"
 #ifdef BOARD_HAS_SHT4X
@@ -136,10 +181,9 @@ static bool s_port_inited = false;
  * whole panel. Seeed's driver only runs this waveform over 1bpp content, so
  * it has no answer for greys. Until there is one, a partial request on this
  * controller is a full 4-gray repaint (about 1.3 s) and partial_rect_safe()
- * says so. Set to 1 to get the two-tone path back on the bench. */
-#ifndef EPD_SSD2677_PARTIAL
-#define EPD_SSD2677_PARTIAL 0
-#endif
+ * says so. Set EPD_SSD2677_PARTIAL to 1 to get the two-tone path back on the
+ * bench. The native UI turns it on for itself (s_s26_partial), because it
+ * keeps the whole frame black and white on this controller. */
 
 enum { IC_UNKNOWN = 0, IC_SSD1677 = 1, IC_SSD2677 = 2 };
 static uint8_t s_ic = IC_UNKNOWN;
@@ -154,7 +198,7 @@ static bool ssd2677_detect(void);
 static void ssd2677_init(void);
 static void ssd2677_display(const uint8_t *image);
 static void ssd2677_clear(uint8_t color);
-#if EPD_SSD2677_PARTIAL
+#if S26_PARTIAL_BUILT
 static void ssd2677_partial_two_tone(const uint8_t *image, int x, int y, int w, int h);
 #endif
 static void ssd2677_sleep_cmds(void);
@@ -501,7 +545,7 @@ static esp_err_t ssd1677_port_init(void)
         .max_transfer_sz = EPD_BUF_BYTES,
     };
     spi_device_interface_config_t dev = {
-        .clock_speed_hz = EPD_SPI_HZ,
+        .clock_speed_hz = s_spi_hz,
         .mode = 0,
         .spics_io_num = -1,            /* we drive CS by hand */
         .queue_size = 1,
@@ -563,9 +607,6 @@ static struct { int cx0, cx1, cy0, cy1; } s_ram_win;   /* cx1, cy1 exclusive */
  * voltages, so the next full paint starts from a fresh init. */
 static bool     s_ram_codes;
 static bool     s_lut_dirty;
-#ifndef SSD1677_FAST_PARTIAL
-#define SSD1677_FAST_PARTIAL 0
-#endif
 /* The fast partial does not wait for the controller to take its drive voltages
  * down after the last step (that is most of a short refresh's time). Whatever
  * talks to the controller next waits here first. */
@@ -574,7 +615,7 @@ static void fast_power_settled(void)
 {
     if (s_power_down_pending) { wait_idle(); s_power_down_pending = false; }
 }
-#if SSD1677_FAST_PARTIAL
+#if FAST_PARTIAL_BUILT
 /* What the glass shows, two bits a pixel in the frame's own layout: the fast
  * partial has to know a pixel's grey, not only its light or dark half, to
  * tell what to drive. Kept with the shadow and valid when it is. */
@@ -584,6 +625,43 @@ static void shadow_rebuild(const uint8_t *image);
 #endif
 
 bool ssd1677_gray_is_ssd2677(void) { return IS_SSD2677(); }
+
+/* See ssd1677_gray.h. */
+void ssd1677_gray_ui_mode(bool on)
+{
+#if UI_MODE_BUILT
+    s_fast_partial = on || SSD1677_FAST_PARTIAL;
+    s_s26_partial  = on || EPD_SSD2677_PARTIAL;
+    /* Whatever was painted before was not kept the way the other mode's
+     * partial needs it: the next print is a whole one. */
+    s_shadow_valid = false;
+    const int hz = on ? SSD1677_UI_SPI_HZ : EPD_SPI_HZ;
+    if (hz == s_spi_hz) return;
+    s_spi_hz = hz;
+    if (!s_port_inited) return;
+    /* The port is already up at the other rate (the cold-boot splash paints
+     * before the UI starts): give the panel's device the new one. */
+    spi_device_interface_config_t dev = {
+        .clock_speed_hz = hz,
+        .mode = 0,
+        .spics_io_num = -1,
+        .queue_size = 1,
+    };
+    spi_bus_remove_device(s_spi);
+    ESP_ERROR_CHECK(spi_bus_add_device(EPD_SPI_HOST, &dev, &s_spi));
+#else
+    (void)on;
+#endif
+}
+
+bool ssd1677_gray_partial_greys(void)
+{
+#if FAST_PARTIAL_BUILT
+    return s_fast_partial;
+#else
+    return false;
+#endif
+}
 
 #ifndef EPD_MONO
 static void shadow_rebuild(const uint8_t *image);
@@ -1218,10 +1296,12 @@ static void shadow_rebuild(const uint8_t *image)
             row[b] = o;
         }
     }
-#if SSD1677_FAST_PARTIAL
-    if (!s_shown) s_shown = heap_caps_malloc(EPD_BUF_BYTES, TESSERAE_FB_CAPS);
-    if (!s_shown) { ESP_LOGW(TAG, "no memory for the shown frame"); s_shadow_valid = false; return; }
-    memcpy(s_shown, image, EPD_BUF_BYTES);
+#if FAST_PARTIAL_BUILT
+    if (s_fast_partial) {
+        if (!s_shown) s_shown = heap_caps_malloc(EPD_BUF_BYTES, TESSERAE_FB_CAPS);
+        if (!s_shown) { ESP_LOGW(TAG, "no memory for the shown frame"); s_shadow_valid = false; return; }
+        memcpy(s_shown, image, EPD_BUF_BYTES);
+    }
 #endif
     s_shadow_valid = true;
 }
@@ -1279,7 +1359,7 @@ static void set_ram_window(int cx0, int cx1, int cy0, int cy1)
  * Greys made by a pulse are a little less even than a full refresh's. Not
  * temperature compensated. Unverified off the bench, which is why it is
  * opt-in. */
-#if SSD1677_FAST_PARTIAL
+#if FAST_PARTIAL_BUILT
 #ifndef SSD1677_FAST_BLACK_FRAMES
 #define SSD1677_FAST_BLACK_FRAMES 16
 #endif
@@ -1457,17 +1537,16 @@ static void ssd1677_partial_fast(const uint8_t *image, int cx0, int cx1, int cy0
              cx0, cx1 - 1, cy0, cy1 - 1, (long long)((esp_timer_get_time() - t0) / 1000),
              (found & 1) ? "" : ", nothing to the ends", greys ? ", greys" : "");
 }
-#endif /* SSD1677_FAST_PARTIAL */
+#endif /* FAST_PARTIAL_BUILT */
 
 static void ssd1677_partial_two_tone(const uint8_t *image, int x, int y, int w, int h)
 {
 #if EPD_HAVE_SSD2677
     if (IS_SSD2677()) {
-#if EPD_SSD2677_PARTIAL
-        ssd2677_partial_two_tone(image, x, y, w, h);
-#else
-        ssd2677_display(image);   /* see EPD_SSD2677_PARTIAL */
+#if S26_PARTIAL_BUILT
+        if (s_s26_partial) { ssd2677_partial_two_tone(image, x, y, w, h); return; }
 #endif
+        ssd2677_display(image);   /* see EPD_SSD2677_PARTIAL */
         return;
     }
 #endif
@@ -1500,9 +1579,11 @@ static void ssd1677_partial_two_tone(const uint8_t *image, int x, int y, int w, 
     const int nb = (cx1 - cx0) / 8;      /* bytes per window row */
     const int cy1 = cy0 + cyh;           /* exclusive */
 
-#if SSD1677_FAST_PARTIAL
-    ssd1677_partial_fast(image, cx0, cx1, cy0, cy1);
-    return;
+#if FAST_PARTIAL_BUILT
+    if (s_fast_partial && s_shown) {
+        ssd1677_partial_fast(image, cx0, cx1, cy0, cy1);
+        return;
+    }
 #endif
 
     int64_t t0 = esp_timer_get_time();
@@ -1612,8 +1693,8 @@ static void ssd1677_display_partial_mode(const uint8_t *image, int x, int y,
  * On an SSD2677 every partial is a full repaint (EPD_SSD2677_PARTIAL). */
 static bool ssd1677_partial_rect_safe(epd_refresh_t mode)
 {
-#if EPD_HAVE_SSD2677 && !EPD_SSD2677_PARTIAL
-    if (IS_SSD2677()) return false;
+#if EPD_HAVE_SSD2677
+    if (IS_SSD2677() && !s_s26_partial) return false;
 #endif
     return (mode == EPD_RF_A2 || mode == EPD_RF_DU) && s_shadow_valid;
 }
@@ -1859,7 +1940,7 @@ static uint8_t s26_temperature(void)
 }
 
 static uint8_t s26_gray_code(uint8_t t)    { return t <= 15 ? 0xf1 : 0xfa; }
-#if EPD_SSD2677_PARTIAL
+#if S26_PARTIAL_BUILT
 static uint8_t s26_partial_code(uint8_t t)
 {
     if (t <= 10) return 0x08;
@@ -1998,8 +2079,8 @@ static void ssd2677_clear(uint8_t color)
     bus_release();
 }
 
-#if EPD_SSD2677_PARTIAL
-/* Two-tone repaint of a frame rect. Compiled out by default, because on glass
+#if S26_PARTIAL_BUILT
+/* Two-tone repaint of a frame rect. Off unless asked for, because on glass
  * it disturbed the greys outside the rect (see EPD_SSD2677_PARTIAL).
  *
  * The controller takes the whole frame as (old, new) bit pairs. Outside the
@@ -2081,7 +2162,7 @@ static void ssd2677_partial_two_tone(const uint8_t *image, int x, int y, int w, 
     ESP_LOGI(TAG, "SSD2677 partial (%d,%d %dx%d) in %lld ms", x, y, w, h,
              (long long)((esp_timer_get_time() - t0) / 1000));
 }
-#endif /* EPD_SSD2677_PARTIAL */
+#endif /* S26_PARTIAL_BUILT */
 
 /* Controller half of sleep; the caller drops the panel rail afterwards. */
 static void ssd2677_sleep_cmds(void)

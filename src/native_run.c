@@ -44,6 +44,9 @@
 #ifdef PANEL_DRIVER_SSD1677_GRAY
 #include "panel/drivers/ssd1677_gray.h"
 #endif
+#ifdef PANEL_DRIVER_IT8951_GRAY
+#include "panel/drivers/it8951_gray.h"
+#endif
 #include "tn.h"
 #include "rest_config.h"
 #include "touch_gt911.h"
@@ -457,10 +460,13 @@ static void print(void)
         epd_display_partial_mode(s_frame, fx, fy, fw, fh, EPD_RF_DU);
 #endif
         s_partials++;
-#if !(defined(SSD1677_FAST_PARTIAL) && SSD1677_FAST_PARTIAL)
         /* The fast partial makes greys itself; the panel's own cuts them. */
-        if (s_grey_changed >= GREY_AREA) s_greys_owed = true;
+#ifdef PANEL_DRIVER_SSD1677_GRAY
+        const bool partial_greys = ssd1677_gray_partial_greys();
+#else
+        const bool partial_greys = false;
 #endif
+        if (!partial_greys && s_grey_changed >= GREY_AREA) s_greys_owed = true;
         ESP_LOGI(TAG, "partial %dx%d at %d,%d: ink %lld ms, panel %lld ms, %ld px of grey area changed%s", fw, fh, fx,
                  fy, inked, now_ms() - t0, s_grey_changed, s_greys_owed ? " (greys owed)" : "");
     }
@@ -542,7 +548,8 @@ static void take_messages(QueueHandle_t queue)
 }
 
 #if defined(BOARD_BTN_LEFT_PIN) && defined(BOARD_BTN_RIGHT_PIN)
-/* The two page keys, low while pressed. */
+/* The two page keys, low while pressed. What a press does is the scene's to
+ * say ("keys"); one it does not name turns the page. */
 static void keys_init(void)
 {
     gpio_config_t io = {
@@ -557,8 +564,8 @@ static void keys_poll(void)
 {
     static bool was_left, was_right;
     bool left = gpio_get_level(BOARD_BTN_LEFT_PIN) == 0, right = gpio_get_level(BOARD_BTN_RIGHT_PIN) == 0;
-    if (left && !was_left) tn_show_page(s_tn, tn_page(s_tn) - 1, true);
-    if (right && !was_right) tn_show_page(s_tn, tn_page(s_tn) + 1, true);
+    if (left && !was_left) tn_key(s_tn, "left");
+    if (right && !was_right) tn_key(s_tn, "right");
     if (left || right) { s_touched_ms = now_ms(); s_user = true; }
     was_left = left;
     was_right = right;
@@ -566,6 +573,44 @@ static void keys_poll(void)
 #else
 static void keys_init(void) {}
 static void keys_poll(void) {}
+#endif
+
+#ifdef BOARD_BTN_REFRESH_PIN
+#ifndef BOARD_BUTTON_PRESSED_LEVEL
+#define BOARD_BUTTON_PRESSED_LEVEL 0
+#endif
+/* The Refresh key. Held: Bluetooth maintenance, as on a device that shows
+ * frames (and, held on through the restart, the factory reset). Without this
+ * a device kept awake had no way there but its reset button. Let go before
+ * that: whatever the scene gives the key ("keys": "refresh"). */
+static void refresh_key_init(void)
+{
+    gpio_config_t io = {
+        .pin_bit_mask = 1ULL << BOARD_BTN_REFRESH_PIN,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = BOARD_BUTTON_PRESSED_LEVEL ? GPIO_PULLUP_DISABLE : GPIO_PULLUP_ENABLE,
+        .pull_down_en = BOARD_BUTTON_PRESSED_LEVEL ? GPIO_PULLDOWN_ENABLE : GPIO_PULLDOWN_DISABLE,
+    };
+    gpio_config(&io);
+}
+
+static void refresh_key_poll(void)
+{
+    static int64_t down_ms;
+    if (gpio_get_level(BOARD_BTN_REFRESH_PIN) != BOARD_BUTTON_PRESSED_LEVEL) {
+        /* Shorter than 30 ms is a contact settling, not a press. */
+        if (down_ms && now_ms() - down_ms >= 30) tn_key(s_tn, "refresh");
+        down_ms = 0;
+        return;
+    }
+    if (!down_ms) down_ms = now_ms();
+    s_touched_ms = now_ms();   /* a hand is on the device: no sleep under it */
+    s_user = true;
+    if (now_ms() - down_ms >= BLE_MAINTENANCE_HOLD_S * 1000) native_enter_maintenance();
+}
+#else
+static void refresh_key_init(void) {}
+static void refresh_key_poll(void) {}
 #endif
 
 #ifdef NATIVE_UI_DEMO
@@ -699,6 +744,14 @@ void native_run(int woke_key)
     memset(s_bw, 0xFF, EPD_BUF_BYTES);
 #endif
 
+    /* From here on the panel is the UI's: its short partials and its bus rate
+     * on the Sticky, its waveform temperature and data clock on the E1003. */
+#ifdef PANEL_DRIVER_SSD1677_GRAY
+    ssd1677_gray_ui_mode(true);
+#endif
+#ifdef PANEL_DRIVER_IT8951_GRAY
+    it8951_gray_ui_mode(true);
+#endif
     ESP_ERROR_CHECK(epd_port_init());
     epd_init();
     bool touch = touch_init() == ESP_OK;
@@ -706,6 +759,7 @@ void native_run(int woke_key)
     int tap_x = 0, tap_y = 0;
     const bool tapped_awake = s_woke && touch && wake_tap(&tap_x, &tap_y);
     keys_init();
+    refresh_key_init();
 
     lv_init();
     lv_tick_set_cb(tick);
@@ -802,9 +856,10 @@ void native_run(int woke_key)
             woke_handled = true;
             if (tapped_awake || woke_key) { s_touched_ms = now_ms(); s_user = true; }
             if (tapped_awake && (tap_x || tap_y)) s_tap_until_ms = now_ms() + 90;
-            if (woke_key) tn_show_page(s_tn, tn_page(s_tn) + woke_key, true);
+            if (woke_key) tn_key(s_tn, woke_key < 0 ? "left" : "right");
         }
         keys_poll();
+        refresh_key_poll();
 #ifdef NATIVE_UI_DEMO
         demo_values();
 #endif
