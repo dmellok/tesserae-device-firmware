@@ -678,8 +678,9 @@ void native_run(int woke_key)
         uint32_t wait = lv_timer_handler();
         if (now_ms() - said_ms > 60000) {
             said_ms = now_ms();
-            ESP_LOGI(TAG, "heap free %u, least ever %u, largest block %u", (unsigned)esp_get_free_heap_size(),
-                     (unsigned)esp_get_minimum_free_heap_size(),
+            ESP_LOGI(TAG, "heap free %u, least ever %u; the chip's own: %u free, largest block %u",
+                     (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size(),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         }
         /* A whole tick at least: a wait shorter than one is no wait, and a

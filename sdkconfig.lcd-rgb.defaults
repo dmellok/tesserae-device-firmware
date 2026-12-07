@@ -21,3 +21,15 @@ CONFIG_SPIRAM_RODATA=y
 # a firmware download over HTTPS could not start: mbedtls_ssl_setup returned
 # -0x7F00. sdkconfig.defaults says the same for every board built on it.
 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+# The chip's own memory is short on this board: the panel's two bounce
+# buffers, Wi-Fi's fixed buffers and the task stacks leave about 65 KB of it
+# when the renderer starts. malloc() may take from it only down to a reserve,
+# kept for what must have it (Wi-Fi, task stacks, a decoder's strip of rows),
+# and takes from PSRAM after that. At the default 32 KB the reserve was 11 KB
+# once Wi-Fi was up and under 1 KB with a camera playing; at 64 KB the scene's
+# small blocks go to PSRAM a little sooner and the chip keeps room to work.
+# Wi-Fi keeps 8 fixed receive buffers, not 16, which gives back 13 KB and is
+# plenty for a camera's half a megabyte a second.
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8
+CONFIG_ESP_WIFI_RX_BA_WIN=8
