@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- The Waveshare ESP32-S3-Touch-LCD-4 has a release build, `waveshare-esp32s3-touch-lcd-4`, in place of the bench env `waveshare-esp32s3-touch-lcd-4-native`. A release now builds it, so it is in the browser flasher, and it takes signed firmware updates over the air like the other boards: two app slots, an image confirmed on its first boot once Wi-Fi is up and rolled back if it never gets there. Seen on a revision 4 board: it boots from the new layout and draws its scene. Nobody has yet watched it take an update over the air. A board flashed with the bench build already has the same partition table. Building it needs the renderer submodule: `git submodule update --init --recursive external/tesserae-native`.
+
 ## [1.70.0] - 2026-12-07
 
 ### Added
