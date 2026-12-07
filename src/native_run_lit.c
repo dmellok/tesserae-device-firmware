@@ -24,6 +24,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "cJSON.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
@@ -209,6 +210,63 @@ static void glass_frame(const char *key, void *ctx)
 }
 #endif
 
+/* Touches played to the glass, for filming a page with no hand in the
+ * picture. The server sends them (event "touch", from the control panel
+ * editor, which lets it only for an hour at a time): each is a finger that
+ * goes down `at` ms after the list came, stays `ms`, and moves in a straight
+ * line from x, y to x2, y2 meanwhile, so one shape is a tap, a hold and a
+ * swipe. While one is down it is what the renderer reads; between them, and
+ * when the list has run out, the glass's own touch layer is. A new list
+ * takes the old one's place, and an empty one stops it. */
+#define DEMO_TOUCHES 48
+static struct { int32_t at, ms; int16_t x, y, x2, y2; } s_demo[DEMO_TOUCHES];
+static int s_demo_n;
+static int64_t s_demo_began_ms;
+
+static bool demo_touch(int *x, int *y)
+{
+    if (!s_demo_n) return false;
+    const int64_t t = now_ms() - s_demo_began_ms;
+    bool more = false;
+    for (int i = 0; i < s_demo_n; i++) {
+        if (t < s_demo[i].at + s_demo[i].ms) more = true;
+        if (t < s_demo[i].at || t >= s_demo[i].at + s_demo[i].ms) continue;
+        const int64_t done = t - s_demo[i].at, of = s_demo[i].ms > 0 ? s_demo[i].ms : 1;
+        *x = s_demo[i].x + (int)((s_demo[i].x2 - s_demo[i].x) * done / of);
+        *y = s_demo[i].y + (int)((s_demo[i].y2 - s_demo[i].y) * done / of);
+        return true;
+    }
+    if (!more) s_demo_n = 0;
+    return false;
+}
+
+static void demo_take(const char *json)
+{
+    cJSON *doc = cJSON_Parse(json);
+    const cJSON *list = cJSON_GetObjectItemCaseSensitive(doc, "touches"), *one;
+    int n = 0;
+    cJSON_ArrayForEach(one, list) {
+        if (n == DEMO_TOUCHES) break;
+        const cJSON *at = cJSON_GetObjectItemCaseSensitive(one, "at"), *ms = cJSON_GetObjectItemCaseSensitive(one, "ms");
+        const cJSON *x = cJSON_GetObjectItemCaseSensitive(one, "x"), *y = cJSON_GetObjectItemCaseSensitive(one, "y");
+        const cJSON *x2 = cJSON_GetObjectItemCaseSensitive(one, "x2"), *y2 = cJSON_GetObjectItemCaseSensitive(one, "y2");
+        if (!cJSON_IsNumber(at) || !cJSON_IsNumber(ms) || !cJSON_IsNumber(x) || !cJSON_IsNumber(y)) continue;
+        s_demo[n].at = at->valueint < 0 ? 0 : at->valueint;
+        s_demo[n].ms = ms->valueint < 30 ? 30 : ms->valueint > 10000 ? 10000 : ms->valueint;
+        s_demo[n].x = (int16_t)x->valueint;
+        s_demo[n].y = (int16_t)y->valueint;
+        s_demo[n].x2 = (int16_t)(cJSON_IsNumber(x2) ? x2->valueint : x->valueint);
+        s_demo[n].y2 = (int16_t)(cJSON_IsNumber(y2) ? y2->valueint : y->valueint);
+        n++;
+    }
+    s_demo_began_ms = now_ms();
+    s_demo_n = n;
+    /* Where each lands is shown, unless the list says not to. */
+    if (s_tn) tn_touch_mark(s_tn, n > 0 && !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(doc, "mark")));
+    ESP_LOGI(TAG, "touches to play: %d", n);
+    cJSON_Delete(doc);
+}
+
 #ifdef LIT_TOUCH_TASK
 /* The touch layer is asked on a task of its own, a hundred times a second,
  * and not by the renderer as it comes round: a heavy page (a camera playing
@@ -240,6 +298,13 @@ static void touch_task(void *arg)
 static void pointer(lv_indev_t *indev, lv_indev_data_t *data)
 {
     (void)indev;
+    int played_x, played_y;
+    if (demo_touch(&played_x, &played_y)) {
+        data->point.x = played_x;
+        data->point.y = played_y;
+        data->state = LV_INDEV_STATE_PRESSED;
+        return;
+    }
     bool down = now_ms() - s_touch_seen_ms < TOUCH_HOLD_MS;
     if (s_touch_unread) {
         /* Down for this reading at least, however long ago it was let go. */
@@ -254,6 +319,13 @@ static void pointer(lv_indev_t *indev, lv_indev_data_t *data)
 static void pointer(lv_indev_t *indev, lv_indev_data_t *data)
 {
     (void)indev;
+    int played_x, played_y;
+    if (demo_touch(&played_x, &played_y)) {
+        data->point.x = played_x;
+        data->point.y = played_y;
+        data->state = LV_INDEV_STATE_PRESSED;
+        return;
+    }
     /* A resistive layer lets go for a reading or two under a steady finger;
      * taken as it comes, one press is two taps. */
     static int x, y;
@@ -508,6 +580,8 @@ static void take_messages(QueueHandle_t queue)
                 ESP_LOGW(TAG, "picture %s %dx%d was not taken", msg.a, w, h);
             else if (msg.b) { s_cost.pictures++; s_cost.picture_us += esp_timer_get_time() - t0; }
             msg.b = NULL;
+        } else if (msg.kind == NATIVE_MSG_TOUCH) {
+            if (msg.a) demo_take(msg.a);
         } else if (msg.kind == NATIVE_MSG_JPEG) {
 #ifdef LIT_JPEG_BANDS
             if (msg.b) take_jpeg(msg.a, (uint8_t *)msg.b, (size_t)msg.n);
