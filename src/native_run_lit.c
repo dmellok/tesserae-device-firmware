@@ -74,6 +74,15 @@ static void pointer(lv_indev_t *indev, lv_indev_data_t *data)
     data->state = down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 }
 
+/* How long a repaint took, said when it was long enough to be felt: what a
+ * page change or a heavy page costs on this board is read off the log. */
+static void on_render(lv_event_t *e)
+{
+    static int64_t began_ms;
+    if (lv_event_get_code(e) == LV_EVENT_RENDER_START) began_ms = now_ms();
+    else if (now_ms() - began_ms >= 80) ESP_LOGI(TAG, "a repaint took %lld ms", now_ms() - began_ms);
+}
+
 static void on_action(const char *id, const char *value, void *ctx)
 {
     (void)ctx;
@@ -182,6 +191,8 @@ void native_run(int woke_key)
     lv_display_set_color_format(display, LV_COLOR_FORMAT_RGB565);
     lv_display_set_buffers(display, band, NULL, band_bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
     lv_display_set_flush_cb(display, flush);
+    lv_display_add_event_cb(display, on_render, LV_EVENT_RENDER_START, NULL);
+    lv_display_add_event_cb(display, on_render, LV_EVENT_RENDER_READY, NULL);
     lv_indev_t *indev = lv_indev_create();
     lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(indev, pointer);

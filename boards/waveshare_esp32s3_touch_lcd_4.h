@@ -33,8 +33,10 @@
 /* The panel's memory is the chip's own, so pixels stay in the chip's byte
  * order and the loop does not turn them round for a serial bus. */
 #define LIT_GLASS_NATIVE_ORDER 1
-/* With PSRAM for the scene, a taller band costs nothing that matters. */
-#define LIT_BAND_ROWS 40
+/* The whole glass in one band: LVGL works a soft shadow out again for every
+ * band it crosses, and a page of raised keys drew in 247 ms this way against
+ * 319 ms in bands of 40 rows (measured on the unit). The band is in PSRAM. */
+#define LIT_BAND_ROWS 480
 
 /* The picture: timing lines, then blue, green and red, low bit first. */
 #define LCD_PIN_DE      40
