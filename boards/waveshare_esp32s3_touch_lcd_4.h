@@ -14,7 +14,8 @@
  *     V1 puts its TCA9554 on GPIO8/9, which later revisions use for the
  *     picture. It is not supported.
  *
- * NOTHING HERE HAS BEEN SEEN ON A UNIT. The pins, the start-up commands and
+ * Seen working on a revision 4 unit (2026-12-07): picture, backlight, touch.
+ * Revisions 2 and 3 have not been tried. The pins, the start-up commands and
  * the CH32V003's registers are from Waveshare's own sources: the V4 schematic
  * notes and examples (github.com/waveshareteam/ESP32-S3-Touch-LCD-4) and their
  * board support component (waveshare/esp32_s3_touch_lcd_4 3.0.0). The TCA9554
@@ -108,8 +109,14 @@
 #define EPD_COL_RED    0x2   /* the red of the mark */
 
 #define TESSERAE_DEVICE_MODEL  "Waveshare_ESP32S3_Touch_LCD_4"
-#define TESSERAE_RELAY_MODEL   "esp32_bw_client"
-#define TESSERAE_RELAY_GAMUT   "mono"
+/* The board's own entry in the server's hardware catalogue (server 0.524.0),
+ * which is what tells the server the glass is lit and in colour: its preview
+ * and its editor draw the page as the glass does, not cut to black and white.
+ * A server that knows the board under the generic kind moves it on the next
+ * register; a server without the entry refuses a first pairing. */
+#define TESSERAE_DEVICE_KIND   "waveshare_esp32s3_touch_lcd_4"
+#define TESSERAE_RELAY_MODEL   "esp32_client"
+#define TESSERAE_RELAY_GAMUT   "rgb16"
 
 #define MCU_TIER_S3_OCTAL_PSRAM 1
 #define PANEL_DRIVER_ST7701_RGB 1

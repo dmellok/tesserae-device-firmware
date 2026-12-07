@@ -268,12 +268,13 @@ static void probe_action_connection(void)
     }
 }
 
-/* A picture, whole, to the UI: one byte a pixel for a paper glass. */
+/* A picture, whole, to the UI: one byte a pixel for a paper glass, two (RGB565,
+ * low byte first) for a lit one, which asks with no inks. */
 static void fetch_image(const image_ask_t *ask)
 {
     char what[160];
     snprintf(what, sizeof what, "image/%s?w=%d&h=%d&inks=%d", ask->key, ask->w, ask->h, ask->inks);
-    const size_t want = (size_t)ask->w * ask->h;
+    const size_t want = (size_t)ask->w * ask->h * (ask->inks == 0 ? 2 : 1);
     uint8_t *px = NULL;
     size_t used = 0;
     int status = 0;

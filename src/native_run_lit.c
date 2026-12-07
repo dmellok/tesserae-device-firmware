@@ -8,8 +8,11 @@
  * go by the same connection (native_net.h), and the scene is kept in flash
  * the same way (native_store.h).
  *
- * Not here yet: pictures (the server sends them in inks), and a glass that
- * turns to stand upright.
+ * Pictures come from the server in RGB565, the size they are drawn at. Each is
+ * held twice while it is handed over, so a board without PSRAM takes only
+ * what its free RAM has room for.
+ *
+ * Not here yet: a glass that turns to stand upright.
  */
 #include "app_config.h"
 
@@ -80,7 +83,7 @@ static void on_render(lv_event_t *e)
 {
     static int64_t began_ms;
     if (lv_event_get_code(e) == LV_EVENT_RENDER_START) began_ms = now_ms();
-    else if (now_ms() - began_ms >= 80) ESP_LOGI(TAG, "a repaint took %lld ms", now_ms() - began_ms);
+    else if (now_ms() - began_ms >= 120) ESP_LOGI(TAG, "a repaint took %lld ms", now_ms() - began_ms);
 }
 
 static void on_action(const char *id, const char *value, void *ctx)
@@ -88,6 +91,25 @@ static void on_action(const char *id, const char *value, void *ctx)
     (void)ctx;
     ESP_LOGI(TAG, "action %s", id);   /* not its value: that may be a door code */
     native_net_action(id, value);
+}
+
+/* A picture the page has a place for: asked of the server at that size, in
+ * colour. It is held by the connection while it arrives and copied by the
+ * renderer when it is taken, so for a moment it is in memory twice. */
+static void on_image_wanted(const char *key, int32_t w, int32_t h, void *ctx)
+{
+    (void)ctx;
+#if !CONFIG_SPIRAM
+    /* All of it comes out of the RAM the page lives in: one that would leave
+     * less than the page needs to change is not asked for at all. */
+    const size_t twice = (size_t)w * h * 2 * 2;
+    if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < (size_t)w * h * 2 ||
+        esp_get_free_heap_size() < twice + 24 * 1024) {
+        ESP_LOGW(TAG, "picture %s %dx%d is more than this board has room for", key, (int)w, (int)h);
+        return;
+    }
+#endif
+    if (!native_net_image(key, (int)w, (int)h, 0)) ESP_LOGW(TAG, "picture %s could not be asked for", key);
 }
 
 static void on_brightness(int percent, void *ctx)
@@ -134,6 +156,10 @@ static void take_messages(QueueHandle_t queue)
         if (msg.kind == NATIVE_MSG_CLOCK) {
             if (msg.n != s_clock_offset_s) ESP_LOGI(TAG, "local time is UTC%+d min", (int)(msg.n / 60));
             s_clock_offset_s = msg.n;
+        } else if (msg.kind == NATIVE_MSG_IMAGE) {
+            const int w = msg.n >> 16, h = msg.n & 0xFFFF;
+            if (msg.b && !tn_set_image(s_tn, msg.a, w, h, (const uint8_t *)msg.b))
+                ESP_LOGW(TAG, "picture %s %dx%d was not taken", msg.a, w, h);
         } else if (msg.kind == NATIVE_MSG_SCENE) {
             char err[96];
             int64_t t0 = now_ms();
@@ -197,7 +223,8 @@ void native_run(int woke_key)
     lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(indev, pointer);
 
-    tn_host_t host = {.action = on_action, .local_time = local_time, .brightness = on_brightness};
+    tn_host_t host = {.action = on_action, .local_time = local_time, .brightness = on_brightness,
+                      .image_wanted = on_image_wanted};
     s_tn = tn_create(display, TN_GLASS_LCD, &host);
     if (!s_tn) stop("no memory for the renderer");
 

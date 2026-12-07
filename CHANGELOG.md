@@ -9,6 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 - A build for the Waveshare ESP32-S3-Touch-LCD-4, a 4 inch square colour touch screen (480x480, ESP32-S3 with 8 MB of PSRAM), experimental: `waveshare-esp32s3-touch-lcd-4-native`. It draws its own screen with the native renderer, as the 240x320 touch display does. Seen working on a revision 4 board (CH32V003 helper chip, dimmable backlight). The driver asks the board which helper chip it carries, so the same build is meant for revisions 2 and 3 (TCA9554, backlight on or off), which nobody has tried. Revision 1 is not supported. No update over the air yet.
 
+- Native screens on a lit glass show pictures: an album cover, a camera's still, a dashboard or a widget the server renders. The device asks for each at the size it is drawn and takes it in colour (RGB565). Seen on the Waveshare 4 inch: a 480x480 cover arrived in under half a second. On the 240x320 touch display, which has no PSRAM, a picture is only asked for when there is room for it, and nobody has tried one there.
+- The Waveshare ESP32-S3-Touch-LCD-4 names its own kind to the server, `waveshare_esp32s3_touch_lcd_4`, so the server knows the glass is lit and in colour and its editor previews the page as the glass shows it. This needs server 0.524.0: an older server keeps a board it already knows under the generic kind, and refuses a first pairing.
+
 ### Changed
 - Native screen controls reuse their HTTPS connection during a short series of taps. On USB power, they also keep the connection open while idle so the first tap can reach the server sooner.
 
