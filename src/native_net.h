@@ -35,6 +35,7 @@ typedef enum {
     NATIVE_MSG_CLOCK,   /* n: local time's offset from UTC, seconds */
     NATIVE_MSG_IMAGE,   /* a: the key, b: the pixels (NULL: there is none), n: width << 16 | height */
     NATIVE_MSG_NOTE,    /* a: a line for the start-up screen, n: 1 when the connection is up */
+    NATIVE_MSG_JPEG,    /* a: the key, b: the picture as a JPEG, as it came, n: its length */
 } native_msg_kind_t;
 
 /* Both strings are malloc'd; whoever takes the message frees them. */
@@ -65,6 +66,11 @@ bool native_net_settled(void);
  * NATIVE_MSG_NOTE, until the connection is up. Call before native_net_start:
  * a lit glass shows them as it starts. */
 void native_net_notes(bool on);
+
+/* Hand a picture that came as a JPEG over as it came (NATIVE_MSG_JPEG), not
+ * decoded: a lit glass with a camera playing decodes each frame itself, a
+ * strip at a time, straight onto the panel. Safe from the UI task. */
+void native_net_jpeg_as_it_came(bool on);
 
 /* Ask the server for an action. Safe from the UI task: it only queues. */
 void native_net_action(const char *id, const char *value_json);

@@ -3,6 +3,12 @@
 # moment and the picture can slip sideways; this starts each picture afresh
 # at the vertical sync so a slip lasts one frame.
 CONFIG_LCD_RGB_RESTART_IN_VSYNC=y
+# The main task, which is the renderer, has the second core to itself. The
+# first has Wi-Fi and the panel: the frame lies in PSRAM and is copied out of
+# it a few rows at a time in an interrupt, sixty frames a second, which is a
+# good part of a core. (The panel is brought up from the first core for that:
+# lit_glass_init is called on a task pinned there, native_run_lit.c.)
+CONFIG_ESP_MAIN_TASK_AFFINITY_CPU1=y
 # The renderer builds a page on the main task.
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=24576
 # Code and constants run from PSRAM, as Waveshare's own builds have it: a

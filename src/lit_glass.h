@@ -18,6 +18,11 @@ bool lit_glass_init(void);
  * whose frame is the chip's memory). Returns when they are sent. For a serial
  * panel `px` must be memory the bus can send from (MALLOC_CAP_DMA). */
 void lit_glass_blit(int x1, int y1, int x2, int y2, const uint8_t *px);
+/* On a board that sets LIT_GLASS_ROWS: rows of pixels straight into the
+ * frame the panel shows, `w` of them a row and `rows` rows, the first at x, y;
+ * from one row's first pixel to the next's is `stride` pixels. One pass, and
+ * `px` is left as it was. A camera's frames come this way. */
+void lit_glass_rows(int x, int y, int w, int rows, const uint16_t *px, int stride);
 /* The backlight, 0 to 100. */
 void lit_glass_brightness(int percent);
 /* Where a finger is, in the glass's pixels. False when there is none. */

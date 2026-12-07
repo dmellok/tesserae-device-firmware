@@ -270,6 +270,29 @@ void lit_glass_blit(int x1, int y1, int x2, int y2, const uint8_t *px)
     if (s_up) put(x1, y1, x2, y2, (uint16_t *)(uintptr_t)px);
 }
 
+void lit_glass_rows(int x, int y, int w, int rows, const uint16_t *px, int stride)
+{
+    static uint16_t *frame;
+    if (!s_up || x < 0 || y < 0 || w < 1 || x + w > EPD_WIDTH || y + rows > EPD_HEIGHT) return;
+    if (!frame) {
+        void *got = NULL;
+        if (esp_lcd_rgb_panel_get_frame_buffer(s_panel, 1, &got) != ESP_OK || !got) return;
+        frame = got;
+    }
+    for (int r = 0; r < rows; r++, px += stride) {
+#if LCD_ROTATE_180
+        /* Turned end for end here, in the chip's own memory, and copied
+         * across in one piece: writing the frame a pixel at a time, backwards,
+         * took twice as long. */
+        uint16_t turned[EPD_WIDTH];
+        for (int i = 0; i < w; i++) turned[w - 1 - i] = px[i];
+        memcpy(frame + (size_t)(EPD_HEIGHT - 1 - (y + r)) * EPD_WIDTH + (EPD_WIDTH - x - w), turned, (size_t)w * 2);
+#else
+        memcpy(frame + (size_t)(y + r) * EPD_WIDTH + x, px, (size_t)w * 2);
+#endif
+    }
+}
+
 static void fill_black(void)
 {
     const size_t bytes = (size_t)EPD_WIDTH * BAND_ROWS * 2;

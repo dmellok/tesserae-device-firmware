@@ -59,7 +59,7 @@ static uint32_t tick(void) { return (uint32_t)now_ms(); }
 /* What the glass has cost lately, for the line the loop says every ten
  * seconds while pictures are coming: repaints, the time they took, and how
  * much of it was putting the pixels on the panel. */
-static struct { int repaints, pictures; int64_t repaint_ms, flush_ms, worst_ms; } s_cost;
+static struct { int repaints, pictures; int64_t repaint_ms, flush_ms, worst_ms, picture_us, rows_us, decode_us; } s_cost;
 
 static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *px)
 {
@@ -67,10 +67,147 @@ static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *px)
 #ifndef LIT_GLASS_NATIVE_ORDER   /* a serial panel takes the high byte first */
     lv_draw_sw_rgb565_swap(px, (uint32_t)lv_area_get_width(area) * lv_area_get_height(area));
 #endif
+#ifdef LIT_GLASS_ROWS
+    /* A camera that plays is written to its part of the glass as its frames
+     * come (glass_rows, below). What the renderer draws there is what lies
+     * under it, and is left out. */
+    int32_t cam[4];
+    if (s_tn && tn_glass_rect(s_tn, cam)) {
+        const int cx1 = cam[0], cy1 = cam[1], cx2 = cam[0] + cam[2] - 1, cy2 = cam[1] + cam[3] - 1;
+        const int w = lv_area_get_width(area);
+        if (area->x1 <= cx2 && area->x2 >= cx1 && area->y1 <= cy2 && area->y2 >= cy1) {
+            for (int y = area->y1; y <= area->y2; y++) {
+                uint8_t *row = px + (size_t)(y - area->y1) * w * 2;
+                if (y < cy1 || y > cy2) { lit_glass_blit(area->x1, y, area->x2, y, row); continue; }
+                if (area->x1 < cx1) lit_glass_blit(area->x1, y, cx1 - 1, y, row);
+                if (area->x2 > cx2) lit_glass_blit(cx2 + 1, y, area->x2, y, row + (size_t)(cx2 + 1 - area->x1) * 2);
+            }
+            s_cost.flush_ms += (esp_timer_get_time() - flush_t0 + 500) / 1000;
+            lv_display_flush_ready(display);
+            return;
+        }
+    }
+#endif
     lit_glass_blit(area->x1, area->y1, area->x2, area->y2, px);
     s_cost.flush_ms += (esp_timer_get_time() - flush_t0 + 500) / 1000;
     lv_display_flush_ready(display);
 }
+
+#ifdef LIT_GLASS_ROWS
+static void glass_rows(int32_t x, int32_t y, int32_t w, int32_t rows, const uint16_t *px, int32_t stride, void *ctx)
+{
+    (void)ctx;
+    const int64_t t0 = esp_timer_get_time();
+    lit_glass_rows(x, y, w, rows, px, stride);
+    s_cost.rows_us += esp_timer_get_time() - t0;
+}
+#endif
+
+#if defined(LIT_GLASS_ROWS) && CONFIG_SPIRAM
+#define LIT_JPEG_BANDS 1
+#include "esp_jpeg_dec.h"
+
+/* A camera that has the glass (the renderer's words: its frames go to the
+ * panel past the drawing everything else has) is decoded here, a strip of
+ * rows at a time into the chip's own memory, and each strip goes to the
+ * panel as it is made. A frame decoded whole lies in PSRAM, which the panel
+ * is reading its picture out of sixty times a second: writing 460 KB there
+ * and reading it back was most of what a frame cost. Espressif's decoder
+ * (esp_new_jpeg), which wants its output on a 16-byte boundary. */
+static struct { char key[40]; uint8_t *jpeg; size_t len; } s_last_frame;   /* the camera's last frame, as it came */
+
+/* True when the frame went to the glass a strip at a time. */
+static bool jpeg_bands(const char *key, uint8_t *jpeg, size_t len)
+{
+    static jpeg_dec_handle_t dec;
+    static uint8_t *out;
+    static int out_len;
+    if (!dec) {
+        jpeg_dec_config_t config = DEFAULT_JPEG_DEC_CONFIG();
+        config.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
+        config.block_enable = true;
+        if (jpeg_dec_open(&config, &dec) != JPEG_ERR_OK) { dec = NULL; return false; }
+    }
+    jpeg_dec_io_t io = {.inbuf = jpeg, .inbuf_len = (int)len};
+    jpeg_dec_header_info_t info = {0};
+    int need = 0, count = 0;
+    if (jpeg_dec_parse_header(dec, &io, &info) != JPEG_ERR_OK || jpeg_dec_get_outbuf_len(dec, &need) != JPEG_ERR_OK ||
+        jpeg_dec_get_process_count(dec, &count) != JPEG_ERR_OK || need <= 0 || count <= 0)
+        return false;
+    if (need > out_len) {
+        free(out);
+        out = heap_caps_aligned_alloc(16, (size_t)need, MALLOC_CAP_INTERNAL);
+        if (!out) out = heap_caps_aligned_alloc(16, (size_t)need, MALLOC_CAP_SPIRAM);
+        out_len = out ? need : 0;
+        if (!out) return false;
+    }
+    if (!tn_glass_frame(s_tn, key, info.width, info.height)) return false;
+    io.outbuf = out;
+    for (int i = 0, y = 0; i < count; i++) {
+        const int64_t t0 = esp_timer_get_time();
+        if (jpeg_dec_process(dec, &io) != JPEG_ERR_OK) break;
+        s_cost.decode_us += esp_timer_get_time() - t0;
+        const int rows = io.out_size / (info.width * 2);
+        tn_glass_lay(s_tn, y, rows, (uint16_t *)out);
+        y += rows;
+    }
+    return true;
+}
+
+/* A JPEG decoded whole, for the renderer to draw as any picture. The decoder
+ * is opened for the one frame: this is the seldom way. */
+static uint8_t *jpeg_whole(uint8_t *jpeg, size_t len, int *w, int *h)
+{
+    jpeg_dec_handle_t dec = NULL;
+    jpeg_dec_config_t config = DEFAULT_JPEG_DEC_CONFIG();
+    config.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
+    if (jpeg_dec_open(&config, &dec) != JPEG_ERR_OK) return NULL;
+    jpeg_dec_io_t io = {.inbuf = jpeg, .inbuf_len = (int)len};
+    jpeg_dec_header_info_t info = {0};
+    int need = 0;
+    uint8_t *px = NULL;
+    if (jpeg_dec_parse_header(dec, &io, &info) == JPEG_ERR_OK && jpeg_dec_get_outbuf_len(dec, &need) == JPEG_ERR_OK &&
+        need == info.width * info.height * 2 && (px = heap_caps_aligned_alloc(16, (size_t)need, MALLOC_CAP_SPIRAM)) != NULL) {
+        io.outbuf = px;
+        if (jpeg_dec_process(dec, &io) != JPEG_ERR_OK) { free(px); px = NULL; }
+    }
+    jpeg_dec_close(dec);
+    *w = info.width;
+    *h = info.height;
+    return px;
+}
+
+/* A camera's frame, as it came: onto the glass a strip at a time when the
+ * camera has it, and whole to the renderer when it has not. The frame is kept
+ * as it came, for the renderer to ask for whole (glass_frame, below). Takes
+ * `jpeg`. */
+static void take_jpeg(const char *key, uint8_t *jpeg, size_t len)
+{
+    free(s_last_frame.jpeg);
+    s_last_frame.jpeg = jpeg;
+    s_last_frame.len = len;
+    snprintf(s_last_frame.key, sizeof s_last_frame.key, "%s", key);
+    const int64_t t0 = esp_timer_get_time();
+    if (!jpeg_bands(key, jpeg, len)) {
+        int w = 0, h = 0;
+        uint8_t *px = jpeg_whole(jpeg, len, &w, &h);
+        if (!px || !tn_take_image(s_tn, key, w, h, px)) { ESP_LOGW(TAG, "picture %s was not taken", key); return; }
+    }
+    s_cost.pictures++;
+    s_cost.picture_us += esp_timer_get_time() - t0;
+}
+
+/* The renderer is about to draw the camera like everything else, and wants
+ * the frame the glass is showing as a picture. */
+static void glass_frame(const char *key, void *ctx)
+{
+    (void)ctx;
+    if (!s_last_frame.jpeg || strcmp(s_last_frame.key, key) != 0) return;
+    int w = 0, h = 0;
+    uint8_t *px = jpeg_whole(s_last_frame.jpeg, s_last_frame.len, &w, &h);
+    if (px) tn_take_image(s_tn, key, w, h, px);
+}
+#endif
 
 #ifdef LIT_TOUCH_TASK
 /* The touch layer is asked on a task of its own, a hundred times a second,
@@ -344,6 +481,14 @@ static void lighten(char *scene_json)
 
 /* What the connection brought, taken on this task: the renderer is called
  * from here alone. */
+#if defined(LIT_GLASS_ROWS) && !CONFIG_FREERTOS_UNICORE
+static void glass_up_task(void *arg)
+{
+    *(volatile int *)arg = lit_glass_init() ? 1 : 0;
+    vTaskDelete(NULL);
+}
+#endif
+
 static void take_messages(QueueHandle_t queue)
 {
     native_msg_t msg;
@@ -356,9 +501,18 @@ static void take_messages(QueueHandle_t queue)
             if (s_boot && msg.n && !s_boot_done_ms) s_boot_done_ms = now_ms();
         } else if (msg.kind == NATIVE_MSG_IMAGE) {
             const int w = msg.n >> 16, h = msg.n & 0xFFFF;
-            if (msg.b && !tn_set_image(s_tn, msg.a, w, h, (const uint8_t *)msg.b))
+            /* The renderer takes the memory with the picture: a camera's
+             * frame is not copied on its way to the glass. */
+            const int64_t t0 = esp_timer_get_time();
+            if (msg.b && !tn_take_image(s_tn, msg.a, w, h, (uint8_t *)msg.b))
                 ESP_LOGW(TAG, "picture %s %dx%d was not taken", msg.a, w, h);
-            else if (msg.b) s_cost.pictures++;
+            else if (msg.b) { s_cost.pictures++; s_cost.picture_us += esp_timer_get_time() - t0; }
+            msg.b = NULL;
+        } else if (msg.kind == NATIVE_MSG_JPEG) {
+#ifdef LIT_JPEG_BANDS
+            if (msg.b) take_jpeg(msg.a, (uint8_t *)msg.b, (size_t)msg.n);
+            msg.b = NULL;
+#endif
         } else if (msg.kind == NATIVE_MSG_SCENE) {
             char err[96];
             int64_t t0 = now_ms();
@@ -398,7 +552,18 @@ void native_run(int woke_key)
 {
     (void)woke_key;
     ESP_LOGW(TAG, "NATIVE_UI on a lit glass: %dx%d", UI_W, UI_H);
+    /* The panel's interrupt lands on the core that brings the panel up. It
+     * is a heavy one (the frame is copied out of PSRAM in it), so on a chip
+     * with two cores it is the first, and the renderer has the second. */
+#if defined(LIT_GLASS_ROWS) && !CONFIG_FREERTOS_UNICORE
+    static volatile int panel_up = -1;
+    if (xTaskCreatePinnedToCore(glass_up_task, "lit_glass_up", 6144, (void *)&panel_up, 5, NULL, 0) == pdPASS)
+        while (panel_up < 0) vTaskDelay(pdMS_TO_TICKS(5));
+    else panel_up = lit_glass_init();
+    if (!panel_up) stop("the panel did not come up");
+#else
     if (!lit_glass_init()) stop("the panel did not come up");
+#endif
 
     const size_t band_bytes = (size_t)UI_W * BAND_ROWS * 2;
 #ifdef LIT_GLASS_NATIVE_ORDER
@@ -438,7 +603,14 @@ void native_run(int woke_key)
     lit_glass_brightness(100);
 
     tn_host_t host = {.action = on_action, .local_time = local_time, .brightness = on_brightness,
-                      .image_wanted = on_image_wanted};
+                      .image_wanted = on_image_wanted,
+#ifdef LIT_GLASS_ROWS
+                      .glass_rows = glass_rows,
+#endif
+#ifdef LIT_JPEG_BANDS
+                      .glass_frame = glass_frame,
+#endif
+    };
     s_tn = tn_create(display, TN_GLASS_LCD, &host);
     if (!s_tn) stop("no memory for the renderer");
 
@@ -485,13 +657,21 @@ void native_run(int woke_key)
     int64_t said_ms = now_ms();
     for (;;) {
         if (from_net) take_messages(from_net);
+#ifdef LIT_JPEG_BANDS
+        /* While a camera has the glass its frames are wanted as they came. */
+        static bool as_it_came;
+        int32_t cam[4];
+        const bool has = s_tn && tn_glass_rect(s_tn, cam);
+        if (has != as_it_came) native_net_jpeg_as_it_came(as_it_came = has);
+#endif
         boot_tick();
         static int64_t cost_said_ms;
         if (now_ms() - cost_said_ms >= 10000) {
-            if (s_cost.pictures >= 5 && s_cost.repaints)
-                ESP_LOGI(TAG, "glass: %d pictures and %d repaints in %lld s; a repaint %lld ms (%lld of it to the panel), worst %lld",
+            if (s_cost.pictures >= 5)
+                ESP_LOGI(TAG, "glass: %d pictures and %d repaints in %lld s; a repaint %lld ms (%lld of it to the panel), worst %lld; a picture taken in %lld ms; %lld ms writing rows, %lld decoding",
                          s_cost.pictures, s_cost.repaints, (now_ms() - cost_said_ms) / 1000,
-                         s_cost.repaint_ms / s_cost.repaints, s_cost.flush_ms / s_cost.repaints, s_cost.worst_ms);
+                         s_cost.repaint_ms / (s_cost.repaints ? s_cost.repaints : 1), s_cost.flush_ms / (s_cost.repaints ? s_cost.repaints : 1), s_cost.worst_ms,
+                         s_cost.picture_us / s_cost.pictures / 1000, s_cost.rows_us / 1000, s_cost.decode_us / 1000);
             memset(&s_cost, 0, sizeof s_cost);
             cost_said_ms = now_ms();
         }
@@ -502,7 +682,14 @@ void native_run(int woke_key)
                      (unsigned)esp_get_minimum_free_heap_size(),
                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         }
-        vTaskDelay(pdMS_TO_TICKS(wait < 1 ? 1 : wait > 10 ? 10 : wait));
+        /* A whole tick at least: a wait shorter than one is no wait, and a
+         * page with work every round then kept the idle task from running. */
+        const TickType_t ticks = pdMS_TO_TICKS(wait > 10 ? 10 : wait);
+        /* ...and no longer than until the connection brings something: a
+         * camera's frame is put on the glass when it comes, not a tick later. */
+        native_msg_t next;
+        if (from_net) xQueuePeek(from_net, &next, ticks ? ticks : 1);
+        else vTaskDelay(ticks ? ticks : 1);
     }
 }
 

@@ -42,6 +42,9 @@
  * I2C one, which more than one task may use, and a tap must not wait on the
  * renderer. */
 #define LIT_TOUCH_TASK 1
+/* The panel shows a frame held in the chip's memory, so a camera's rows can
+ * be written straight into it. */
+#define LIT_GLASS_ROWS 1
 
 /* The picture: timing lines, then blue, green and red, low bit first. */
 #define LCD_PIN_DE      40
