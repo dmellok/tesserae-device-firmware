@@ -2,3 +2,6 @@
 ## Fetched into managed_components/ (git-ignored) and dependencies.lock.
 dependencies:
   espressif/mdns: "^1.2.0"
+  # JPEG pictures for a lit native screen (native_net.c). TJpgDec, in source:
+  # Espressif's faster esp_new_jpeg is a binary under a licence the AGPL cannot take.
+  espressif/esp_jpeg: "^1.3.2"

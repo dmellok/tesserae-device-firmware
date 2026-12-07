@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- A lit native screen with PSRAM (the Waveshare ESP32-S3-Touch-LCD-4) asks for its pictures as JPEG and decodes them on the board, in place of raw pixels: a 480x480 picture is some tens of kilobytes on the wire, not 460. Pictures also come over one connection that is kept between them. This is what lets a camera shown live move, with a server that answers with the camera's newest frame (Tesserae 0.527.0); an older server ignores the word and sends pixels as before, which are still taken. The decoder is TJpgDec from Espressif's `esp_jpeg` component, built from source. Seen on a revision 4 Waveshare board: a 480x480 camera frame of about 27 KB decodes in about 160 ms. The frame rate with a server that answers at once has not been measured yet.
+
+### Fixed
+- The Waveshare ESP32-S3-Touch-LCD-4 could not download a firmware update: the secure connection to the release had no memory to start in (`mbedtls_ssl_setup returned -0x7F00`), because this board's build left TLS buffers in the chip's own RAM, where the largest free block is about 31 KB. They are in PSRAM now, as on the boards built from `sdkconfig.defaults`. With the fix the board was watched taking 1.71.0 over the air: downloaded to `ota_1`, restarted into it and confirmed. The 1.71.0 build itself does not have the fix, so a board on 1.71.0 needs one flash over USB to get a build that can update.
+
 ## [1.71.0] - 2026-12-07
 
 ### Added

@@ -14,6 +14,9 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/task.h"
+#if CONFIG_SPIRAM
+#include "jpeg_decoder.h"
+#endif
 #include "native_run.h"
 #include "net_rest.h"
 #include "native_store.h"
@@ -268,40 +271,154 @@ static void probe_action_connection(void)
     }
 }
 
+/* Pictures come over one connection that is kept between them: a camera
+ * asks for one after another, and a new connection each time costs more than
+ * the picture. */
+static esp_http_client_handle_t s_image_client;
+
+static void close_image_client(void)
+{
+    if (s_image_client) {
+        esp_http_client_cleanup(s_image_client);
+        s_image_client = NULL;
+    }
+}
+
+/* One GET on the kept connection: the status, and the body whole in *body
+ * (the caller frees it). A server that closed the connection since the last
+ * picture is asked once more on a new one. */
+static int image_get(const char *what, uint8_t **body, size_t *len, bool *jpeg)
+{
+    char url[320];
+    native_url(url, sizeof url, what);
+    *body = NULL;
+    *len = 0;
+    *jpeg = false;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (!s_image_client) {
+            /* A dashboard is rendered when it is asked for, which takes the server a while. */
+            s_image_client = open_client(url, HTTP_METHOD_GET, 25000, NULL);
+            if (!s_image_client) return 0;
+        } else if (esp_http_client_set_url(s_image_client, url) != ESP_OK) {
+            close_image_client();
+            continue;
+        }
+        if (set_device_auth(s_image_client) != ESP_OK || esp_http_client_open(s_image_client, 0) != ESP_OK) {
+            close_image_client();
+            continue;
+        }
+        const int64_t length = esp_http_client_fetch_headers(s_image_client);
+        const int status = esp_http_client_get_status_code(s_image_client);
+        if (length < 0 || status <= 0) {
+            close_image_client();
+            continue;
+        }
+        size_t used = 0;
+        uint8_t *buf = NULL;
+        if (status == 200 && length > 0 && length <= 4 * 1024 * 1024)
+            buf = heap_caps_malloc((size_t)length, TESSERAE_FB_CAPS);
+        bool whole = false;
+        if (buf) {
+            while (used < (size_t)length) {
+                int n = esp_http_client_read(s_image_client, (char *)buf + used, (int)((size_t)length - used));
+                if (n <= 0) break;
+                used += (size_t)n;
+            }
+            whole = used == (size_t)length;
+        } else if (length > 0 && length <= 2048) {
+            /* A short refusal is read away so the connection can be used again. */
+            char spill[256];
+            int64_t left = length;
+            while (left > 0) {
+                int n = esp_http_client_read(s_image_client, spill, left > (int64_t)sizeof spill ? (int)sizeof spill : (int)left);
+                if (n <= 0) break;
+                left -= n;
+            }
+            whole = left == 0;
+        }
+        /* Anything not read to its end leaves the connection in the middle of an answer. */
+        if (!whole) close_image_client();
+        if (buf && !whole) {
+            free(buf);
+            buf = NULL;
+        }
+        /* A JPEG says so in its first bytes; pixels, which an older server
+         * still sends, are known by their count. */
+        *jpeg = buf && used > 3 && buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF;
+        *body = buf;
+        *len = buf ? used : 0;
+        return status;
+    }
+    return 0;
+}
+
+#if CONFIG_SPIRAM
+/* A JPEG as the renderer takes a lit picture: RGB565, low byte first. NULL
+ * when it is not a picture of the size that was asked for. */
+static uint8_t *jpeg_pixels(uint8_t *jpeg, size_t len, int w, int h)
+{
+    /* The decoder's tables: too large for the chip's own RAM beside the page. */
+    static void *work;
+    static const size_t work_size = 72 * 1024;
+    if (!work) work = heap_caps_malloc(work_size, TESSERAE_FB_CAPS);
+    const size_t want = (size_t)w * h * 2;
+    uint8_t *px = work ? heap_caps_malloc(want, TESSERAE_FB_CAPS) : NULL;
+    if (!px) return NULL;
+    esp_jpeg_image_cfg_t cfg = {
+        .indata = jpeg,
+        .indata_size = (uint32_t)len,
+        .outbuf = px,
+        .outbuf_size = (uint32_t)want,
+        .out_format = JPEG_IMAGE_FORMAT_RGB565,
+        .out_scale = JPEG_IMAGE_SCALE_0,
+        .advanced = {.working_buffer = work, .working_buffer_size = work_size},
+    };
+    esp_jpeg_image_output_t out = {0};
+    if (esp_jpeg_get_image_info(&cfg, &out) != ESP_OK || out.width != w || out.height != h ||
+        esp_jpeg_decode(&cfg, &out) != ESP_OK) {
+        free(px);
+        return NULL;
+    }
+    return px;
+}
+#endif
+
 /* A picture, whole, to the UI: one byte a pixel for a paper glass, two (RGB565,
- * low byte first) for a lit one, which asks with no inks. */
+ * low byte first) for a lit one, which asks with no inks. A lit glass with
+ * PSRAM asks for it as a JPEG, a twentieth of the bytes, and decodes it here;
+ * a server from before it knew the word answers with the pixels as it always
+ * did, and those are taken as they are. */
 static void fetch_image(const image_ask_t *ask)
 {
-    char what[160];
-    snprintf(what, sizeof what, "image/%s?w=%d&h=%d&inks=%d", ask->key, ask->w, ask->h, ask->inks);
+    char what[176];
+#if CONFIG_SPIRAM
+    const bool ask_jpeg = ask->inks == 0;
+#else
+    const bool ask_jpeg = false;
+#endif
+    snprintf(what, sizeof what, "image/%s?w=%d&h=%d&inks=%d%s", ask->key, ask->w, ask->h, ask->inks,
+             ask_jpeg ? "&fmt=jpeg" : "");
     const size_t want = (size_t)ask->w * ask->h * (ask->inks == 0 ? 2 : 1);
-    uint8_t *px = NULL;
-    size_t used = 0;
-    int status = 0;
+    uint8_t *body = NULL, *px = NULL;
+    size_t len = 0;
+    bool jpeg = false;
     s_posting = true;
     int64_t t0 = now_ms();
-    /* A dashboard is rendered when it is asked for, which takes the server a while. */
-    esp_http_client_handle_t cli = client(what, HTTP_METHOD_GET, 25000);
-    if (cli && esp_http_client_open(cli, 0) == ESP_OK) {
-        esp_http_client_fetch_headers(cli);
-        status = esp_http_client_get_status_code(cli);
-        if (status == 200) px = heap_caps_malloc(want, TESSERAE_FB_CAPS);
-        while (px && used < want) {
-            int n = esp_http_client_read(cli, (char *)px + used, (int)(want - used));
-            if (n <= 0) break;
-            used += (size_t)n;
-        }
+    const int status = image_get(what, &body, &len, &jpeg);
+    const int64_t fetched_ms = now_ms() - t0;
+    if (body && jpeg && len != want) {
+#if CONFIG_SPIRAM
+        px = jpeg_pixels(body, len, ask->w, ask->h);
+#endif
+        free(body);
+    } else if (body && len == want) {
+        px = body;
+    } else {
+        free(body);
     }
-    if (cli) {
-        esp_http_client_close(cli);
-        esp_http_client_cleanup(cli);
-    }
-    if (px && used != want) {
-        free(px);
-        px = NULL;
-    }
-    ESP_LOGI(TAG, "picture %s %dx%d: http %d, %s in %lld ms", ask->key, ask->w, ask->h, status,
-             px ? "taken" : "none", now_ms() - t0);
+    ESP_LOGI(TAG, "picture %s %dx%d: http %d, %s in %lld ms (%u bytes%s, fetched in %lld ms)", ask->key, ask->w,
+             ask->h, status, px ? "taken" : "none", now_ms() - t0, (unsigned)len, jpeg ? " of JPEG" : "",
+             fetched_ms);
     to_ui_n(NATIVE_MSG_IMAGE, strdup(ask->key), (char *)px, (ask->w << 16) | ask->h);
     s_posting = false;
 }
@@ -433,6 +550,7 @@ static void net_task(void *arg)
         if (!wifi_manager_get_sta_ip(ip, sizeof ip)) {
             stream_close();
             close_action_client();
+            close_image_client();
             s_next_action_probe_ms = 0;
             ESP_LOGI(TAG, "Wi-Fi: connecting");
             if (wifi_sta_connect_stored() != ESP_OK) {
