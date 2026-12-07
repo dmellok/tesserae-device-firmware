@@ -10,12 +10,6 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=24576
 # makes such a panel flicker and slip while a scene is being kept.
 CONFIG_SPIRAM_FETCH_INSTRUCTIONS=y
 CONFIG_SPIRAM_RODATA=y
-# JPEG pictures (native_net.c): the decoder in source and at its fastest, not
-# the older one in the chip's ROM. Its tables go in PSRAM.
-CONFIG_JD_USE_ROM=n
-CONFIG_JD_FASTDECODE_TABLE=y
-# RGB565 straight out of the decoder, as the glass takes it.
-CONFIG_JD_FORMAT_RGB565=y
 # TLS buffers in PSRAM. The frame, the renderer and Wi-Fi leave the chip's own
 # RAM with no block of 16 KB to spare (the largest is about 31 KB at boot), and
 # a firmware download over HTTPS could not start: mbedtls_ssl_setup returned

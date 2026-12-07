@@ -15,12 +15,11 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/task.h"
-/* JPEG pictures: a lit glass with PSRAM, whose build has the decoder in source
- * and writing RGB565 (sdkconfig.lcd-rgb.defaults). Paper takes its pictures
- * as pixels cut to its inks, and has no use for it. */
-#if CONFIG_SPIRAM && defined(CONFIG_JD_FORMAT_RGB565) && !defined(CONFIG_JD_USE_ROM)
+/* JPEG pictures: a lit glass with PSRAM. Paper takes its pictures as pixels
+ * cut to its inks, and has no use for it. */
+#if CONFIG_SPIRAM && defined(BOARD_LIT_GLASS)
 #define NATIVE_JPEG 1
-#include "tjpgd.h"
+#include "esp_jpeg_dec.h"
 #else
 #define NATIVE_JPEG 0
 #endif
@@ -386,46 +385,30 @@ static int image_get(const char *what, uint8_t **body, size_t *len, bool *jpeg)
 }
 
 #if NATIVE_JPEG
-/* The decoder is called as it is (TJpgDec), not through esp_jpeg's wrapper:
- * that one writes a picture a byte at a time, and here each block the decoder
- * finishes is already RGB565 as the glass takes it (JD_FORMAT 1) and goes in a
- * row at a time. */
-typedef struct { const uint8_t *in; size_t len, at; uint16_t *out; int w, h; } jpeg_job_t;
-
-static size_t jpeg_in(JDEC *jd, uint8_t *buf, size_t n)
-{
-    jpeg_job_t *job = jd->device;
-    if (n > job->len - job->at) n = job->len - job->at;
-    if (buf) memcpy(buf, job->in + job->at, n);
-    job->at += n;
-    return n;
-}
-
-static int jpeg_out(JDEC *jd, void *bitmap, JRECT *rect)
-{
-    jpeg_job_t *job = jd->device;
-    if (rect->right >= job->w || rect->bottom >= job->h) return 0;
-    const int cols = rect->right - rect->left + 1;
-    const uint16_t *src = bitmap;
-    for (int y = rect->top; y <= rect->bottom; y++, src += cols)
-        memcpy(job->out + (size_t)y * job->w + rect->left, src, (size_t)cols * 2);
-    return 1;
-}
-
 /* A JPEG as the renderer takes a lit picture: RGB565, low byte first. NULL
- * when it is not a picture of the size that was asked for. */
+ * when it is not a picture of the size that was asked for. Espressif's
+ * decoder (esp_new_jpeg), which wants its output on a 16-byte boundary. */
 static uint8_t *jpeg_pixels(uint8_t *jpeg, size_t len, int w, int h)
 {
-    /* The decoder's tables: too large for the chip's own RAM beside the page. */
-    static void *work;
-    static const size_t work_size = 72 * 1024;
-    if (!work) work = heap_caps_malloc(work_size, TESSERAE_FB_CAPS);
-    uint8_t *px = work ? heap_caps_malloc((size_t)w * h * 2, TESSERAE_FB_CAPS) : NULL;
+    static jpeg_dec_handle_t dec;
+    if (!dec) {
+        jpeg_dec_config_t config = DEFAULT_JPEG_DEC_CONFIG();
+        config.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
+        if (jpeg_dec_open(&config, &dec) != JPEG_ERR_OK) {
+            dec = NULL;
+            return NULL;
+        }
+    }
+    jpeg_dec_io_t io = {.inbuf = jpeg, .inbuf_len = (int)len};
+    jpeg_dec_header_info_t info = {0};
+    int need = 0;
+    if (jpeg_dec_parse_header(dec, &io, &info) != JPEG_ERR_OK || info.width != w || info.height != h ||
+        jpeg_dec_get_outbuf_len(dec, &need) != JPEG_ERR_OK || need != w * h * 2)
+        return NULL;
+    uint8_t *px = heap_caps_aligned_alloc(16, (size_t)need, TESSERAE_FB_CAPS);
     if (!px) return NULL;
-    jpeg_job_t job = {.in = jpeg, .len = len, .out = (uint16_t *)px, .w = w, .h = h};
-    JDEC jd;
-    if (jd_prepare(&jd, jpeg_in, work, work_size, &job) != JDR_OK || jd.width != w || jd.height != h ||
-        jd_decomp(&jd, jpeg_out, 0) != JDR_OK) {
+    io.outbuf = px;
+    if (jpeg_dec_process(dec, &io) != JPEG_ERR_OK) {
         free(px);
         return NULL;
     }
