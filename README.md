@@ -49,7 +49,7 @@ one board (and thus one driver) per PlatformIO environment.
 | [**LILYGO T5 E-Paper S3 Pro / Pro Lite**](https://github.com/Xinyuan-LilyGO/T5S3-4.7-e-paper-PRO) | Grayscale (4.7") | none (raw parallel glass; TPS65185 PMIC + PCA9535 on I2C) | 960×540, 4bpp gray | `parallel_epd_gray` (epdiy v7 path) | `lilygo-t5s3-pro` |
 | [**M5Stack M5Paper**](https://docs.m5stack.com/en/core/m5paper) (the original, pre-S3) | Grayscale (4.7") | IT8951 | 960×540, 4bpp gray | `it8951_gray` | `m5stack-m5paper` |
 | [**M5Stack PaperMono**](https://docs.m5stack.com/en/core/PaperMono) (Pro and Lite) | Grayscale (3.97") | SSD1677 | 480×800 portrait, 2bpp gray | `ssd1677_gray` | `m5stack-papermono` |
-| **Xteink X4** | Mono B/W (4.26") | SSD1677 | 800×480, 1bpp | `ssd1677_gray` (`EPD_MONO`) | `xteink-x4` |
+| **Xteink X4** | Mono B/W (4.26") | SSD1677 | 800×480, 1bpp, or 2bpp gray (4 levels) when set to grey | `ssd1677_gray` (`EPD_MONO`) | `xteink-x4` |
 
 The four reTerminals, the PhotoPainter, the EE02, the TRMNL 7.5" kit, the
 Good Display ESP32-133C02, the Waveshare 10.85-inch G, and the M5Stack M5Paper
