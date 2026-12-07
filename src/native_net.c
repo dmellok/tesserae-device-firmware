@@ -307,6 +307,8 @@ static void probe_action_connection(void)
  * asks for one after another, and a new connection each time costs more than
  * the picture. */
 static esp_http_client_handle_t s_image_client;
+static int s_stream_waits_ms = 150;        /* how long a read of the event stream waits */
+static int64_t s_last_image_ms = -100000;   /* when a picture last came: a camera is playing */
 
 static void close_image_client(void)
 {
@@ -448,6 +450,7 @@ static void fetch_image(const image_ask_t *ask)
     ESP_LOGI(TAG, "picture %s %dx%d: http %d, %s in %lld ms (%u bytes%s, fetched in %lld ms)", ask->key, ask->w,
              ask->h, status, px ? "taken" : "none", now_ms() - t0, (unsigned)len, jpeg ? " of JPEG" : "",
              fetched_ms);
+    if (px) s_last_image_ms = now_ms();
     to_ui_n(NATIVE_MSG_IMAGE, strdup(ask->key), (char *)px, (ask->w << 16) | ask->h);
     s_posting = false;
 }
@@ -481,6 +484,7 @@ static bool stream_open(void)
     /* Short reads from here on, so the task comes round to the actions between
      * them. An idle stream times a read out, which is not a dropped connection. */
     esp_http_client_set_timeout_ms(s_stream, 150);
+    s_stream_waits_ms = 150;
     s_last_rx_ms = now_ms();
     ESP_LOGI(TAG, "events: connected");
     note_n(1, "events: connected");
@@ -541,6 +545,14 @@ static int stream_pump(void)
     }
     int result = 1;
     char chunk[512];
+    /* How long a read waits for the stream to say something. While a camera
+     * is playing the task has a picture to fetch every round, and 150 ms of
+     * listening before each one was most of the time between two frames. */
+    const int want_ms = (s_images && uxQueueMessagesWaiting(s_images)) || now_ms() - s_last_image_ms < 1000 ? 10 : 150;
+    if (want_ms != s_stream_waits_ms) {
+        esp_http_client_set_timeout_ms(s_stream, want_ms);
+        s_stream_waits_ms = want_ms;
+    }
     for (int round = 0; round < 8; round++) {
         int n = esp_http_client_read(s_stream, chunk, sizeof chunk);
         if (n == -ESP_ERR_HTTP_EAGAIN || n == 0) break;

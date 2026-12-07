@@ -256,6 +256,23 @@ static esp_err_t st7701_port_init(void)
 static void put(int x1, int y1, int x2, int y2, uint16_t *px)
 {
 #if LCD_ROTATE_180
+    /* Written straight into the frame the port shows, end for end, in one
+     * pass: turning the caller's pixels where they lie and then copying them
+     * was two passes over memory that is slow to reach, about 39 ms for a
+     * whole picture. */
+    static uint16_t *frame;
+    if (!frame) {
+        void *got = NULL;
+        if (esp_lcd_rgb_panel_get_frame_buffer(s_panel, 1, &got) == ESP_OK) frame = got;
+    }
+    if (frame) {
+        const int w = x2 - x1 + 1;
+        for (int y = y1; y <= y2; y++, px += w) {
+            uint16_t *to = frame + (size_t)(EPD_HEIGHT - 1 - y) * EPD_WIDTH + (EPD_WIDTH - 1 - x1);
+            for (int x = 0; x < w; x++) *to-- = px[x];
+        }
+        return;
+    }
     for (uint16_t *a = px, *b = px + (size_t)(x2 - x1 + 1) * (y2 - y1 + 1) - 1; a < b; a++, b--) {
         const uint16_t t = *a; *a = *b; *b = t;
     }

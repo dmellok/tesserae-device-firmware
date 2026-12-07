@@ -502,7 +502,10 @@ void native_run(int woke_key)
                      (unsigned)esp_get_minimum_free_heap_size(),
                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         }
-        vTaskDelay(pdMS_TO_TICKS(wait < 1 ? 1 : wait > 10 ? 10 : wait));
+        /* A whole tick at least: a wait shorter than one is no wait, and a
+         * page with work every round then kept the idle task from running. */
+        const TickType_t ticks = pdMS_TO_TICKS(wait > 10 ? 10 : wait);
+        vTaskDelay(ticks ? ticks : 1);
     }
 }
 
