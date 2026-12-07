@@ -72,6 +72,45 @@ static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *px)
     lv_display_flush_ready(display);
 }
 
+#ifdef LIT_TOUCH_TASK
+/* The touch layer is asked on a task of its own, a hundred times a second,
+ * and not by the renderer as it comes round: a heavy page (a camera playing
+ * under translucent cards) keeps the renderer away for 160 ms at a time, and a
+ * tap that came and went inside that was never seen. What the task saw is
+ * kept until the renderer has read it, so the shortest tap is one press. */
+static volatile int s_touch_x, s_touch_y;
+static volatile int64_t s_touch_seen_ms = -1000;
+static volatile bool s_touch_unread;
+
+static void touch_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        int x, y;
+        if (lit_glass_touch(&x, &y)) {
+            s_touch_x = x;
+            s_touch_y = y;
+            s_touch_seen_ms = now_ms();
+            s_touch_unread = true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+static void pointer(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    (void)indev;
+    bool down = now_ms() - s_touch_seen_ms < TOUCH_HOLD_MS;
+    if (s_touch_unread) {
+        /* Down for this reading at least, however long ago it was let go. */
+        s_touch_unread = false;
+        down = true;
+    }
+    data->point.x = s_touch_x;
+    data->point.y = s_touch_y;
+    data->state = down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+}
+#else
 static void pointer(lv_indev_t *indev, lv_indev_data_t *data)
 {
     (void)indev;
@@ -85,6 +124,7 @@ static void pointer(lv_indev_t *indev, lv_indev_data_t *data)
     data->point.y = y;
     data->state = down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 }
+#endif
 
 /* How long a repaint took, said when it was long enough to be felt: what a
  * page change or a heavy page costs on this board is read off the log. */
@@ -352,6 +392,9 @@ void native_run(int woke_key)
     lv_indev_t *indev = lv_indev_create();
     lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(indev, pointer);
+#ifdef LIT_TOUCH_TASK
+    xTaskCreate(touch_task, "lit_touch", 3072, NULL, 6, NULL);
+#endif
 
     /* The start-up screen first, and the light with it: everything after
      * this is said on the glass as it happens. */

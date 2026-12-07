@@ -38,6 +38,10 @@
  * band it crosses, and a page of raised keys drew in 247 ms this way against
  * 319 ms in bands of 40 rows (measured on the unit). The band is in PSRAM. */
 #define LIT_BAND_ROWS 480
+/* The touch layer is read on its own task (native_run_lit.c): its bus is the
+ * I2C one, which more than one task may use, and a tap must not wait on the
+ * renderer. */
+#define LIT_TOUCH_TASK 1
 
 /* The picture: timing lines, then blue, green and red, low bit first. */
 #define LCD_PIN_DE      40
