@@ -10,7 +10,9 @@
  *                                              event: scene  (the scene changed: fetch it again)
  *   POST /api/v1/device/<id>/native/action   {"id": action id, "value": v}
  *   GET  /api/v1/device/<id>/native/image/<key>?w=&h=&inks=
- *                                            a picture, as raw pixels of the glass
+ *                                            a picture, as raw pixels of the glass:
+ *                                            a byte of luma each on paper, RGB565
+ *                                            (inks=0) on a lit glass
  *
  * all with the device's bearer token. It also sends the heartbeat every device
  * sends (POST .../status, through native_beat() in main.c), which is what
@@ -61,7 +63,8 @@ bool native_net_settled(void);
 /* Ask the server for an action. Safe from the UI task: it only queues. */
 void native_net_action(const char *id, const char *value_json);
 
-/* Ask the server for the picture a key names, w x h in the glass's inks. It
+/* Ask the server for the picture a key names, w x h in the glass's inks (0: a
+ * lit glass, which takes RGB565). It
  * comes back as a NATIVE_MSG_IMAGE, with no pixels when there is none. False
  * when it could not even be asked for. Safe from the UI task. */
 bool native_net_image(const char *key, int w, int h, int inks);
