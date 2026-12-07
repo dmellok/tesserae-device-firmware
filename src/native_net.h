@@ -8,6 +8,8 @@
  *                                              event: value  data: {"key": k, "value": v}
  *                                              event: ready  (every value has been said once)
  *                                              event: scene  (the scene changed: fetch it again)
+ *                                              event: touch  data: {"touches": [{"at", "ms", "x", "y", "x2", "y2"}], "mark": bool}
+ *                                                            (touches to play on the glass, for filming)
  *   POST /api/v1/device/<id>/native/action   {"id": action id, "value": v}
  *   GET  /api/v1/device/<id>/native/image/<key>?w=&h=&inks=
  *                                            a picture, as raw pixels of the glass:
@@ -36,6 +38,7 @@ typedef enum {
     NATIVE_MSG_IMAGE,   /* a: the key, b: the pixels (NULL: there is none), n: width << 16 | height */
     NATIVE_MSG_NOTE,    /* a: a line for the start-up screen, n: 1 when the connection is up */
     NATIVE_MSG_JPEG,    /* a: the key, b: the picture as a JPEG, as it came, n: its length */
+    NATIVE_MSG_TOUCH,   /* a: touches to play on the glass, as the event's JSON */
 } native_msg_kind_t;
 
 /* Both strings are malloc'd; whoever takes the message frees them. */

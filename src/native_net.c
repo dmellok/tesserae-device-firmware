@@ -519,6 +519,8 @@ static bool dispatch(void)
             if (json) to_ui(NATIVE_MSG_VALUE, strdup(key->valuestring), json);
         }
         cJSON_Delete(doc);
+    } else if (strcmp(s_event, "touch") == 0 && s_data_len > 0) {
+        to_ui(NATIVE_MSG_TOUCH, strdup(s_data), NULL);
     }
     s_event[0] = '\0';
     s_data_len = 0;
