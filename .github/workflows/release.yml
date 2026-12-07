@@ -64,6 +64,9 @@ jobs:
           # Reflective LCD, not e-paper: first ST7305 target. Built blind;
           # listed as experimental on the site until a unit confirms it.
           - { env: waveshare-rlcd-42,         kind: waveshare_rlcd_42, chip: esp32s3 }
+          # A lit colour LCD that draws its own screen (the native UI), not
+          # e-paper. Seen on one revision 4 unit; experimental.
+          - { env: waveshare-esp32s3-touch-lcd-4, kind: waveshare_esp32s3_touch_lcd_4, chip: esp32s3 }
           - { env: xiao-epaper-75,            kind: xiao_epaper_75, chip: esp32s3 }
           - { env: xiao-epaper-75-bwr,        kind: xiao_epaper_75_bwr, chip: esp32s3 }
           - { env: xiao-epaper-75-c3,         kind: xiao_epaper_panel_75_c3, chip: esp32c3 }
@@ -107,7 +110,7 @@ jobs:
         with:
           # The renderer and its LVGL, for the two envs that build them: the
           # Sticky's and the E1003's firmware carry the native UI.
-          submodules: ${{ (matrix.env == 'seeed-reterminal-sticky' || matrix.env == 'seeed-reterminal-e1003') && 'recursive' || 'false' }}
+          submodules: ${{ (matrix.env == 'seeed-reterminal-sticky' || matrix.env == 'seeed-reterminal-e1003' || matrix.env == 'waveshare-esp32s3-touch-lcd-4') && 'recursive' || 'false' }}
 
       - uses: actions/setup-python@v5
         with:
