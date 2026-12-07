@@ -56,12 +56,19 @@ static int32_t s_clock_offset_s;
 static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
 static uint32_t tick(void) { return (uint32_t)now_ms(); }
 
+/* What the glass has cost lately, for the line the loop says every ten
+ * seconds while pictures are coming: repaints, the time they took, and how
+ * much of it was putting the pixels on the panel. */
+static struct { int repaints, pictures; int64_t repaint_ms, flush_ms, worst_ms; } s_cost;
+
 static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *px)
 {
+    const int64_t flush_t0 = esp_timer_get_time();
 #ifndef LIT_GLASS_NATIVE_ORDER   /* a serial panel takes the high byte first */
     lv_draw_sw_rgb565_swap(px, (uint32_t)lv_area_get_width(area) * lv_area_get_height(area));
 #endif
     lit_glass_blit(area->x1, area->y1, area->x2, area->y2, px);
+    s_cost.flush_ms += (esp_timer_get_time() - flush_t0 + 500) / 1000;
     lv_display_flush_ready(display);
 }
 
@@ -84,8 +91,17 @@ static void pointer(lv_indev_t *indev, lv_indev_data_t *data)
 static void on_render(lv_event_t *e)
 {
     static int64_t began_ms;
-    if (lv_event_get_code(e) == LV_EVENT_RENDER_START) began_ms = now_ms();
-    else if (now_ms() - began_ms >= 120) ESP_LOGI(TAG, "a repaint took %lld ms", now_ms() - began_ms);
+    if (lv_event_get_code(e) == LV_EVENT_RENDER_START) {
+        began_ms = now_ms();
+        return;
+    }
+    const int64_t took = now_ms() - began_ms;
+    s_cost.repaints++;
+    s_cost.repaint_ms += took;
+    if (took > s_cost.worst_ms) s_cost.worst_ms = took;
+    /* Each one is said only when no camera is playing: one that is repaints
+     * all the time, and has the ten-second line. */
+    if (took >= 120 && !s_cost.pictures) ESP_LOGI(TAG, "a repaint took %lld ms", took);
 }
 
 /* ---- the start-up screen ---------------------------------------------------
@@ -273,6 +289,7 @@ static void take_messages(QueueHandle_t queue)
             const int w = msg.n >> 16, h = msg.n & 0xFFFF;
             if (msg.b && !tn_set_image(s_tn, msg.a, w, h, (const uint8_t *)msg.b))
                 ESP_LOGW(TAG, "picture %s %dx%d was not taken", msg.a, w, h);
+            else if (msg.b) s_cost.pictures++;
         } else if (msg.kind == NATIVE_MSG_SCENE) {
             char err[96];
             int64_t t0 = now_ms();
@@ -394,6 +411,15 @@ void native_run(int woke_key)
     for (;;) {
         if (from_net) take_messages(from_net);
         boot_tick();
+        static int64_t cost_said_ms;
+        if (now_ms() - cost_said_ms >= 10000) {
+            if (s_cost.pictures >= 5 && s_cost.repaints)
+                ESP_LOGI(TAG, "glass: %d pictures and %d repaints in %lld s; a repaint %lld ms (%lld of it to the panel), worst %lld",
+                         s_cost.pictures, s_cost.repaints, (now_ms() - cost_said_ms) / 1000,
+                         s_cost.repaint_ms / s_cost.repaints, s_cost.flush_ms / s_cost.repaints, s_cost.worst_ms);
+            memset(&s_cost, 0, sizeof s_cost);
+            cost_said_ms = now_ms();
+        }
         uint32_t wait = lv_timer_handler();
         if (now_ms() - said_ms > 60000) {
             said_ms = now_ms();
