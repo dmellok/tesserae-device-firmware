@@ -14,6 +14,8 @@ CONFIG_SPIRAM_RODATA=y
 # the older one in the chip's ROM. Its tables go in PSRAM.
 CONFIG_JD_USE_ROM=n
 CONFIG_JD_FASTDECODE_TABLE=y
+# RGB565 straight out of the decoder, as the glass takes it.
+CONFIG_JD_FORMAT_RGB565=y
 # TLS buffers in PSRAM. The frame, the renderer and Wi-Fi leave the chip's own
 # RAM with no block of 16 KB to spare (the largest is about 31 KB at boot), and
 # a firmware download over HTTPS could not start: mbedtls_ssl_setup returned

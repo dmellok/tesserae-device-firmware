@@ -1,6 +1,7 @@
 /* Native UI: the device's connection to its server. See native_net.h. */
 #include "native_net.h"
 
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,8 +15,14 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/task.h"
-#if CONFIG_SPIRAM
-#include "jpeg_decoder.h"
+/* JPEG pictures: a lit glass with PSRAM, whose build has the decoder in source
+ * and writing RGB565 (sdkconfig.lcd-rgb.defaults). Paper takes its pictures
+ * as pixels cut to its inks, and has no use for it. */
+#if CONFIG_SPIRAM && defined(CONFIG_JD_FORMAT_RGB565) && !defined(CONFIG_JD_USE_ROM)
+#define NATIVE_JPEG 1
+#include "tjpgd.h"
+#else
+#define NATIVE_JPEG 0
 #endif
 #include "native_run.h"
 #include "net_rest.h"
@@ -119,6 +126,25 @@ static void to_ui_n(native_msg_kind_t kind, char *a, char *b, int32_t n)
 
 static void to_ui(native_msg_kind_t kind, char *a, char *b) { to_ui_n(kind, a, b, 0); }
 
+/* A line for the start-up screen, while one is being shown. */
+static atomic_bool s_notes;
+
+void native_net_notes(bool on) { atomic_store(&s_notes, on); }
+
+static void note_n(int32_t n, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void note_n(int32_t n, const char *fmt, ...)
+{
+    if (!atomic_load(&s_notes) || !s_to_ui) return;
+    char line[96];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(line, sizeof line, fmt, args);
+    va_end(args);
+    to_ui_n(NATIVE_MSG_NOTE, strdup(line), NULL, n);
+    if (n) atomic_store(&s_notes, false);   /* up: the screen has gone to the page */
+}
+#define note(...) note_n(0, __VA_ARGS__)
+
 /* The heartbeat. The server answers with how far its local time stands from
  * UTC (tz_offset_seconds), which is the offset the clock on the glass needs.
  * The local hour and minute are an older way to the same number that no
@@ -126,8 +152,12 @@ static void to_ui(native_msg_kind_t kind, char *a, char *b) { to_ui_n(kind, a, b
 static void beat(void)
 {
     native_beat_t b;
-    if (!native_beat(&b)) return;
+    if (!native_beat(&b)) {
+        note("server: no answer");
+        return;
+    }
     s_beat_done = true;
+    note("server: checked in");
     if (b.tz_offset_s != REST_NO_TZ) {
         to_ui_n(NATIVE_MSG_CLOCK, NULL, NULL, b.tz_offset_s);
     } else if (b.server_time && b.local_hh >= 0 && b.local_mm >= 0) {
@@ -168,6 +198,7 @@ static bool fetch_scene(void)
             if (body) body[used] = '\0';
         } else {
             ESP_LOGW(TAG, "scene: http %d", status);
+            note("scene: http %d", status);
         }
     }
     esp_http_client_close(cli);
@@ -177,9 +208,11 @@ static bool fetch_scene(void)
         const uint32_t crc = native_store_crc(body, len);
         if (crc == s_scene_crc) {
             ESP_LOGI(TAG, "scene: unchanged");
+            note("scene: unchanged");
             free(body);
         } else {
             ESP_LOGI(TAG, "scene: %u bytes, new", (unsigned)len);
+            note("scene: new, %u bytes", (unsigned)len);
             s_scene_crc = crc;
             native_store_save(body, len);
             to_ui(NATIVE_MSG_SCENE, body, NULL);
@@ -352,7 +385,33 @@ static int image_get(const char *what, uint8_t **body, size_t *len, bool *jpeg)
     return 0;
 }
 
-#if CONFIG_SPIRAM
+#if NATIVE_JPEG
+/* The decoder is called as it is (TJpgDec), not through esp_jpeg's wrapper:
+ * that one writes a picture a byte at a time, and here each block the decoder
+ * finishes is already RGB565 as the glass takes it (JD_FORMAT 1) and goes in a
+ * row at a time. */
+typedef struct { const uint8_t *in; size_t len, at; uint16_t *out; int w, h; } jpeg_job_t;
+
+static size_t jpeg_in(JDEC *jd, uint8_t *buf, size_t n)
+{
+    jpeg_job_t *job = jd->device;
+    if (n > job->len - job->at) n = job->len - job->at;
+    if (buf) memcpy(buf, job->in + job->at, n);
+    job->at += n;
+    return n;
+}
+
+static int jpeg_out(JDEC *jd, void *bitmap, JRECT *rect)
+{
+    jpeg_job_t *job = jd->device;
+    if (rect->right >= job->w || rect->bottom >= job->h) return 0;
+    const int cols = rect->right - rect->left + 1;
+    const uint16_t *src = bitmap;
+    for (int y = rect->top; y <= rect->bottom; y++, src += cols)
+        memcpy(job->out + (size_t)y * job->w + rect->left, src, (size_t)cols * 2);
+    return 1;
+}
+
 /* A JPEG as the renderer takes a lit picture: RGB565, low byte first. NULL
  * when it is not a picture of the size that was asked for. */
 static uint8_t *jpeg_pixels(uint8_t *jpeg, size_t len, int w, int h)
@@ -361,21 +420,12 @@ static uint8_t *jpeg_pixels(uint8_t *jpeg, size_t len, int w, int h)
     static void *work;
     static const size_t work_size = 72 * 1024;
     if (!work) work = heap_caps_malloc(work_size, TESSERAE_FB_CAPS);
-    const size_t want = (size_t)w * h * 2;
-    uint8_t *px = work ? heap_caps_malloc(want, TESSERAE_FB_CAPS) : NULL;
+    uint8_t *px = work ? heap_caps_malloc((size_t)w * h * 2, TESSERAE_FB_CAPS) : NULL;
     if (!px) return NULL;
-    esp_jpeg_image_cfg_t cfg = {
-        .indata = jpeg,
-        .indata_size = (uint32_t)len,
-        .outbuf = px,
-        .outbuf_size = (uint32_t)want,
-        .out_format = JPEG_IMAGE_FORMAT_RGB565,
-        .out_scale = JPEG_IMAGE_SCALE_0,
-        .advanced = {.working_buffer = work, .working_buffer_size = work_size},
-    };
-    esp_jpeg_image_output_t out = {0};
-    if (esp_jpeg_get_image_info(&cfg, &out) != ESP_OK || out.width != w || out.height != h ||
-        esp_jpeg_decode(&cfg, &out) != ESP_OK) {
+    jpeg_job_t job = {.in = jpeg, .len = len, .out = (uint16_t *)px, .w = w, .h = h};
+    JDEC jd;
+    if (jd_prepare(&jd, jpeg_in, work, work_size, &job) != JDR_OK || jd.width != w || jd.height != h ||
+        jd_decomp(&jd, jpeg_out, 0) != JDR_OK) {
         free(px);
         return NULL;
     }
@@ -391,11 +441,7 @@ static uint8_t *jpeg_pixels(uint8_t *jpeg, size_t len, int w, int h)
 static void fetch_image(const image_ask_t *ask)
 {
     char what[176];
-#if CONFIG_SPIRAM
-    const bool ask_jpeg = ask->inks == 0;
-#else
-    const bool ask_jpeg = false;
-#endif
+    const bool ask_jpeg = NATIVE_JPEG && ask->inks == 0;
     snprintf(what, sizeof what, "image/%s?w=%d&h=%d&inks=%d%s", ask->key, ask->w, ask->h, ask->inks,
              ask_jpeg ? "&fmt=jpeg" : "");
     const size_t want = (size_t)ask->w * ask->h * (ask->inks == 0 ? 2 : 1);
@@ -407,7 +453,7 @@ static void fetch_image(const image_ask_t *ask)
     const int status = image_get(what, &body, &len, &jpeg);
     const int64_t fetched_ms = now_ms() - t0;
     if (body && jpeg && len != want) {
-#if CONFIG_SPIRAM
+#if NATIVE_JPEG
         px = jpeg_pixels(body, len, ask->w, ask->h);
 #endif
         free(body);
@@ -445,6 +491,7 @@ static bool stream_open(void)
     int status = esp_http_client_get_status_code(s_stream);
     if (hdr < 0 || status != 200) {
         ESP_LOGW(TAG, "events: http %d", status);
+        note("events: http %d", status);
         stream_close();
         return false;
     }
@@ -453,6 +500,7 @@ static bool stream_open(void)
     esp_http_client_set_timeout_ms(s_stream, 150);
     s_last_rx_ms = now_ms();
     ESP_LOGI(TAG, "events: connected");
+    note_n(1, "events: connected");
     return true;
 }
 
@@ -553,10 +601,16 @@ static void net_task(void *arg)
             close_image_client();
             s_next_action_probe_ms = 0;
             ESP_LOGI(TAG, "Wi-Fi: connecting");
+            char ssid[33] = "";
+            wifi_creds_get_ssid(ssid, sizeof ssid);
+            note("wifi: joining %s", ssid);
             if (wifi_sta_connect_stored() != ESP_OK) {
+                note("wifi: not joined, trying again");
                 vTaskDelay(pdMS_TO_TICKS(5000));
                 continue;
             }
+            if (wifi_manager_get_sta_ip(ip, sizeof ip)) note("wifi: %s", ip);
+            note("server: %s", rest_config_get()->server_url);
         }
         if (now_ms() >= next_beat_ms) {
             beat();

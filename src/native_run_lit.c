@@ -18,6 +18,8 @@
 
 #ifdef BOARD_LIT_GLASS
 
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -86,6 +88,113 @@ static void on_render(lv_event_t *e)
     else if (now_ms() - began_ms >= 120) ESP_LOGI(TAG, "a repaint took %lld ms", now_ms() - began_ms);
 }
 
+/* ---- the start-up screen ---------------------------------------------------
+ *
+ * A lit glass is on from the moment it has power, so it says what it is doing
+ * while it comes up: the Tesserae mark top left, and under it a line for each
+ * step, as a computer's start-up does. It lies over the page, which is built
+ * beneath it, and goes when the connection is up or has had its time. */
+
+#define BOOT_LONGEST_MS 12000   /* no server in this long: the page, as it was kept */
+#define BOOT_STAYS_MS 700       /* the last line is read before it goes */
+
+static lv_obj_t *s_boot, *s_boot_lines;
+static int64_t s_boot_began_ms, s_boot_done_ms;
+static int s_boot_max_lines;
+
+static lv_obj_t *boot_rect(lv_obj_t *parent, int x, int y, int w, int h, uint32_t colour, int radius)
+{
+    lv_obj_t *o = lv_obj_create(parent);
+    lv_obj_remove_style_all(o);
+    lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_pos(o, x, y);
+    lv_obj_set_size(o, w, h);
+    lv_obj_set_style_bg_color(o, lv_color_hex(colour), 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(o, radius, 0);
+    return o;
+}
+
+/* The server mark, as the brand has it: an ink tile, red top right, paper
+ * bottom left, each of the two rounded at its outer corner only. */
+static void boot_mark(lv_obj_t *parent, int x, int y, int side)
+{
+    lv_obj_t *tile = boot_rect(parent, x, y, side, side, 0x1C1B19, side * 72 / 256);
+    lv_obj_set_style_border_width(tile, 1, 0);
+    lv_obj_set_style_border_color(tile, lv_color_hex(0xEDE9DF), 0);
+    lv_obj_set_style_border_opa(tile, LV_OPA_30, 0);
+    const int a = side * 55 / 256, mid = side / 2, q = mid - a, r = side * 27 / 256;
+    /* Rounded all round, then squared off where the brand's is square. */
+    boot_rect(tile, mid - 1, a - 1, q, q, 0xD0493C, r);
+    boot_rect(tile, mid - 1, a - 1, q / 2, q, 0xD0493C, 0);
+    boot_rect(tile, mid - 1, a - 1 + q / 2, q, q - q / 2, 0xD0493C, 0);
+    boot_rect(tile, a - 1, mid - 1, q, q, 0xFFFDF8, r);
+    boot_rect(tile, a - 1 + q / 2, mid - 1, q - q / 2, q, 0xFFFDF8, 0);
+    boot_rect(tile, a - 1, mid - 1, q, q / 2, 0xFFFDF8, 0);
+}
+
+static void boot_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void boot_line(const char *fmt, ...)
+{
+    char text[112];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(text, sizeof text, fmt, args);
+    va_end(args);
+    ESP_LOGI(TAG, "start-up: %s", text);
+    if (!s_boot_lines) return;
+    while ((int)lv_obj_get_child_count(s_boot_lines) >= s_boot_max_lines)
+        lv_obj_delete(lv_obj_get_child(s_boot_lines, 0));
+    lv_obj_t *line = lv_label_create(s_boot_lines);
+    lv_label_set_long_mode(line, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_width(line, lv_pct(100));
+    lv_label_set_text(line, text);
+}
+
+static void boot_begin(void)
+{
+    const int pad = UI_W >= 400 ? 20 : 12, side = UI_W >= 400 ? 44 : 32;
+    s_boot = boot_rect(lv_layer_top(), 0, 0, UI_W, UI_H, 0x0B0B0A, 0);
+    lv_obj_add_flag(s_boot, LV_OBJ_FLAG_CLICKABLE);   /* a touch does not reach the page under it */
+    boot_mark(s_boot, pad, pad, side);
+    lv_obj_t *name = lv_label_create(s_boot);
+    lv_label_set_text(name, "Tesserae");
+    lv_obj_set_style_text_color(name, lv_color_hex(0xFFFDF8), 0);
+    lv_obj_set_style_text_letter_space(name, 1, 0);
+    lv_obj_set_pos(name, pad + side + 12, pad + side / 2 - 8);
+
+    const int top = pad + side + pad, line_h = lv_font_get_line_height(LV_FONT_DEFAULT) + 4;
+    s_boot_lines = lv_obj_create(s_boot);
+    lv_obj_remove_style_all(s_boot_lines);
+    lv_obj_remove_flag(s_boot_lines, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_pos(s_boot_lines, pad, top);
+    lv_obj_set_size(s_boot_lines, UI_W - 2 * pad, UI_H - top - pad);
+    lv_obj_set_flex_flow(s_boot_lines, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(s_boot_lines, 4, 0);
+    lv_obj_set_style_text_color(s_boot_lines, lv_color_hex(0xA8A49A), 0);
+    s_boot_max_lines = (UI_H - top - pad) / line_h;
+    if (s_boot_max_lines < 3) s_boot_max_lines = 3;
+    s_boot_began_ms = now_ms();
+    s_boot_done_ms = 0;
+}
+
+/* The screen goes: the page beneath it is whole already. */
+static void boot_end(void)
+{
+    if (!s_boot) return;
+    lv_obj_delete(s_boot);
+    s_boot = s_boot_lines = NULL;
+    if (s_tn) lit_glass_brightness(tn_brightness(s_tn));
+}
+
+static void boot_tick(void)
+{
+    if (!s_boot) return;
+    const int64_t now = now_ms();
+    if ((s_boot_done_ms && now - s_boot_done_ms >= BOOT_STAYS_MS) || now - s_boot_began_ms >= BOOT_LONGEST_MS)
+        boot_end();
+}
+
 static void on_action(const char *id, const char *value, void *ctx)
 {
     (void)ctx;
@@ -115,6 +224,7 @@ static void on_image_wanted(const char *key, int32_t w, int32_t h, void *ctx)
 static void on_brightness(int percent, void *ctx)
 {
     (void)ctx;
+    if (s_boot) return;   /* the start-up screen is at full light; the page's own comes after */
     lit_glass_brightness(percent);
 }
 
@@ -156,6 +266,9 @@ static void take_messages(QueueHandle_t queue)
         if (msg.kind == NATIVE_MSG_CLOCK) {
             if (msg.n != s_clock_offset_s) ESP_LOGI(TAG, "local time is UTC%+d min", (int)(msg.n / 60));
             s_clock_offset_s = msg.n;
+        } else if (msg.kind == NATIVE_MSG_NOTE) {
+            if (s_boot && msg.a) boot_line("%s", msg.a);
+            if (s_boot && msg.n && !s_boot_done_ms) s_boot_done_ms = now_ms();
         } else if (msg.kind == NATIVE_MSG_IMAGE) {
             const int w = msg.n >> 16, h = msg.n & 0xFFFF;
             if (msg.b && !tn_set_image(s_tn, msg.a, w, h, (const uint8_t *)msg.b))
@@ -223,6 +336,15 @@ void native_run(int woke_key)
     lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(indev, pointer);
 
+    /* The start-up screen first, and the light with it: everything after
+     * this is said on the glass as it happens. */
+    boot_begin();
+    boot_line("firmware %s", FW_VERSION);
+    boot_line("%s", TESSERAE_DEVICE_KIND);
+    boot_line("glass: %dx%d, lit", UI_W, UI_H);
+    lv_timer_handler();
+    lit_glass_brightness(100);
+
     tn_host_t host = {.action = on_action, .local_time = local_time, .brightness = on_brightness,
                       .image_wanted = on_image_wanted};
     s_tn = tn_create(display, TN_GLASS_LCD, &host);
@@ -248,20 +370,30 @@ void native_run(int woke_key)
              loaded ? "kept in flash" : "built in", (unsigned)esp_get_free_heap_size(),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 
-    /* The first picture whole, and only then the light. How long it took is
-     * what every whole repaint costs: a page change, a slide's every frame. */
+    if (loaded) boot_line("scene: kept in flash, built in %lld ms", now_ms() - t0);
+    else boot_line(online ? "scene: none kept, asking the server" : "scene: the built-in one");
+    boot_line("memory: %u KB free", (unsigned)(esp_get_free_heap_size() / 1024));
+
+    /* The page is drawn whole under the start-up screen, so it is there the
+     * moment that goes. */
     t0 = now_ms();
     lv_timer_handler();
     ESP_LOGI(TAG, "first picture drawn in %lld ms", now_ms() - t0);
-    lit_glass_brightness(tn_brightness(s_tn));
 
     QueueHandle_t from_net = xQueueCreate(32, sizeof(native_msg_t));
-    if (online && from_net) native_net_start(from_net, scene_crc);
-    else ESP_LOGW(TAG, "no server or token: the built-in scene stays");
+    if (online && from_net) {
+        native_net_notes(true);
+        native_net_start(from_net, scene_crc);
+    } else {
+        ESP_LOGW(TAG, "no server or token: the built-in scene stays");
+        boot_line("no server set: showing the page as it is");
+        s_boot_done_ms = now_ms() + 1500;   /* long enough to read */
+    }
 
     int64_t said_ms = now_ms();
     for (;;) {
         if (from_net) take_messages(from_net);
+        boot_tick();
         uint32_t wait = lv_timer_handler();
         if (now_ms() - said_ms > 60000) {
             said_ms = now_ms();

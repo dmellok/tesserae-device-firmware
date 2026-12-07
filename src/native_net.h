@@ -34,6 +34,7 @@ typedef enum {
     NATIVE_MSG_VALUE,   /* a: the key, b: its value as JSON */
     NATIVE_MSG_CLOCK,   /* n: local time's offset from UTC, seconds */
     NATIVE_MSG_IMAGE,   /* a: the key, b: the pixels (NULL: there is none), n: width << 16 | height */
+    NATIVE_MSG_NOTE,    /* a: a line for the start-up screen, n: 1 when the connection is up */
 } native_msg_kind_t;
 
 /* Both strings are malloc'd; whoever takes the message frees them. */
@@ -59,6 +60,11 @@ void native_net_set_external_power(bool powered);
  * answered, every value said, and no action waiting to be sent. The UI sleeps
  * no sooner. */
 bool native_net_settled(void);
+
+/* Say each step of coming up (Wi-Fi, the server, the scene) as a
+ * NATIVE_MSG_NOTE, until the connection is up. Call before native_net_start:
+ * a lit glass shows them as it starts. */
+void native_net_notes(bool on);
 
 /* Ask the server for an action. Safe from the UI task: it only queues. */
 void native_net_action(const char *id, const char *value_json);
