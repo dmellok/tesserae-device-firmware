@@ -324,6 +324,20 @@ static int32_t awake_poll_s(int32_t server_next_poll_s)
 
 static void enter_ble_maintenance_from_awake_window(void);   /* defined below */
 
+/* Whether this device stays awake between check-ins. The server's always_on
+ * says so for paper; a lit glass always does, because it shows nothing while
+ * the chip sleeps or restarts, and a screen that goes dark between check-ins
+ * is not showing a picture. */
+static bool stays_awake(const rest_config_t *c)
+{
+#ifdef BOARD_LIT_GLASS
+    (void)c;
+    return true;
+#else
+    return c->always_on;
+#endif
+}
+
 static void always_on_loop(void)
 {
     ESP_LOGI(TAG, "always-on: staying awake (config always_on, poll %d s)",
@@ -385,7 +399,7 @@ static void always_on_loop(void)
         /* Server config, re-read every loop: the heartbeat below adopts the
          * latest config.always_on, so turning it off takes effect on the next
          * poll with no reboot. */
-        if (!c->always_on) { ESP_LOGI(TAG, "always-on off (config)"); break; }
+        if (!stays_awake(c)) { ESP_LOGI(TAG, "always-on off (config)"); break; }
         if (power_battery_critical()) {
             ESP_LOGW(TAG, "always-on: battery %d%%; resuming sleep cycles",
                      battery_read_pct());
@@ -841,7 +855,7 @@ static void sleep_forever_or_until_timer(void)
      * (config.always_on, read on every /status poll). Runs until config or a
      * draining cell says otherwise, then falls through to the normal sleep
      * below on sleep_interval_s -- no reboot needed either way. */
-    if (rest_config_get()->always_on && !s_native_sleep) always_on_loop();
+    if (stays_awake(rest_config_get()) && !s_native_sleep) always_on_loop();
 
     /* Card off before every deep sleep (and before a dev-loop restart);
      * no-op when nothing is mounted. */
@@ -2578,6 +2592,7 @@ bool native_beat(native_beat_t *out)
 {
     memset(out, 0, sizeof *out);
     out->local_hh = out->local_mm = -1;
+    out->tz_offset_s = REST_NO_TZ;
 #if TESSERAE_OTA_CAPABILITY_ENABLED
     /* As on the frame path: an image on its first boot is confirmed once
      * Wi-Fi is up, before the heartbeat that reports it. */
@@ -2619,6 +2634,7 @@ bool native_beat(native_beat_t *out)
     }
 #endif
     out->server_time = so->server_time;
+    out->tz_offset_s = so->tz_offset_s;
 #if BOARD_OVERLAY_PARTIAL
     out->local_hh = so->local_hh;
     out->local_mm = so->local_mm;

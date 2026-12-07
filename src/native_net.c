@@ -15,6 +15,7 @@
 #include "esp_timer.h"
 #include "freertos/task.h"
 #include "native_run.h"
+#include "net_rest.h"
 #include "native_store.h"
 #include "rest_config.h"
 #include "wifi_manager.h"
@@ -115,14 +116,18 @@ static void to_ui_n(native_msg_kind_t kind, char *a, char *b, int32_t n)
 
 static void to_ui(native_msg_kind_t kind, char *a, char *b) { to_ui_n(kind, a, b, 0); }
 
-/* The heartbeat. The server answers with its local time of day beside the unix
- * time, and their difference is the offset the clock on the glass needs. */
+/* The heartbeat. The server answers with how far its local time stands from
+ * UTC (tz_offset_seconds), which is the offset the clock on the glass needs.
+ * The local hour and minute are an older way to the same number that no
+ * server sends today; they are read if the offset is not there. */
 static void beat(void)
 {
     native_beat_t b;
     if (!native_beat(&b)) return;
     s_beat_done = true;
-    if (b.server_time && b.local_hh >= 0 && b.local_mm >= 0) {
+    if (b.tz_offset_s != REST_NO_TZ) {
+        to_ui_n(NATIVE_MSG_CLOCK, NULL, NULL, b.tz_offset_s);
+    } else if (b.server_time && b.local_hh >= 0 && b.local_mm >= 0) {
         int32_t utc = (int32_t)(b.server_time % 86400) / 60 * 60;
         int32_t off = b.local_hh * 3600 + b.local_mm * 60 - utc;
         if (off > 14 * 3600) off -= 86400;

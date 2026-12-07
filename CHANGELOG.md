@@ -6,8 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- A build for the Waveshare ESP32-S3-Touch-LCD-4, a 4 inch square colour touch screen (480x480, ESP32-S3 with 8 MB of PSRAM), experimental: `waveshare-esp32s3-touch-lcd-4-native`. It draws its own screen with the native renderer, as the 240x320 touch display does. Seen working on a revision 4 board (CH32V003 helper chip, dimmable backlight). The driver asks the board which helper chip it carries, so the same build is meant for revisions 2 and 3 (TCA9554, backlight on or off), which nobody has tried. Revision 1 is not supported. No update over the air yet.
+
 ### Changed
 - Native screen controls reuse their HTTPS connection during a short series of taps. On USB power, they also keep the connection open while idle so the first tap can reach the server sooner.
+
+### Fixed
+- Native screens: the clock showed UTC. The firmware looked for the local hour and minute in the heartbeat, which no server sends; it now reads the offset from UTC the server does send (`tz_offset_seconds`).
+- A lit screen showing dashboards stays awake between check-ins and keeps its picture, where it used to sleep or restart and go dark.
 
 ## [1.69.0] - 2026-12-06
 

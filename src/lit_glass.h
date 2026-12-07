@@ -13,8 +13,10 @@
 /* Bring the panel up, dark. False if it could not be. Once a boot. */
 bool lit_glass_init(void);
 /* Paint a rectangle, corners included, from RGB565 pixels with the high byte
- * first (the order the panel takes them in). Returns when they are sent.
- * `px` must be memory the bus can send from (MALLOC_CAP_DMA). */
+ * first (the order a serial panel takes them in), or in the chip's own order
+ * on a board that sets LIT_GLASS_NATIVE_ORDER (a panel on parallel lines,
+ * whose frame is the chip's memory). Returns when they are sent. For a serial
+ * panel `px` must be memory the bus can send from (MALLOC_CAP_DMA). */
 void lit_glass_blit(int x1, int y1, int x2, int y2, const uint8_t *px);
 /* The backlight, 0 to 100. */
 void lit_glass_brightness(int percent);

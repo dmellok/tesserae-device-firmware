@@ -84,6 +84,8 @@
 #  include "waveshare_rlcd_42.h"
 #elif defined(TESSERAE_BOARD_ESP32_32E_CYD)
 #  include "esp32_32e_cyd.h"
+#elif defined(TESSERAE_BOARD_WAVESHARE_ESP32S3_TOUCH_LCD_4)
+#  include "waveshare_esp32s3_touch_lcd_4.h"
 #else
 #  error "No TESSERAE_BOARD_* selected. Set one in platformio.ini build_flags."
 #endif

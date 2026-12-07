@@ -44,6 +44,9 @@ const epd_driver_t *epd_active_driver(void) { return &huessen_epf1301_dual_drive
 #elif defined(PANEL_DRIVER_ST7789_LCD)
 #  include "drivers/st7789_lcd.h"
 const epd_driver_t *epd_active_driver(void) { return &st7789_lcd_driver; }
+#elif defined(PANEL_DRIVER_ST7701_RGB)
+#  include "drivers/st7701_rgb.h"
+const epd_driver_t *epd_active_driver(void) { return &st7701_rgb_driver; }
 #elif defined(PANEL_DRIVER_ST7305_RLCD)
 #  include "drivers/st7305_rlcd.h"
 const epd_driver_t *epd_active_driver(void) { return &st7305_rlcd_driver; }

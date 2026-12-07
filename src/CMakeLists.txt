@@ -40,6 +40,7 @@ idf_component_register(
         "panel/drivers/parallel_epd_gray.c"
         "panel/drivers/st7305_rlcd.c"
         "panel/drivers/st7789_lcd.c"
+        "panel/drivers/st7701_rgb.c"
         "touch_xpt2046.c"
         "panel/busy_sleep.c"
         "rtc_pcf8563.c"

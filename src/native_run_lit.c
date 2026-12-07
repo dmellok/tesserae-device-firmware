@@ -37,7 +37,11 @@ static const char *TAG = "native";
 
 #define UI_W EPD_WIDTH
 #define UI_H EPD_HEIGHT
+#ifdef LIT_BAND_ROWS
+#define BAND_ROWS LIT_BAND_ROWS
+#else
 #define BAND_ROWS 20   /* drawn and sent this many rows at a time: a band is RAM the scene cannot have */
+#endif
 #define TOUCH_HOLD_MS 60 /* a finger counts as down this long after its last reading */
 
 static tn_t *s_tn;
@@ -49,7 +53,9 @@ static uint32_t tick(void) { return (uint32_t)now_ms(); }
 
 static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *px)
 {
+#ifndef LIT_GLASS_NATIVE_ORDER   /* a serial panel takes the high byte first */
     lv_draw_sw_rgb565_swap(px, (uint32_t)lv_area_get_width(area) * lv_area_get_height(area));
+#endif
     lit_glass_blit(area->x1, area->y1, area->x2, area->y2, px);
     lv_display_flush_ready(display);
 }
@@ -66,6 +72,15 @@ static void pointer(lv_indev_t *indev, lv_indev_data_t *data)
     data->point.x = x;
     data->point.y = y;
     data->state = down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+}
+
+/* How long a repaint took, said when it was long enough to be felt: what a
+ * page change or a heavy page costs on this board is read off the log. */
+static void on_render(lv_event_t *e)
+{
+    static int64_t began_ms;
+    if (lv_event_get_code(e) == LV_EVENT_RENDER_START) began_ms = now_ms();
+    else if (now_ms() - began_ms >= 80) ESP_LOGI(TAG, "a repaint took %lld ms", now_ms() - began_ms);
 }
 
 static void on_action(const char *id, const char *value, void *ctx)
@@ -161,7 +176,13 @@ void native_run(int woke_key)
     if (!lit_glass_init()) stop("the panel did not come up");
 
     const size_t band_bytes = (size_t)UI_W * BAND_ROWS * 2;
+#ifdef LIT_GLASS_NATIVE_ORDER
+    /* Copied into the panel's frame, not sent from: any memory will do, and
+     * the internal kind is short beside the panel's own buffers. */
+    void *band = heap_caps_malloc(band_bytes, MALLOC_CAP_SPIRAM);
+#else
     void *band = heap_caps_malloc(band_bytes, MALLOC_CAP_DMA);
+#endif
     if (!band) stop("no memory for the picture");
 
     lv_init();
@@ -170,6 +191,8 @@ void native_run(int woke_key)
     lv_display_set_color_format(display, LV_COLOR_FORMAT_RGB565);
     lv_display_set_buffers(display, band, NULL, band_bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
     lv_display_set_flush_cb(display, flush);
+    lv_display_add_event_cb(display, on_render, LV_EVENT_RENDER_START, NULL);
+    lv_display_add_event_cb(display, on_render, LV_EVENT_RENDER_READY, NULL);
     lv_indev_t *indev = lv_indev_create();
     lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(indev, pointer);
@@ -198,8 +221,11 @@ void native_run(int woke_key)
              loaded ? "kept in flash" : "built in", (unsigned)esp_get_free_heap_size(),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 
-    /* The first picture whole, and only then the light. */
+    /* The first picture whole, and only then the light. How long it took is
+     * what every whole repaint costs: a page change, a slide's every frame. */
+    t0 = now_ms();
     lv_timer_handler();
+    ESP_LOGI(TAG, "first picture drawn in %lld ms", now_ms() - t0);
     lit_glass_brightness(tn_brightness(s_tn));
 
     QueueHandle_t from_net = xQueueCreate(32, sizeof(native_msg_t));

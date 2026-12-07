@@ -12,6 +12,7 @@
  * request in flight at a time. Ported from tesserae-device-pico-bin/net_rest.
  */
 #pragma once
+#define REST_NO_TZ (-1000000)
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -122,6 +123,7 @@ typedef struct {
     /* Clock discipline for local: text keys; -1 when absent. */
     int      local_hh, local_mm;
 #endif
+    int32_t  tz_offset_s;   /* local time's offset from UTC as the server gives it; REST_NO_TZ if absent */
 } rest_status_out_t;
 
 /* POST /api/v1/device/discover (unauthenticated). Zero-touch onboarding: the

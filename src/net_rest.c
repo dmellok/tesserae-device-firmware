@@ -1170,6 +1170,7 @@ rest_status_t rest_post_status(int rssi, const char *ip,
 #if BOARD_OVERLAY_PARTIAL
     out->local_hh = out->local_mm = -1;
 #endif
+    out->tz_offset_s = REST_NO_TZ;
 
     const rest_config_t *c = rest_config_get();
     char url[256];
@@ -1324,6 +1325,7 @@ rest_status_t rest_post_status(int rssi, const char *ip,
      * enabled for this device. One-shot, like next_poll_s. */
     out->wake_at     = (uint32_t)json_get_int(r, "wake_at", 0);
     out->server_time = (uint32_t)json_get_int(r, "server_time", 0);
+    out->tz_offset_s = json_get_int(r, "tz_offset_seconds", REST_NO_TZ);
     cJSON *cfg = cJSON_GetObjectItemCaseSensitive(r, "config");
     if (cfg) {
         out->sleep_interval_s = json_get_int(cfg, "sleep_interval_s", -1);

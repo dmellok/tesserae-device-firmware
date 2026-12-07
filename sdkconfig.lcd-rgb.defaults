@@ -1,0 +1,12 @@
+# A panel on parallel RGB lines, its frame in PSRAM (the Waveshare
+# ESP32-S3-Touch-LCD-4). A flash write stops the chip reading PSRAM for a
+# moment and the picture can slip sideways; this starts each picture afresh
+# at the vertical sync so a slip lasts one frame.
+CONFIG_LCD_RGB_RESTART_IN_VSYNC=y
+# The renderer builds a page on the main task.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=24576
+# Code and constants run from PSRAM, as Waveshare's own builds have it: a
+# flash write then no longer stops the chip reading the frame, which is what
+# makes such a panel flicker and slip while a scene is being kept.
+CONFIG_SPIRAM_FETCH_INSTRUCTIONS=y
+CONFIG_SPIRAM_RODATA=y
