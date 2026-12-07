@@ -88,6 +88,9 @@ static void touch_task(void *arg)
     for (;;) {
         int x, y;
         if (lit_glass_touch(&x, &y)) {
+            /* The start of each touch is said: where it lands is the first
+             * thing to know of a tap that did nothing. */
+            if (now_ms() - s_touch_seen_ms > 250) ESP_LOGD(TAG, "touch at %d,%d", x, y);
             s_touch_x = x;
             s_touch_y = y;
             s_touch_seen_ms = now_ms();
@@ -126,6 +129,32 @@ static void pointer(lv_indev_t *indev, lv_indev_data_t *data)
 }
 #endif
 
+static lv_obj_t *s_boot, *s_boot_lines;   /* the start-up screen, while it is up */
+
+/* What a touch landed on, for each press and each click: the thing a tap that
+ * did nothing went to. Said only with the log turned up to debug; it found
+ * the night's veil taking every touch (7 Dec 2026). */
+static void on_pointer_event(lv_event_t *e)
+{
+    lv_obj_t *o = lv_indev_get_active_obj();
+    if (!o) {
+        ESP_LOGD(TAG, "%s on nothing", lv_event_get_code(e) == LV_EVENT_CLICKED ? "click" : "press");
+        return;
+    }
+    lv_obj_t *root = o;
+    int depth = 0;
+    while (lv_obj_get_parent(root)) { root = lv_obj_get_parent(root); depth++; }
+    const char *layer = root == lv_layer_sys() ? "sys" : root == lv_layer_top() ? "top" : "page";
+    lv_area_t a;
+    lv_obj_get_coords(o, &a);
+    ESP_LOGD(TAG, "%s on the %s layer, depth %d, child %d of %d, at %d,%d to %d,%d; %d children, fill %d%s; light %d",
+             lv_event_get_code(e) == LV_EVENT_CLICKED ? "click" : "press", layer, depth,
+             (int)lv_obj_get_index(o), (int)lv_obj_get_child_count(lv_obj_get_parent(o) ? lv_obj_get_parent(o) : o),
+             (int)a.x1, (int)a.y1, (int)a.x2, (int)a.y2, (int)lv_obj_get_child_count(o),
+             (int)lv_obj_get_style_bg_opa(o, 0), o == s_boot ? ", the start-up screen" : "",
+             s_tn ? tn_brightness(s_tn) : -1);
+}
+
 /* How long a repaint took, said when it was long enough to be felt: what a
  * page change or a heavy page costs on this board is read off the log. */
 static void on_render(lv_event_t *e)
@@ -154,7 +183,6 @@ static void on_render(lv_event_t *e)
 #define BOOT_LONGEST_MS 12000   /* no server in this long: the page, as it was kept */
 #define BOOT_STAYS_MS 700       /* the last line is read before it goes */
 
-static lv_obj_t *s_boot, *s_boot_lines;
 static int64_t s_boot_began_ms, s_boot_done_ms;
 static int s_boot_max_lines;
 
@@ -280,6 +308,7 @@ static void on_image_wanted(const char *key, int32_t w, int32_t h, void *ctx)
 static void on_brightness(int percent, void *ctx)
 {
     (void)ctx;
+    ESP_LOGI(TAG, "light: %d%%", percent);
     if (s_boot) return;   /* the start-up screen is at full light; the page's own comes after */
     lit_glass_brightness(percent);
 }
@@ -392,8 +421,11 @@ void native_run(int woke_key)
     lv_indev_t *indev = lv_indev_create();
     lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(indev, pointer);
+    lv_indev_add_event_cb(indev, on_pointer_event, LV_EVENT_PRESSED, NULL);
+    lv_indev_add_event_cb(indev, on_pointer_event, LV_EVENT_CLICKED, NULL);
 #ifdef LIT_TOUCH_TASK
-    xTaskCreate(touch_task, "lit_touch", 3072, NULL, 6, NULL);
+    if (xTaskCreate(touch_task, "lit_touch", 3072, NULL, 6, NULL) != pdPASS)
+        ESP_LOGE(TAG, "no memory for the touch task: touches will not be read");
 #endif
 
     /* The start-up screen first, and the light with it: everything after
