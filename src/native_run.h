@@ -32,6 +32,7 @@ void native_run(int woke_key);
 typedef struct {
     uint32_t server_time;      /* unix seconds, 0 if absent */
     int      local_hh, local_mm; /* the server's local time of day, -1 if absent */
+    int32_t  tz_offset_s;        /* local time's offset from UTC, seconds; REST_NO_TZ (net_rest.h) if absent */
 } native_beat_t;
 
 /* In main.c, beside the wake cycle they stand in for: the status report with
