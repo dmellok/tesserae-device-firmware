@@ -712,7 +712,10 @@ static bool on_external_power(void)
         sy6974_status_t st;
         const bool was = powered;
         powered = sy6974_read(&st) && st.vbus_present;
-        if (powered != was) ESP_LOGI(TAG, "%s", powered ? "on external power: staying awake" : "on battery: sleeping when idle");
+        if (powered != was) {
+            native_net_set_external_power(powered);
+            ESP_LOGI(TAG, "%s", powered ? "on external power: staying awake" : "on battery power");
+        }
         asked_ms = now_ms();
     }
     return powered;
@@ -869,12 +872,13 @@ void native_run(int woke_key)
          * for one that does not answer; and after a touch, not before the time
          * the server gives a finger to come back (touch_linger_s). */
         const rest_config_t *c = rest_config_get();
+        const bool powered = on_external_power();
 #ifdef PANEL_DRIVER_IT8951_GRAY
         const bool owed = s_greys_owed || s_tidy_owed;
 #else
         const bool owed = s_greys_owed;
 #endif
-        if (!c->always_on && !s_first && !s_dirty && !owed && now_ms() - s_last_print_ms > 1200 && !on_external_power()) {
+        if (!c->always_on && !s_first && !s_dirty && !owed && now_ms() - s_last_print_ms > 1200 && !powered) {
             const int64_t linger_ms = 1000LL * (c->touch_linger_s > 0 ? c->touch_linger_s : LINGER_DEFAULT_S);
             const bool heard = online ? native_net_settled() : true;
             const bool waited = now_ms() - started_ms > SETTLE_WAIT_MS;

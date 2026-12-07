@@ -1,6 +1,7 @@
 /* Native UI: the device's connection to its server. See native_net.h. */
 #include "native_net.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,6 +32,10 @@ static const char *TAG = "native_net";
 #endif
 #define SILENCE_MS 60000             /* keepalives come every 15 s */
 #define BEAT_EVERY_MS 60000          /* the heartbeat while awake */
+#define ACTION_IDLE_MS 15000        /* keep a short burst of controls on one connection */
+#define ACTION_KEEPALIVE_MS 30000   /* refresh before the reverse proxy's idle timeout */
+#define ACTION_PROBE_TIMEOUT_MS 2500
+#define ACTION_TIMEOUT_MS 5000
 #define RETRY_MIN_MS 1000
 #define RETRY_MAX_MS 30000
 
@@ -40,8 +45,12 @@ typedef struct { char key[64]; int w, h, inks; } image_ask_t;
 static QueueHandle_t s_to_ui, s_actions, s_images;
 static uint32_t s_scene_crc;          /* of the scene the UI has */
 static volatile bool s_beat_done, s_ready, s_posting;
+static atomic_bool s_external_power;
 
-static esp_http_client_handle_t s_stream;
+static esp_http_client_handle_t s_stream, s_action_client;
+static int64_t s_last_action_ms;
+static int64_t s_next_action_probe_ms;
+static bool s_action_connected;
 static int64_t s_last_rx_ms;
 static char *s_line, *s_data;
 static size_t s_line_len, s_data_len;
@@ -55,22 +64,43 @@ bool native_net_configured(void)
     return rest_config_has_server() && c->device_token[0] != '\0';
 }
 
-static esp_http_client_handle_t client(const char *what, esp_http_client_method_t method, int timeout_ms)
+static void native_url(char *url, size_t size, const char *what)
 {
-    char url[320], auth[300];
-    snprintf(url, sizeof url, "%s/api/v1/device/%s/native/%s", rest_config_get()->server_url,
+    snprintf(url, size, "%s/api/v1/device/%s/native/%s", rest_config_get()->server_url,
              rest_config_device_id(), what);
+}
+
+static esp_err_t set_device_auth(esp_http_client_handle_t cli)
+{
+    char auth[300];
     snprintf(auth, sizeof auth, "Bearer %s", rest_config_get()->device_token);
+    return esp_http_client_set_header(cli, "Authorization", auth);
+}
+
+static esp_http_client_handle_t open_client(const char *url, esp_http_client_method_t method, int timeout_ms,
+                                            http_event_handle_cb event_handler)
+{
     esp_http_client_config_t cfg = {
         .url = url,
         .method = method,
         .timeout_ms = timeout_ms,
         .buffer_size = 2048,
         .keep_alive_enable = true,
+        .event_handler = event_handler,
     };
     if (strncmp(url, "https://", 8) == 0) cfg.crt_bundle_attach = esp_crt_bundle_attach;
-    esp_http_client_handle_t cli = esp_http_client_init(&cfg);
-    if (cli) esp_http_client_set_header(cli, "Authorization", auth);
+    return esp_http_client_init(&cfg);
+}
+
+static esp_http_client_handle_t client(const char *what, esp_http_client_method_t method, int timeout_ms)
+{
+    char url[320];
+    native_url(url, sizeof url, what);
+    esp_http_client_handle_t cli = open_client(url, method, timeout_ms, NULL);
+    if (cli && set_device_auth(cli) != ESP_OK) {
+        esp_http_client_cleanup(cli);
+        return NULL;
+    }
     return cli;
 }
 
@@ -152,22 +182,85 @@ static bool fetch_scene(void)
     return ok;
 }
 
+static void close_action_client(void)
+{
+    if (s_action_client) {
+        esp_http_client_cleanup(s_action_client);
+        s_action_client = NULL;
+    }
+}
+
+static esp_err_t action_event(esp_http_client_event_t *event)
+{
+    if (event->event_id == HTTP_EVENT_ON_CONNECTED) s_action_connected = true;
+    return ESP_OK;
+}
+
+/* Switching between two paths on the same server keeps the TLS connection. */
+static esp_err_t prepare_action_client(const char *url, esp_http_client_method_t method, int timeout_ms)
+{
+    if (!s_action_client) {
+        s_action_client = open_client(url, method, timeout_ms, action_event);
+        return s_action_client ? ESP_OK : ESP_ERR_NO_MEM;
+    }
+    esp_http_client_set_method(s_action_client, method);
+    esp_http_client_set_timeout_ms(s_action_client, timeout_ms);
+    return esp_http_client_set_url(s_action_client, url);
+}
+
 static void post_action(const action_t *a)
 {
-    char body[280];
-    int len = snprintf(body, sizeof body, "{\"id\":\"%s\",\"value\":%s}", a->id, a->value);
-    esp_http_client_handle_t cli = client("action", HTTP_METHOD_POST, 5000);
-    if (!cli) return;
+    /* esp_http_client borrows the body. It stays valid until the next action. */
+    static char body[280];
+    const int len = snprintf(body, sizeof body, "{\"id\":\"%s\",\"value\":%s}", a->id, a->value);
+    char url[320];
+    native_url(url, sizeof url, "action");
     s_posting = true;
-    esp_http_client_set_header(cli, "Content-Type", "application/json");
-    esp_http_client_set_post_field(cli, body, len);
-    int64_t t0 = now_ms();
-    esp_err_t err = esp_http_client_perform(cli);
-    /* The action's name, never what it carries: that may be a door code. */
-    ESP_LOGI(TAG, "action %s: %s, http %d in %lld ms", a->id, esp_err_to_name(err),
-             esp_http_client_get_status_code(cli), now_ms() - t0);
-    esp_http_client_cleanup(cli);
+    s_action_connected = false;
+    const int64_t t0 = now_ms();
+    esp_err_t err = prepare_action_client(url, HTTP_METHOD_POST, ACTION_TIMEOUT_MS);
+    if (err == ESP_OK) err = set_device_auth(s_action_client);
+    if (err == ESP_OK) err = esp_http_client_set_header(s_action_client, "Content-Type", "application/json");
+    if (err == ESP_OK) err = esp_http_client_set_post_field(s_action_client, body, len);
+    if (err == ESP_OK) err = esp_http_client_perform(s_action_client);
+    s_last_action_ms = now_ms();
+    s_next_action_probe_ms = s_last_action_ms + ACTION_KEEPALIVE_MS;
+    /* Action values can contain sensitive data such as door codes. */
+    if (err == ESP_OK) {
+        const int status = esp_http_client_get_status_code(s_action_client);
+        ESP_LOGI(TAG, "action %s: %s, http %d in %lld ms (%s connection)", a->id, esp_err_to_name(err),
+                 status, s_last_action_ms - t0, s_action_connected ? "new" : "reused");
+    } else {
+        ESP_LOGW(TAG, "action %s: %s after %lld ms", a->id, esp_err_to_name(err), s_last_action_ms - t0);
+        /* A failed response does not tell us whether the server performed the action. */
+        close_action_client();
+    }
     s_posting = false;
+}
+
+static void probe_action_connection(void)
+{
+    char url[320];
+    snprintf(url, sizeof url, "%s/healthz", rest_config_get()->server_url);
+    s_action_connected = false;
+    const int64_t t0 = now_ms();
+    esp_err_t err = prepare_action_client(url, HTTP_METHOD_GET, ACTION_PROBE_TIMEOUT_MS);
+    if (err == ESP_OK) {
+        /* The headers may already be absent after a probe or on a fresh client. */
+        esp_http_client_delete_header(s_action_client, "Authorization");
+        esp_http_client_set_post_field(s_action_client, NULL, 0);
+        err = esp_http_client_perform(s_action_client);
+    }
+    const int status = err == ESP_OK ? esp_http_client_get_status_code(s_action_client) : 0;
+    const int64_t finished_ms = now_ms();
+    s_next_action_probe_ms = finished_ms + ACTION_KEEPALIVE_MS;
+    if (status == 200) {
+        ESP_LOGI(TAG, "action keepalive: http %d in %lld ms (%s connection)", status,
+                 finished_ms - t0, s_action_connected ? "new" : "reused");
+    } else {
+        ESP_LOGW(TAG, "action keepalive: %s, http %d in %lld ms", esp_err_to_name(err), status, finished_ms - t0);
+        close_action_client();
+    }
 }
 
 /* A picture, whole, to the UI: one byte a pixel for a paper glass. */
@@ -313,6 +406,12 @@ static int stream_pump(void)
     return result;
 }
 
+static bool action_keepalive_enabled(void)
+{
+    return atomic_load_explicit(&s_external_power, memory_order_relaxed) &&
+        strncmp(rest_config_get()->server_url, "https://", 8) == 0;
+}
+
 static void net_task(void *arg)
 {
     (void)arg;
@@ -320,9 +419,15 @@ static void net_task(void *arg)
     int retry_ms = RETRY_MIN_MS;
     int64_t next_beat_ms = 0;
     for (;;) {
+        if (!action_keepalive_enabled()) {
+            if (s_action_client && now_ms() - s_last_action_ms >= ACTION_IDLE_MS) close_action_client();
+            s_next_action_probe_ms = 0;
+        }
         char ip[20];
         if (!wifi_manager_get_sta_ip(ip, sizeof ip)) {
             stream_close();
+            close_action_client();
+            s_next_action_probe_ms = 0;
             ESP_LOGI(TAG, "Wi-Fi: connecting");
             if (wifi_sta_connect_stored() != ESP_OK) {
                 vTaskDelay(pdMS_TO_TICKS(5000));
@@ -352,7 +457,16 @@ static void net_task(void *arg)
         /* One picture a round, so a tap is not kept waiting behind several. */
         image_ask_t ask;
         if (xQueueReceive(s_images, &ask, 0) == pdTRUE) fetch_image(&ask);
+        if (s_ready && now_ms() >= s_next_action_probe_ms &&
+            uxQueueMessagesWaiting(s_actions) == 0 && action_keepalive_enabled()) {
+            probe_action_connection();
+        }
     }
+}
+
+void native_net_set_external_power(bool powered)
+{
+    atomic_store_explicit(&s_external_power, powered, memory_order_relaxed);
 }
 
 void native_net_action(const char *id, const char *value_json)
