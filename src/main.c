@@ -246,6 +246,34 @@ static int effective_sleep_s(void)
     return v;
 }
 
+/* Bring up the panel's port, or say why not. A port that will not come up (a
+ * panel power path that does not answer, as when a board runs another board's
+ * build) used to be an ESP_ERROR_CHECK: a panic, a reboot, the same fetch and
+ * the same panic again every sleep interval. Now it is a detected paint failure
+ * (reported on /status like any other) and the caller skips the paint and goes
+ * on to sleep as usual. */
+static bool panel_port_ready(void)
+{
+    esp_err_t err = epd_port_init();
+    if (err == ESP_OK) return true;
+    ESP_LOGE(TAG, "panel port init failed (%s); not painting this wake",
+             esp_err_to_name(err));
+    diag_note_paint(DIAG_PAINT_INIT_FAILED);
+    return false;
+}
+
+#if defined(EPD_SELFTEST) || defined(EPD_PARTIAL_SELFTEST) || \
+    defined(OVERLAY_SELFTEST) || defined(TOUCH3_SELFTEST)
+/* The bench self-tests end by halting; one whose panel will not come up halts
+ * at once with the reason on the console rather than panicking into a loop. */
+static __attribute__((unused)) void panel_port_or_halt(const char *what)
+{
+    if (panel_port_ready()) return;
+    ESP_LOGE(TAG, "%s: panel did not come up; halting. Press RESET to repeat.", what);
+    while (1) vTaskDelay(pdMS_TO_TICKS(1000));
+}
+#endif
+
 /* A downloaded, decoded frame that has not been put on the glass yet.
  *
  * Fetching and painting used to be one indivisible step, which was fine while
@@ -1302,7 +1330,10 @@ static esp_err_t gray_stream_sink(void *user, const uint8_t *data, size_t len,
             }
         }
         ESP_LOGI(TAG, "grey frame: streaming into the panel as it downloads");
-        ESP_ERROR_CHECK(epd_port_init());
+        if (!panel_port_ready()) {
+            c->bad = true;
+            return ESP_FAIL;
+        }
         epd_init();
         if (!epd_gray_stream_begin()) {
             ESP_LOGE(TAG, "panel refused a streamed grey frame");
@@ -1444,7 +1475,13 @@ static bool frame_fetch(const char *server_url, const char *held_etag,
 /* Put a fetched frame on the glass and release it. Consumes `p`. */
 static void frame_paint(pending_frame_t *p)
 {
-    ESP_ERROR_CHECK(epd_port_init());
+    if (!panel_port_ready()) {
+        /* Nothing reached the glass: keep the old ETag so the next wake
+         * fetches and tries this frame again. */
+        free(p->frame);
+        p->frame = NULL;
+        return;
+    }
     epd_init();
     /* v3 draws its controls INTO the frame the server left blank there, so one
      * refresh shows image + controls together (touch-v3 firmware-spec §4). */
@@ -1578,7 +1615,10 @@ static bool stream_fetch_and_paint(const char *url)
         return false;
     }
 
-    ESP_ERROR_CHECK(epd_port_init());
+    if (!panel_port_ready()) {
+        free(c.block);
+        return false;
+    }
     epd_init();
     if (!epd_stream_begin()) {
         ESP_LOGE(TAG, "panel refused a streamed frame");
@@ -2199,7 +2239,10 @@ static bool openpaper_l_paint_cached_frame_if_pending(void)
     openpaper_l_bus_deselect_sd();
     openpaper_l_panel_hard_off();
     vTaskDelay(pdMS_TO_TICKS(OPENPAPER_L_PANEL_OFF_SETTLE_MS));
-    ESP_ERROR_CHECK(epd_port_init());
+    if (!panel_port_ready()) {
+        free(c.block);
+        return false;
+    }
     epd_init();
     openpaper_l_sd_quiesce();   /* the rail came up again with the panel */
     vTaskDelay(pdMS_TO_TICKS(OPENPAPER_L_PAINT_SETTLE_MS));
@@ -2553,13 +2596,14 @@ static bool relay_poll_and_paint(void)
         if (epd_frame_bytes_ok(plain_len)) {
             ESP_LOGI(TAG, "relay frame %u bytes; painting (~30 s)...",
                      (unsigned)plain_len);
-            ESP_ERROR_CHECK(epd_port_init());
-            epd_init();
-            epd_display_frame(plain, plain_len);
-            epd_sleep();
-            rest_config_set_ui_state(UI_CONNECTED);
-            relay_commit_frame();   /* only now is the ETag truthful */
-            painted = true;
+            if (panel_port_ready()) {
+                epd_init();
+                epd_display_frame(plain, plain_len);
+                epd_sleep();
+                rest_config_set_ui_state(UI_CONNECTED);
+                relay_commit_frame();   /* only now is the ETag truthful */
+                painted = true;
+            }
         } else {
             ESP_LOGE(TAG, "relay frame is %u bytes, panel expects %u; "
                           "not painting",
@@ -2830,7 +2874,7 @@ void app_main(void)
      * the expected ink, the driver + panel + LUT are healthy. Enable with
      * -DEPD_SELFTEST in the env's build_flags. */
     ESP_LOGW(TAG, "EPD_SELFTEST: painting colour bars (no networking)");
-    ESP_ERROR_CHECK(epd_port_init());
+    panel_port_or_halt("EPD_SELFTEST");
     epd_init();
     epd_show_color_bars();
     epd_sleep();
@@ -2913,7 +2957,7 @@ void app_main(void)
         PT_FILL(ax, ty, tw, th, 3);
         PT_FILL(bbx, ty, tw, th, 11);
 
-        ESP_ERROR_CHECK(epd_port_init());
+        panel_port_or_halt("EPD_PARTIAL_SELFTEST");
         epd_init();
         int64_t t0 = esp_timer_get_time();
         epd_display(fb);
@@ -3063,7 +3107,7 @@ void app_main(void)
                 else               { fill = ((yy * 2) / EPD_HEIGHT) ? 0xFF : 0x00; }
                 memset(base + (size_t)yy * pitch, fill, pitch);
             }
-            ESP_ERROR_CHECK(epd_port_init());
+            panel_port_or_halt("OVERLAY_SELFTEST");
             epd_init();
             ESP_LOGW(TAG, "OVERLAY_SELFTEST: painting base (GC16 full)...");
             epd_display(base);
@@ -3241,7 +3285,7 @@ void app_main(void)
              * the control rects left blank. Panel scale, so 0xF = white. */
             memset(base, 0xFF, EPD_BUF_BYTES);
 
-            ESP_ERROR_CHECK(epd_port_init());
+            panel_port_or_halt("TOUCH3_SELFTEST");
             epd_init();
             int64_t t0 = esp_timer_get_time();
             for (int i = 0; i < sp->n_prims; i++)
@@ -4621,10 +4665,15 @@ void app_main(void)
         collection_network_painted(album_digest);
     } else
 #endif
-    if (frame != NULL) {
+    if (frame != NULL && !panel_port_ready()) {
+        /* The panel never came up (logged and latched for /status). Nothing
+         * reached the glass, so the ETag is not stored and the next wake
+         * fetches this frame again; this one still goes to sleep as usual. */
+        led_set(false);
+        free(frame);
+    } else if (frame != NULL) {
         ESP_LOGI(TAG, "painting downloaded frame (~30 s)...");
         led_set(false);
-        ESP_ERROR_CHECK(epd_port_init());
         epd_init();
         touch3_compose(frame);   /* draw v3 controls into their blank rects */
         bool paint_failed = false;
