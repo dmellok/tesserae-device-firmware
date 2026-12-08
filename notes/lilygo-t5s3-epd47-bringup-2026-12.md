@@ -66,9 +66,14 @@ phase, as both references do. Bus clock 10 MHz (LilyGo's) to start.
    and supplies come up with no errors, the scrambled sheet is up about 1.5 s
    after start, and the ordered sheet 45 s later shows the 16 bars black to
    white, left to right. No `row DMA never completed`.
-2. To do: production build against a server that knows the kind (or, for a bench
-   test against an older server, `-DTESSERAE_DEVICE_KIND=\"lilygo_t5s3_pro\"`):
-   register, fetch 259200 B, paint, `battery=` with a value, sleep.
+2. Production build (2026-12-08, same unit), built with
+   `-DTESSERAE_DEVICE_KIND=\"lilygo_t5s3_pro\"` because the bench server does
+   not know `lilygo_t5s3_epd47` yet, flashed over the Pro build without erasing
+   NVS: joins Wi-Fi, fetches the 259200-byte frame, paints it in about 1.3 s
+   (`paint done in 1266 ms`), stores the ETag and answers later wakes with 304
+   and no paint. `battery=4220 mV (100%)` on USB: the ADC2 read works with Wi-Fi
+   up. Plugged into a USB host, the board restarts every 10 s instead of deep
+   sleeping, as every build does on USB.
 
 If the greys are uneven, raise the row hold first (`EPD_PAR_PASS_SETTLE_US`,
 `EPD_PAR_LAST_ROW_US`, the bus clock) before retuning the matrix.
