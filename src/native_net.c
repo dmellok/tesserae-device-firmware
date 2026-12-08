@@ -158,6 +158,26 @@ static void note_n(int32_t n, const char *fmt, ...)
  * UTC (tz_offset_seconds), which is the offset the clock on the glass needs.
  * The local hour and minute are an older way to the same number that no
  * server sends today; they are read if the offset is not there. */
+/* What the screen says of itself on the sheet pulled down from its top edge:
+ * names and words, in the value "_sys". */
+static void say_of_itself(void)
+{
+    cJSON *said = cJSON_CreateObject();
+    if (!said) return;
+    char ssid[33] = "", ip[20] = "", signal[16];
+    wifi_creds_get_ssid(ssid, sizeof ssid);
+    if (ssid[0]) cJSON_AddStringToObject(said, "Wi-Fi", ssid);
+    if (wifi_manager_get_sta_ip(ip, sizeof ip)) {
+        cJSON_AddStringToObject(said, "Address", ip);
+        snprintf(signal, sizeof signal, "%d dBm", wifi_manager_get_rssi());
+        cJSON_AddStringToObject(said, "Signal", signal);
+    }
+    cJSON_AddStringToObject(said, "Firmware", FW_VERSION);
+    char *json = cJSON_PrintUnformatted(said);
+    cJSON_Delete(said);
+    if (json) to_ui(NATIVE_MSG_VALUE, strdup("_sys"), json);
+}
+
 static void beat(void)
 {
     native_beat_t b;
@@ -753,6 +773,7 @@ static void net_task(void *arg)
         }
         if (now_ms() >= next_beat_ms) {
             beat();
+            say_of_itself();
             next_beat_ms = now_ms() + BEAT_EVERY_MS;
         }
         bool ok = true;
