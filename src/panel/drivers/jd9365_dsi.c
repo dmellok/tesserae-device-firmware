@@ -1,0 +1,355 @@
+/*
+ * JD9365 colour LCD on MIPI-DSI: the panel of a lit glass (lit_glass.h), as
+ * on the Seeed reTerminal D1001 (an ESP32-P4).
+ *
+ * Four things live here because on this board they come up together:
+ *
+ *   - the PCA9535 on the I2C bus that holds the board's power latch, the
+ *     panel's power and reset, the backlight's power and the touch reset;
+ *   - the panel: the DSI PHY's supply, the bus, the controller's short
+ *     set-up, and the frame the chip then clocks out of PSRAM for as long as
+ *     the board has power;
+ *   - the turn: the panel is made upright, 800 across, and the board lies
+ *     down, so every pixel that comes here goes a quarter turn round;
+ *   - the touch layer, a GSL3670 on a bus of its own, driven with Seeed's
+ *     component, which carries the firmware the chip is given at every start.
+ *
+ * Like the other lit drivers it has two faces: a rectangle of RGB565 and a
+ * backlight to the native UI, and to the rest of the firmware a panel that
+ * takes a whole frame of four bits a pixel, each a place in the palette below.
+ *
+ * It shows nothing without power: sleep() leaves the picture and the light as
+ * they are.
+ */
+#include "app_config.h"
+
+#if defined(PANEL_DRIVER_JD9365_DSI)
+
+#include <stdlib.h>
+#include <string.h>
+#include "driver/gpio.h"
+#include "driver/i2c_master.h"
+#include "driver/ledc.h"
+#include "esp_cache.h"
+#include "esp_check.h"
+#include "esp_heap_caps.h"
+#include "esp_lcd_mipi_dsi.h"
+#include "esp_lcd_panel_io.h"
+#include "esp_lcd_panel_ops.h"
+#include "esp_lcd_touch.h"
+#include "esp_lcd_touch_gsl3670.h"
+#include "esp_ldo_regulator.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "i2c_bus.h"
+#include "jd9365_dsi.h"
+#include "lit_glass.h"
+
+static const char *TAG = "jd9365";
+
+#define PW LCD_PANEL_W   /* the panel as it is made */
+#define PH LCD_PANEL_H
+
+static esp_lcd_panel_handle_t s_panel;
+static uint16_t *s_frame;   /* the frame the chip shows, PW x PH */
+static bool s_port, s_up;
+
+/* ---------- the expander ---------- */
+
+static i2c_master_dev_handle_t s_expander;
+static uint16_t s_pins;
+
+static esp_err_t expander_write(uint8_t reg, uint16_t value)
+{
+    const uint8_t b[3] = {reg, (uint8_t)value, (uint8_t)(value >> 8)};
+    return i2c_master_transmit(s_expander, b, sizeof b, 100);
+}
+
+static esp_err_t expander_set(uint16_t mask, bool on)
+{
+    s_pins = on ? (s_pins | mask) : (s_pins & (uint16_t)~mask);
+    return expander_write(0x02, s_pins);
+}
+
+/* The power latch first, and the rails the glass needs. Levels are written
+ * before the pins are made outputs, so nothing blinks on the way. The pins
+ * this does not name (the modem's, the camera's, the amplifier's) are left
+ * as they wake: inputs. */
+static esp_err_t expander_open(void)
+{
+    i2c_master_bus_handle_t bus = NULL;
+    ESP_RETURN_ON_ERROR(i2c_bus_get(BOARD_I2C_PORT, BOARD_I2C_SDA, BOARD_I2C_SCL, &bus), TAG, "no I2C bus");
+    const i2c_device_config_t dev = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = EXPANDER_ADDR, .scl_speed_hz = 100000};
+    ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(bus, &dev, &s_expander), TAG, "no expander");
+    const uint16_t ours = EXPANDER_POWER_HOLD | EXPANDER_LCD_POWER | EXPANDER_LIGHT_POWER | EXPANDER_LCD_RESET |
+                          EXPANDER_TOUCH_RESET | EXPANDER_CHARGE_OFF;
+    s_pins = ours & (uint16_t)~EXPANDER_CHARGE_OFF;   /* everything high but the charge switch: the battery charges */
+    ESP_RETURN_ON_ERROR(expander_write(0x02, s_pins), TAG, "the expander did not answer");
+    return expander_write(0x06, (uint16_t)~ours);
+}
+
+/* ---------- the backlight ---------- */
+
+static int s_light = -1;
+
+void lit_glass_brightness(int percent)
+{
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    if (!s_port || percent == s_light) return;
+    s_light = percent;
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, (uint32_t)(1023 * percent / 100));
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+}
+
+/* ---------- the panel ---------- */
+
+/* The JD9365's set-up as Seeed sends it: out of sleep, the page of commands
+ * unlocked, two lanes, the picture on. The panel's own defaults do the rest. */
+static const struct { uint8_t cmd, arg; uint16_t wait_ms; } SETUP[] = {
+    {0x11, 0x00, 500}, {0xE0, 0x00, 0}, {0xE1, 0x93, 0}, {0xE2, 0x65, 0},
+    {0xE3, 0xF8, 0},   {0x80, 0x01, 0}, {0xE0, 0x00, 0}, {0x29, 0x00, 50},
+};
+
+static esp_err_t jd9365_port_init(void)
+{
+    if (s_port) return ESP_OK;
+    ESP_RETURN_ON_ERROR(expander_open(), TAG, "expander");
+
+    const ledc_timer_config_t timer = {.speed_mode = LEDC_LOW_SPEED_MODE, .duty_resolution = LEDC_TIMER_10_BIT,
+                                       .timer_num = LEDC_TIMER_0, .freq_hz = 1000, .clk_cfg = LEDC_AUTO_CLK};
+    ESP_RETURN_ON_ERROR(ledc_timer_config(&timer), TAG, "backlight timer");
+    const ledc_channel_config_t channel = {.gpio_num = LCD_PIN_BACKLIGHT, .speed_mode = LEDC_LOW_SPEED_MODE,
+                                           .channel = LEDC_CHANNEL_0, .timer_sel = LEDC_TIMER_0, .duty = 0};
+    ESP_RETURN_ON_ERROR(ledc_channel_config(&channel), TAG, "backlight");
+
+    static esp_ldo_channel_handle_t phy;
+    const esp_ldo_channel_config_t ldo = {.chan_id = LCD_DSI_LDO_CHAN, .voltage_mv = LCD_DSI_LDO_MV};
+    ESP_RETURN_ON_ERROR(esp_ldo_acquire_channel(&ldo, &phy), TAG, "the DSI PHY's supply");
+    esp_lcd_dsi_bus_handle_t bus = NULL;
+    const esp_lcd_dsi_bus_config_t bus_config = {.bus_id = 0, .num_data_lanes = LCD_DSI_LANES,
+                                                 .phy_clk_src = MIPI_DSI_PHY_CLK_SRC_DEFAULT,
+                                                 .lane_bit_rate_mbps = LCD_DSI_LANE_MBPS};
+    ESP_RETURN_ON_ERROR(esp_lcd_new_dsi_bus(&bus_config, &bus), TAG, "the DSI bus");
+    esp_lcd_panel_io_handle_t io = NULL;
+    const esp_lcd_dbi_io_config_t dbi = {.virtual_channel = 0, .lcd_cmd_bits = 8, .lcd_param_bits = 8};
+    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_dbi(bus, &dbi, &io), TAG, "the command channel");
+    const esp_lcd_dpi_panel_config_t dpi = {
+        .virtual_channel = 0,
+        .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,
+        .dpi_clock_freq_mhz = LCD_DPI_MHZ,
+        .pixel_format = LCD_COLOR_PIXEL_FORMAT_RGB565,
+        .num_fbs = 1,
+        .video_timing = {.h_size = PW, .v_size = PH,
+                         .hsync_back_porch = LCD_HSYNC_BACK, .hsync_pulse_width = LCD_HSYNC_PULSE, .hsync_front_porch = LCD_HSYNC_FRONT,
+                         .vsync_back_porch = LCD_VSYNC_BACK, .vsync_pulse_width = LCD_VSYNC_PULSE, .vsync_front_porch = LCD_VSYNC_FRONT},
+        .flags.use_dma2d = true,
+    };
+    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_dpi(bus, &dpi, &s_panel), TAG, "the picture channel");
+
+    /* The panel's reset, on the expander: high 5 ms, low 10, high 120. */
+    expander_set(EXPANDER_LCD_RESET, true);
+    vTaskDelay(pdMS_TO_TICKS(5));
+    expander_set(EXPANDER_LCD_RESET, false);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    expander_set(EXPANDER_LCD_RESET, true);
+    vTaskDelay(pdMS_TO_TICKS(120));
+    for (size_t i = 0; i < sizeof SETUP / sizeof SETUP[0]; i++) {
+        ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, SETUP[i].cmd, &SETUP[i].arg, 1), TAG, "set-up command");
+        if (SETUP[i].wait_ms) vTaskDelay(pdMS_TO_TICKS(SETUP[i].wait_ms));
+    }
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_init(s_panel), TAG, "the picture did not start");
+    void *frame = NULL;
+    ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_get_frame_buffer(s_panel, 1, &frame), TAG, "no frame");
+    s_frame = frame;
+    s_port = true;
+    return ESP_OK;
+}
+
+/* The chip clocks the frame out of PSRAM past its cache: what was written
+ * has to be put through before it is seen. Whole rows of the panel. */
+static void shown(int row_from, int row_to)
+{
+    esp_cache_msync(s_frame + (size_t)row_from * PW, (size_t)(row_to - row_from + 1) * PW * 2,
+                    ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+}
+
+/* Rows of the page into the frame, a quarter turn round: the page's x, y is
+ * the panel's column y in row PH - 1 - x. Written a panel row at a time, so
+ * what is written lies together; what is read is a column of the page. */
+static void turn(int x, int y, int w, int rows, const uint16_t *px, int stride)
+{
+    if (!s_up || x < 0 || y < 0 || w < 1 || rows < 1 || x + w > EPD_WIDTH || y + rows > EPD_HEIGHT) return;
+    for (int i = w - 1; i >= 0; i--) {
+        uint16_t *to = s_frame + (size_t)(PH - 1 - (x + i)) * PW + y;
+        const uint16_t *from = px + i;
+        for (int r = 0; r < rows; r++, from += stride) to[r] = *from;
+    }
+    shown(PH - x - w, PH - 1 - x);
+}
+
+void lit_glass_blit(int x1, int y1, int x2, int y2, const uint8_t *px)
+{
+    turn(x1, y1, x2 - x1 + 1, y2 - y1 + 1, (const uint16_t *)(uintptr_t)px, x2 - x1 + 1);
+}
+
+void lit_glass_rows(int x, int y, int w, int rows, const uint16_t *px, int stride)
+{
+    turn(x, y, w, rows, px, stride);
+}
+
+/* The controller set up, the lines running a black frame, the backlight
+ * still dark. */
+static void jd9365_init(void)
+{
+    if (s_up || !s_port) return;
+    memset(s_frame, 0, (size_t)PW * PH * 2);
+    s_up = true;
+    shown(0, PH - 1);
+}
+
+/* ---------- touch: a GSL3670 on its own bus ---------- */
+
+static esp_lcd_touch_handle_t s_touch;
+static bool s_touch_asked;
+
+static esp_err_t touch_reset(void *ctx, bool asserted)
+{
+    (void)ctx;
+    return expander_set(EXPANDER_TOUCH_RESET, !asserted);
+}
+
+/* Found once, on the first reading, which is on the touch task: the chip is
+ * given its firmware here, and that takes about a second. */
+static void touch_find(void)
+{
+    s_touch_asked = true;
+    i2c_master_bus_handle_t bus = NULL;
+    if (i2c_bus_get(TOUCH_I2C_PORT, TOUCH_I2C_SDA, TOUCH_I2C_SCL, &bus) != ESP_OK) return;
+    esp_lcd_panel_io_handle_t io = NULL;
+    esp_lcd_panel_io_i2c_config_t io_config = ESP_LCD_TOUCH_IO_I2C_GSL3670_CONFIG();
+    io_config.scl_speed_hz = 400000;
+    if (esp_lcd_new_panel_io_i2c(bus, &io_config, &io) != ESP_OK) return;
+    static gsl3670_io_config_t reset = {.set_reset = touch_reset};
+    /* The driver's own turns are Seeed's for this glass: its answers are
+     * then the panel's pixels, seen under a finger on the sample. */
+    const esp_lcd_touch_config_t config = {.x_max = PW, .y_max = PH, .rst_gpio_num = GPIO_NUM_NC, .int_gpio_num = GPIO_NUM_NC,
+                                           .flags = {.swap_xy = 0, .mirror_x = 1, .mirror_y = 1}, .driver_data = &reset};
+    const int64_t t0 = esp_timer_get_time();
+    const esp_err_t err = esp_lcd_touch_new_i2c_gsl3670(io, &config, &s_touch);
+    if (err != ESP_OK) { s_touch = NULL; ESP_LOGW(TAG, "no touch layer: %s", esp_err_to_name(err)); return; }
+    ESP_LOGI(TAG, "touch: GSL3670, ready in %lld ms", (esp_timer_get_time() - t0) / 1000);
+}
+
+bool lit_glass_touch(int *x, int *y)
+{
+    if (!s_port) return false;
+    if (!s_touch_asked) touch_find();
+    if (!s_touch) return false;
+    esp_lcd_touch_read_data(s_touch);
+    uint16_t px[1], py[1], strength[1];
+    uint8_t count = 0;
+    if (!esp_lcd_touch_get_coordinates(s_touch, px, py, strength, &count, 1) || !count) return false;
+    if (px[0] >= PW || py[0] >= PH) return false;
+    *x = PH - 1 - py[0];
+    *y = px[0];
+    return true;
+}
+
+bool lit_glass_init(void)
+{
+    if (jd9365_port_init() != ESP_OK) return false;
+    jd9365_init();
+    return s_up;
+}
+
+/* ---------- the frame path's face ---------- */
+
+#define BAND_ROWS 20   /* a whole frame goes in this many rows of the page at a time */
+
+/* A whole frame, each row's colour from `row`, a band at a time. */
+typedef void (*row_fn_t)(int y, uint16_t *out, const void *ctx);
+
+static void paint(row_fn_t row, const void *ctx)
+{
+    jd9365_init();
+    if (!s_up) return;
+    uint16_t *band = heap_caps_malloc((size_t)EPD_WIDTH * BAND_ROWS * 2, MALLOC_CAP_DEFAULT);
+    if (!band) { ESP_LOGE(TAG, "no memory for a band of the picture"); return; }
+    for (int y = 0; y < EPD_HEIGHT; y += BAND_ROWS) {
+        int rows = EPD_HEIGHT - y < BAND_ROWS ? EPD_HEIGHT - y : BAND_ROWS;
+        for (int r = 0; r < rows; r++) row(y + r, band + (size_t)r * EPD_WIDTH, ctx);
+        turn(0, y, EPD_WIDTH, rows, band, EPD_WIDTH);
+    }
+    free(band);
+    lit_glass_brightness(100);
+}
+
+/* What a frame's four bits name, as RGB565: ink #1C1B19, paper #FFFDF8 and
+ * red #D0493C are the mark's colours. The same table as the other lit
+ * drivers'. */
+static const uint16_t PALETTE[16] = {
+    0x18C3, 0xFFFF, 0xD247, 0x07E0, 0x001F, 0xFFE0, 0xF81F, 0x07FF,
+    0x8410, 0xC618, 0x4208, 0xFC00, 0x0400, 0x0010, 0x8000, 0x0000,
+};
+
+static void row_frame(int y, uint16_t *out, const void *ctx)
+{
+    const uint8_t *src = (const uint8_t *)ctx + (size_t)y * (EPD_WIDTH / 2);
+    for (int x = 0; x < EPD_WIDTH; x++) *out++ = PALETTE[(x & 1) ? src[x >> 1] & 0x0F : src[x >> 1] >> 4];
+}
+static void row_fill(int y, uint16_t *out, const void *ctx)
+{
+    (void)y;
+    const uint16_t c = *(const uint16_t *)ctx;
+    for (int x = 0; x < EPD_WIDTH; x++) *out++ = c;
+}
+static void row_bars(int y, uint16_t *out, const void *ctx)
+{
+    (void)y; (void)ctx;
+    static const uint16_t bars[] = {0xF800, 0x07E0, 0x001F, 0xFFE0, 0xF81F, 0x07FF, 0xFFFF, 0x0000};
+    for (int x = 0; x < EPD_WIDTH; x++) *out++ = bars[x * 8 / EPD_WIDTH];
+}
+static void row_sweep(int y, uint16_t *out, const void *ctx)
+{
+    (void)ctx;
+    for (int x = 0; x < EPD_WIDTH; x++) {
+        int level = x * 32 / EPD_WIDTH, band = y * 4 / EPD_HEIGHT;
+        *out++ = band == 0 ? (uint16_t)(level << 11) : band == 1 ? (uint16_t)(level << 6) : band == 2 ? (uint16_t)level
+                            : (uint16_t)((level << 11) | (level << 6) | level);
+    }
+}
+
+static void jd9365_display(const uint8_t *image) { paint(row_frame, image); }
+static void jd9365_clear(uint8_t color)
+{
+    const uint16_t c = PALETTE[color & 0x0F];
+    paint(row_fill, &c);
+}
+static void jd9365_show_color_bars(void) { paint(row_bars, NULL); }
+static void jd9365_show_palette_sweep(void) { paint(row_sweep, NULL); }
+static void jd9365_sleep(void) {}
+
+const epd_driver_t jd9365_dsi_driver = {
+    .info = {
+        .name      = "LCD JD9365 (1280x800, colour; frames in a 16-colour palette)",
+        .width     = EPD_WIDTH,
+        .height    = EPD_HEIGHT,
+        .bpp       = 4,
+        .buf_bytes = EPD_BUF_BYTES,
+        .grayscale = false,
+    },
+    .port_init          = jd9365_port_init,
+    .init               = jd9365_init,
+    .clear              = jd9365_clear,
+    .display            = jd9365_display,
+    .display_gray       = NULL,
+    .show_color_bars    = jd9365_show_color_bars,
+    .show_palette_sweep = jd9365_show_palette_sweep,
+    .sleep              = jd9365_sleep,
+    .display_partial    = NULL,
+};
+
+#endif /* PANEL_DRIVER_JD9365_DSI */

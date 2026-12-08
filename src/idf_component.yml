@@ -8,3 +8,27 @@ dependencies:
   # allows use on Espressif products only; the owner chose it on 7 Dec 2026.
   # See NOTICE-esp_new_jpeg.md.
   espressif/esp_new_jpeg: "^1.0.2"
+  # The ESP32-P4 has no radio: Wi-Fi is an ESP32-C6 beside it, driven with
+  # ESP-Hosted (the Seeed reTerminal D1001). Held at the version the C6's own
+  # firmware is: Seeed's network_adapter 2.12.3 for that board.
+  espressif/esp_hosted:
+    version: "==2.12.3"
+    rules:
+      - if: "target == esp32p4"
+  espressif/esp_wifi_remote:
+    version: "1.*"
+    rules:
+      - if: "target == esp32p4"
+  # The reTerminal D1001's touch layer, a GSL3670, which is given its firmware
+  # at every start. Seeed's driver carries that firmware and Silead's
+  # point-tracking code, under GPL-2.0-or-later: built in for that board only,
+  # and fetched, not copied here. The owner said to build it in on 8 Dec 2026.
+  espressif/esp_lcd_touch:
+    version: "^1.1.0"
+    rules:
+      - if: "target == esp32p4"
+  esp_lcd_touch_gsl3670:
+    git: https://github.com/Seeed-Studio/esp_lcd_touch_gsl3670.git
+    version: 1f526c0c10822022ba86bc3ac984348e933c33d5
+    rules:
+      - if: "target == esp32p4"

@@ -1,0 +1,30 @@
+# The Seeed reTerminal D1001: an ESP32-P4 with an ESP32-C6 beside it for
+# Wi-Fi. Read after sdkconfig.defaults, whose ESP32-S3 lines (octal PSRAM at
+# 80 MHz, 240 MHz) mean nothing to this chip and are passed over.
+
+# The sample is revision 1.3 silicon. A later board with revision 3 needs
+# this off, and is a different build.
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
+
+# 32 MB of PSRAM in the package, at its full speed.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_SPEED_200M=y
+CONFIG_SPIRAM_USE_MALLOC=y
+
+# The renderer builds a page on the main task.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=24576
+
+# Wi-Fi is the ESP32-C6, on SDIO slot 1, through ESP-Hosted.
+CONFIG_SLAVE_IDF_TARGET_ESP32C6=y
+CONFIG_ESP_HOSTED_SDIO_GPIO_RESET_SLAVE=13
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_CLK_SLOT_1=11
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_CMD_SLOT_1=6
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D0_SLOT_1=7
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D1_4BIT_BUS_SLOT_1=8
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D2_4BIT_BUS_SLOT_1=9
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D3_4BIT_BUS_SLOT_1=10
+
+# The main task, which is the renderer, has the second core to itself; the
+# first has the link to the Wi-Fi chip and the connection (native_net.c pins
+# its task there on a board that writes a camera's rows itself).
+CONFIG_ESP_MAIN_TASK_AFFINITY_CPU1=y

@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "soc/soc_caps.h"
 #include "esp_mac.h"
 #include "nvs.h"
 
@@ -304,6 +305,19 @@ esp_err_t rest_config_save(void)
     return err;
 }
 
+/* The address a device is known by: its Wi-Fi station's, which every board
+ * with a radio has burnt in. A chip with no radio of its own (the ESP32-P4,
+ * whose Wi-Fi is another chip beside it) has none, and is known by its base
+ * address: as fixed, and there before the other chip has been spoken to. */
+static void own_mac(uint8_t mac[6])
+{
+#if SOC_WIFI_SUPPORTED
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+#else
+    esp_read_mac(mac, ESP_MAC_BASE);
+#endif
+}
+
 const char *rest_config_device_id(void)
 {
     if (s_cfg.device_id[0]) return s_cfg.device_id;
@@ -313,7 +327,7 @@ const char *rest_config_device_id(void)
          * id must not change across wakes) and unique enough to distinguish
          * units; the full MAC is still sent separately for the server match. */
         uint8_t mac[6] = {0};
-        esp_read_mac(mac, ESP_MAC_WIFI_STA);
+        own_mac(mac);
         snprintf(s_devid, sizeof s_devid, "%s_%02x%02x%02x",
                  TESSERAE_DEVICE_MODEL, mac[3], mac[4], mac[5]);
     }
@@ -323,7 +337,7 @@ const char *rest_config_device_id(void)
 void rest_config_mac(char *out, size_t cap)
 {
     uint8_t mac[6] = {0};
-    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    own_mac(mac);
     snprintf(out, cap, "%02x:%02x:%02x:%02x:%02x:%02x",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }

@@ -156,11 +156,12 @@ jobs:
           - waveshare-rlcd-42
           # A lit colour glass that draws its own screen: it carries the renderer too.
           - waveshare-esp32s3-touch-lcd-4
+          - seeed-reterminal-d1001
     steps:
       - uses: actions/checkout@v4
         with:
           # The renderer and its LVGL, for the two envs that build them.
-          submodules: ${{ (matrix.env == 'seeed-reterminal-sticky' || matrix.env == 'seeed-reterminal-e1003' || matrix.env == 'waveshare-esp32s3-touch-lcd-4') && 'recursive' || 'false' }}
+          submodules: ${{ (matrix.env == 'seeed-reterminal-sticky' || matrix.env == 'seeed-reterminal-e1003' || matrix.env == 'waveshare-esp32s3-touch-lcd-4' || matrix.env == 'seeed-reterminal-d1001') && 'recursive' || 'false' }}
 
       - uses: actions/setup-python@v5
         with:
