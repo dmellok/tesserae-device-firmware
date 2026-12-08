@@ -23,6 +23,12 @@
 #else
 #define NATIVE_JPEG 0
 #endif
+#include "soc/soc_caps.h"
+#if NATIVE_JPEG && SOC_PPA_SUPPORTED && SOC_JPEG_DECODE_SUPPORTED
+#define NATIVE_FIT 1
+#else
+#define NATIVE_FIT 0
+#endif
 #include "native_run.h"
 #include "net_rest.h"
 #include "native_store.h"
@@ -430,8 +436,10 @@ static void fetch_image(const image_ask_t *ask)
 {
     char what[176];
     const bool ask_jpeg = NATIVE_JPEG && ask->inks == 0;
-    snprintf(what, sizeof what, "image/%s?w=%d&h=%d&inks=%d%s", ask->key, ask->w, ask->h, ask->inks,
-             ask_jpeg ? "&fmt=jpeg" : "");
+    /* "fit=1": this chip scales a picture up to its place itself (the
+     * ESP32-P4's pixel accelerator), so a smaller one may be sent. */
+    snprintf(what, sizeof what, "image/%s?w=%d&h=%d&inks=%d%s%s", ask->key, ask->w, ask->h, ask->inks,
+             ask_jpeg ? "&fmt=jpeg" : "", ask_jpeg && NATIVE_FIT ? "&fit=1" : "");
     const size_t want = (size_t)ask->w * ask->h * (ask->inks == 0 ? 2 : 1);
     uint8_t *body = NULL, *px = NULL;
     size_t len = 0;
