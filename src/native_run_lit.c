@@ -64,6 +64,9 @@ static tn_t *s_tn;
 static int64_t s_ask_after_ms, s_asked_ms;
 static struct { char key[40]; int w, h; bool waiting; } s_held_ask;
 static bool s_scene_stands;   /* a scene of the server's is on the glass */
+#if CONFIG_SPIRAM
+static int64_t s_dark_since_ms;   /* the light was put out for a write, and the renderer has not yet set it */
+#endif
 static int32_t s_clock_offset_s;
 
 static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
@@ -817,6 +820,9 @@ static void on_brightness(int percent, void *ctx)
     (void)ctx;
     ESP_LOGD(TAG, "light: %d%%", percent);   /* every step of a fade comes through here */
     if (s_boot) return;   /* the start-up screen is at full light; the page's own comes after */
+#if CONFIG_SPIRAM
+    s_dark_since_ms = 0;
+#endif
     lit_glass_brightness(percent);
 }
 
@@ -848,6 +854,54 @@ static void lighten(char *scene_json)
     (void)scene_json;
 #endif
 }
+
+#if CONFIG_SPIRAM
+/* A new scene is kept in flash here, not by the connection. While flash is
+ * written the chip cannot read its external memory, and a panel that is fed
+ * its picture from there, sixty times a second, shows it torn or wrapped
+ * round for as long as the write takes: over a second for a large scene. So
+ * when the scene is another of the screen's panels, which the renderer brings
+ * up from dark in any case, the light goes out first and the write is done in
+ * the dark. A change to the panel that is up is written as it was. */
+static char s_panel_up[24];
+
+static void panel_of(const char *scene_json, char *out, size_t cap)
+{
+    out[0] = 0;
+    const char *at = strstr(scene_json, "\"_panel\"");
+    if (!at) return;
+    at = strchr(at + 8, ':');
+    if (!at) return;
+    at++;
+    while (*at == ' ') at++;
+    if (*at != '"') return;
+    at++;
+    size_t n = 0;
+    while (at[n] && at[n] != '"' && n + 1 < cap) { out[n] = at[n]; n++; }
+    out[n] = 0;
+}
+
+static void keep_scene(const char *scene_json)
+{
+    char panel[sizeof s_panel_up];
+    panel_of(scene_json, panel, sizeof panel);
+    const bool another = s_scene_stands && s_panel_up[0] && panel[0] && strcmp(panel, s_panel_up) != 0;
+    if (another && !s_boot) { lit_glass_brightness(0); s_dark_since_ms = now_ms(); }
+    const int64_t t0 = now_ms();
+    native_store_save(scene_json, strlen(scene_json));
+    ESP_LOGI(TAG, "scene kept in flash in %lld ms%s", now_ms() - t0, another ? ", in the dark" : "");
+    snprintf(s_panel_up, sizeof s_panel_up, "%s", panel);
+}
+
+/* The renderer brings the light back as the new panel comes up. Should it
+ * not, the glass is not left dark. */
+static void light_back(void)
+{
+    if (!s_dark_since_ms || now_ms() - s_dark_since_ms < 3000) return;
+    s_dark_since_ms = 0;
+    if (s_tn) lit_glass_brightness(tn_brightness(s_tn));
+}
+#endif
 
 /* What the connection brought, taken on this task: the renderer is called
  * from here alone. */
@@ -898,6 +952,9 @@ static void take_messages(QueueHandle_t queue)
                 vTaskDelay(pdMS_TO_TICKS(100));
                 esp_restart();
             }
+#endif
+#if CONFIG_SPIRAM
+            keep_scene(msg.a);
 #endif
             lighten(msg.a);
             take_turn(msg.a);
@@ -1000,6 +1057,10 @@ void native_run(int woke_key)
     if (kept) lighten(kept);
     take_turn(kept);
     boot_fit();
+#if CONFIG_SPIRAM
+    if (kept) panel_of(kept, s_panel_up, sizeof s_panel_up);
+    native_net_scene_kept_by_ui(true);
+#endif
     bool loaded = kept && tn_load(s_tn, kept, err, sizeof err);
     if (kept && !loaded) ESP_LOGW(TAG, "the kept scene was refused: %s", err);
     free(kept);
@@ -1043,6 +1104,9 @@ void native_run(int woke_key)
         const bool has = s_tn && tn_glass_rect(s_tn, cam);
         if (has != as_it_came) native_net_jpeg_as_it_came(as_it_came = has);
         ask_held();
+#endif
+#if CONFIG_SPIRAM
+        light_back();
 #endif
         boot_tick();
         static int64_t cost_said_ms;

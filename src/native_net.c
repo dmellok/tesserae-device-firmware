@@ -140,6 +140,9 @@ void native_net_notes(bool on) { atomic_store(&s_notes, on); }
 static atomic_bool s_jpeg_as_it_came;
 void native_net_jpeg_as_it_came(bool on) { atomic_store(&s_jpeg_as_it_came, on); }
 
+static atomic_bool s_kept_by_ui;
+void native_net_scene_kept_by_ui(bool on) { atomic_store(&s_kept_by_ui, on); }
+
 static void note_n(int32_t n, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void note_n(int32_t n, const char *fmt, ...)
 {
@@ -243,7 +246,7 @@ static bool fetch_scene(void)
             ESP_LOGI(TAG, "scene: %u bytes, new", (unsigned)len);
             note("scene: new, %u bytes", (unsigned)len);
             s_scene_crc = crc;
-            native_store_save(body, len);
+            if (!atomic_load(&s_kept_by_ui)) native_store_save(body, len);
             to_ui(NATIVE_MSG_SCENE, body, NULL);
         }
     } else {
