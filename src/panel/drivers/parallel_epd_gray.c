@@ -41,6 +41,19 @@
  * with interrupts on and no yield: FreeRTOS tick preemption inside a pass is
  * survivable here (a row is driven a fraction longer, not wrongly), and the
  * whole update is far shorter than a tick-free critical section should be.
+ *
+ * CONTROL LINES BEHIND A 74HCT4094 (EPD_PAR_CTRL_HCT4094)
+ *
+ * The LilyGo T5 4.7" S3 (EPD47 family, PCB "Screen-4.7-S3 V2.x") has no GPIO
+ * for LE, SPV, OE or MODE, and no PMIC: those four lines and the three panel
+ * supply controls (power disable, -V and +V enables) are the outputs of a
+ * 74HCT4094 shift register on three GPIOs (data, clock, strobe). Every change
+ * to one of them is an 8-bit push. CKV stays a GPIO and the data bus, CL and
+ * STH stay on the i80 peripheral, STH as its D/C line (EPD_PAR_STH_ON_DC).
+ * The register's bit order, the power sequence and the frame start/end are
+ * LilyGo's own (LilyGo-EPD47, branch esp32s3, src/ed047tc1.c) as refined in
+ * Tactility's port of this board (TactilityProject/Tactility#668), both from
+ * epdiy (LGPL-3.0-or-later). Sequences are ported, not code copied.
  */
 #include "app_config.h"          /* board.h -> PANEL_DRIVER_* selection */
 
@@ -68,6 +81,13 @@ extern char font8x8_basic[128][8];
 #ifdef EPD_PAR_POWER_TPS65185
 #include "i2c_bus.h"
 #include "io_expander.h"
+#endif
+#if defined(EPD_PAR_CTRL_HCT4094) && defined(EPD_PAR_POWER_TPS65185)
+#error "EPD_PAR_CTRL_HCT4094 and EPD_PAR_POWER_TPS65185 are two different boards"
+#endif
+#ifdef EPD_PAR_CTRL_HCT4094
+#include "hal/gpio_ll.h"
+#include "soc/gpio_struct.h"
 #endif
 
 #ifdef EPD_PWR_M5PM1_PIN
@@ -225,6 +245,57 @@ static bool IRAM_ATTR on_tx_done(esp_lcd_panel_io_handle_t io,
 /* Gate-driver (row) control                                          */
 /* ------------------------------------------------------------------ */
 
+#ifdef EPD_PAR_CTRL_HCT4094
+/* Shadow of the 74HCT4094's outputs. Pushed MSB-first in LilyGo's order, so
+ * the first bit shifted in (OE) lands on the last output. */
+static struct {
+    bool oe, mode, stv, neg, pos, pwr_off, le;
+} s_cfg;
+
+static inline void IRAM_ATTR cfg_pin(int pin, bool level)
+{
+    gpio_ll_set_level(&GPIO, (gpio_num_t)pin, level ? 1 : 0);
+}
+
+static inline void IRAM_ATTR cfg_bit(bool bit)
+{
+    cfg_pin(EPD_PIN_CFG_CLK, 0);
+    cfg_pin(EPD_PIN_CFG_DATA, bit);
+    cfg_pin(EPD_PIN_CFG_CLK, 1);
+}
+
+static void IRAM_ATTR cfg_push(void)
+{
+    cfg_pin(EPD_PIN_CFG_STR, 0);
+    cfg_bit(s_cfg.oe);
+    cfg_bit(s_cfg.mode);
+    cfg_bit(true);              /* scan direction: always forward */
+    cfg_bit(s_cfg.stv);
+    cfg_bit(s_cfg.neg);
+    cfg_bit(s_cfg.pos);
+    cfg_bit(s_cfg.pwr_off);
+    cfg_bit(s_cfg.le);
+    cfg_pin(EPD_PIN_CFG_STR, 1);
+}
+
+#define SPV_SET(level)  do { s_cfg.stv = (level); cfg_push(); } while (0)
+#define LE_PULSE()      do { s_cfg.le = true; cfg_push();                  \
+                             s_cfg.le = false; cfg_push(); } while (0)
+
+/* One CKV pulse: high for high_us, then low for low_us. */
+static void ckv_pulse(uint32_t high_us, uint32_t low_us)
+{
+    gpio_set_level(EPD_PIN_CKV, 1);
+    esp_rom_delay_us(high_us);
+    gpio_set_level(EPD_PIN_CKV, 0);
+    esp_rom_delay_us(low_us);
+}
+#else
+#define SPV_SET(level)  gpio_set_level(EPD_PIN_SPV, (level))
+#define LE_PULSE()      do { gpio_set_level(EPD_PIN_LE, 1);                \
+                             gpio_set_level(EPD_PIN_LE, 0); } while (0)
+#endif
+
 /* Seed the gate driver so the next latched row is row 0. The pulse widths are
  * FastEPD's PaperS3RowControl verbatim; they are panel timing, not style. The
  * epdiy v7 board (EPD_PAR_ROW_START_V7) takes FastEPD's EPDiyV7RowControl
@@ -234,6 +305,29 @@ static bool IRAM_ATTR on_tx_done(esp_lcd_panel_io_handle_t io,
 #else
 #define ROW_START_TAIL_US 18
 #endif
+#ifdef EPD_PAR_CTRL_HCT4094
+/* The 4094 board's frame start (LilyGo's epd_start_frame, with Tactility's
+ * long first pulse): MODE up, SPV dropped and raised again while CKV is high,
+ * a few pulses to walk the token past the dummy rows, then OE. Leaves CKV
+ * high, as the GPIO version does, for write_row()'s first burst. */
+static void row_start(void)
+{
+    s_cfg.mode = true;
+    cfg_push();
+    ckv_pulse(1, 1);
+    SPV_SET(0);
+    gpio_set_level(EPD_PIN_CKV, 1);
+    esp_rom_delay_us(10);
+    SPV_SET(1);
+    esp_rom_delay_us(990);
+    gpio_set_level(EPD_PIN_CKV, 0);
+    esp_rom_delay_us(100);
+    for (int i = 0; i < 4; i++) ckv_pulse(1, 1);
+    s_cfg.oe = true;
+    cfg_push();
+    gpio_set_level(EPD_PIN_CKV, 1);
+}
+#else
 static void row_start(void)
 {
     gpio_set_level(EPD_PIN_CKV, 1);
@@ -254,14 +348,14 @@ static void row_start(void)
     gpio_set_level(EPD_PIN_CKV, 0);
     gpio_set_level(EPD_PIN_CKV, 1);
 }
+#endif
 
 /* Latch the row just shifted out (LE) and step the gate driver one row (CKV).
  * CKV goes back high in write_row(), just before the next burst. */
 static void row_step(void)
 {
     gpio_set_level(EPD_PIN_CKV, 0);
-    gpio_set_level(EPD_PIN_LE, 1);
-    gpio_set_level(EPD_PIN_LE, 0);
+    LE_PULSE();
 }
 
 /* Shift one prepared line buffer into the source driver. `step` is false only
@@ -296,16 +390,48 @@ static void write_row(const uint8_t *line, bool step)
     if (step) row_step();
     gpio_set_level(EPD_PIN_CKV, 1);
     s_dma_done = false;
+#ifdef EPD_PAR_STH_ON_DC
+    /* Command 0 is the STH-high lead-in before the row (see par_port_init). */
+    esp_err_t err = esp_lcd_panel_io_tx_color(s_io, 0, line, TX_BYTES);
+#else
     esp_err_t err = esp_lcd_panel_io_tx_color(s_io, -1, line, TX_BYTES);
+#endif
     if (err != ESP_OK) {
         s_dma_done = true;
         ESP_LOGE(TAG, "row tx: %s", esp_err_to_name(err));
     }
 }
 
+#ifdef EPD_PAR_CTRL_HCT4094
+/* How long CKV holds the final row, the one no following burst covers. A row
+ * burst at 10 MHz is ~26 us; this matches it. */
+#ifndef EPD_PAR_LAST_ROW_US
+#define EPD_PAR_LAST_ROW_US 30
+#endif
+#endif
+
 static void pass_end(void)
 {
     wait_dma();
+#ifdef EPD_PAR_CTRL_HCT4094
+    /* Latch and drive the last row too (both reference drivers do; the GPIO
+     * path leaves it, see the note above write_row), then LilyGo/Tactility's
+     * frame end: SPV down, a few pulses, MODE and OE down. */
+    row_step();
+    gpio_set_level(EPD_PIN_CKV, 1);
+    esp_rom_delay_us(EPD_PAR_LAST_ROW_US);
+    gpio_set_level(EPD_PIN_CKV, 0);
+    SPV_SET(0);
+    for (int i = 0; i < 5; i++) ckv_pulse(1, 1);
+    s_cfg.mode = false;
+    cfg_push();
+    gpio_set_level(EPD_PIN_CKV, 1);
+    esp_rom_delay_us(10);
+    gpio_set_level(EPD_PIN_CKV, 0);
+    s_cfg.oe = false;
+    cfg_push();
+    for (int i = 0; i < 3; i++) ckv_pulse(1, 1);
+#endif
     esp_rom_delay_us(EPD_PAR_PASS_SETTLE_US);
 }
 
@@ -418,6 +544,37 @@ static void power(bool on)
     }
     s_powered = on;
 }
+#elif defined(EPD_PAR_CTRL_HCT4094)
+/* Panel supplies on the 4094: LilyGo's epd_poweron / epd_poweroff. */
+static void power(bool on)
+{
+    if (on == s_powered) return;
+    if (on) {
+        s_cfg.pwr_off = false;
+        cfg_push();
+        esp_rom_delay_us(100);
+        s_cfg.neg = true;                    /* -V first */
+        cfg_push();
+        esp_rom_delay_us(500);
+        s_cfg.pos = true;
+        cfg_push();
+        esp_rom_delay_us(100);
+        SPV_SET(1);
+    } else {
+        s_cfg.pos = false;                   /* +V first on the way down */
+        cfg_push();
+        esp_rom_delay_us(10);
+        s_cfg.neg = false;
+        cfg_push();
+        esp_rom_delay_us(100);
+        s_cfg.stv = false;
+        s_cfg.oe = false;
+        s_cfg.mode = false;
+        s_cfg.pwr_off = true;
+        cfg_push();
+    }
+    s_powered = on;
+}
 #else
 static void power(bool on)
 {
@@ -443,7 +600,7 @@ static void power(bool on)
     }
     s_powered = on;
 }
-#endif /* EPD_PAR_POWER_TPS65185 */
+#endif /* EPD_PAR_POWER_TPS65185 / EPD_PAR_CTRL_HCT4094 */
 
 /* ------------------------------------------------------------------ */
 /* Passes                                                             */
@@ -706,6 +863,10 @@ static esp_err_t par_port_init(void)
      * peripheral from esp_lcd_new_panel_io_i80() on. */
     const gpio_config_t io = {
         .pin_bit_mask =
+#if defined(EPD_PAR_CTRL_HCT4094)
+                        (1ULL << EPD_PIN_CFG_DATA) | (1ULL << EPD_PIN_CFG_CLK) |
+                        (1ULL << EPD_PIN_CFG_STR) | (1ULL << EPD_PIN_CKV),
+#else
 #ifndef EPD_PAR_POWER_TPS65185
 #ifdef EPD_PWR_M5PM1_PIN
                         (1ULL << EPD_PIN_BST_EN) |
@@ -715,6 +876,7 @@ static esp_err_t par_port_init(void)
 #endif
                         (1ULL << EPD_PIN_SPV) | (1ULL << EPD_PIN_CKV) |
                         (1ULL << EPD_PIN_LE),
+#endif
         .mode = GPIO_MODE_OUTPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
@@ -727,13 +889,21 @@ static esp_err_t par_port_init(void)
         ESP_LOGE(TAG, "panel power I/O: %s", esp_err_to_name(perr));
         return perr;
     }
+#elif defined(EPD_PAR_CTRL_HCT4094)
+    /* Supplies off, everything low except SPV (LilyGo's idle state). */
+    s_cfg.oe = s_cfg.mode = s_cfg.neg = s_cfg.pos = s_cfg.le = false;
+    s_cfg.stv = true;
+    s_cfg.pwr_off = true;
+    cfg_push();
 #else
     PWR_SET(0);
     gpio_set_level(EPD_PIN_BST_EN, 0);
 #endif
+#ifndef EPD_PAR_CTRL_HCT4094
     gpio_set_level(EPD_PIN_SPV, 0);
-    gpio_set_level(EPD_PIN_CKV, 0);
     gpio_set_level(EPD_PIN_LE, 0);
+#endif
+    gpio_set_level(EPD_PIN_CKV, 0);
     s_powered = false;
 
     s_line[0] = heap_caps_aligned_alloc(64, TX_BYTES, MALLOC_CAP_DMA);
@@ -768,7 +938,11 @@ static esp_err_t par_port_init(void)
     /* The i80 driver insists on a D/C pin it will never need here, so the
      * board donates an unused GPIO to absorb it (FastEPD does the same). */
     const esp_lcd_i80_bus_config_t bus_cfg = {
+#ifdef EPD_PAR_STH_ON_DC
+        .dc_gpio_num = EPD_PIN_SPH,
+#else
         .dc_gpio_num = EPD_PIN_DC_DUMMY,
+#endif
         .wr_gpio_num = EPD_PIN_CL,
         .clk_src = LCD_CLK_SRC_PLL160M,
         .data_gpio_nums = EPD_PAR_DATA_PINS,
@@ -778,6 +952,20 @@ static esp_err_t par_port_init(void)
     };
     ESP_ERROR_CHECK(esp_lcd_new_i80_bus(&bus_cfg, &s_bus));
 
+#ifdef EPD_PAR_STH_ON_DC
+    /* STH on the D/C line, as LilyGo and Tactility drive this board: low when
+     * idle, high through a 10-clock command phase, low again for the row. */
+    const esp_lcd_panel_io_i80_config_t io_cfg = {
+        .cs_gpio_num = -1,
+        .pclk_hz = EPD_PAR_PCLK_HZ,
+        .trans_queue_depth = 4,
+        .on_color_trans_done = on_tx_done,
+        .lcd_cmd_bits = 10,
+        .lcd_param_bits = 0,
+        .dc_levels = { .dc_idle_level = 0, .dc_cmd_level = 1,
+                       .dc_dummy_level = 0, .dc_data_level = 0 },
+    };
+#else
     const esp_lcd_panel_io_i80_config_t io_cfg = {
         .cs_gpio_num = EPD_PIN_SPH,      /* SPH is the row's start/enable */
         .pclk_hz = EPD_PAR_PCLK_HZ,
@@ -788,6 +976,7 @@ static esp_err_t par_port_init(void)
         .dc_levels = { .dc_idle_level = 0, .dc_cmd_level = 0,
                        .dc_dummy_level = 0, .dc_data_level = 1 },
     };
+#endif
     ESP_ERROR_CHECK(esp_lcd_new_panel_io_i80(s_bus, &io_cfg, &s_io));
 
     s_dma_done = true;
