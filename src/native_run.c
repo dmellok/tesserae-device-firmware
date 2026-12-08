@@ -32,6 +32,7 @@
 #include "esp_attr.h"
 #include "esp_rom_crc.h"
 #include "esp_sleep.h"
+#include "diag_run.h"
 #include "epd_driver.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -755,7 +756,16 @@ void native_run(int woke_key)
 #ifdef PANEL_DRIVER_IT8951_GRAY
     it8951_gray_ui_mode(true);
 #endif
-    ESP_ERROR_CHECK(epd_port_init());
+    const esp_err_t port_err = epd_port_init();
+    if (port_err != ESP_OK) {
+        /* No panel, no UI. Not a panic (that reboots straight into the same
+         * failure); latch it for /status and try again in a quarter hour. */
+        ESP_LOGE(TAG, "panel port init failed (%s); sleeping 15 min",
+                 esp_err_to_name(port_err));
+        diag_note_paint(DIAG_PAINT_INIT_FAILED);
+        esp_sleep_enable_timer_wakeup(15ULL * 60 * 1000 * 1000);
+        esp_deep_sleep_start();
+    }
     epd_init();
     bool touch = touch_init() == ESP_OK;
     if (!touch) ESP_LOGW(TAG, "no touch controller: the scene shows, taps do nothing");
