@@ -84,3 +84,11 @@ If the greys are uneven, raise the row hold first (`EPD_PAR_PASS_SETTLE_US`,
    server (it is stored at registration); switching the device record's
    `kind` to `lilygo_t5s3_epd47` kept its id and token, and the board went on
    fetching (304) and reporting status (200) with no re-registration.
+
+4. Keys (2026-12-08, same unit): the board has RST, STR_IO0 and SENSOR_VN.
+   SENSOR_VN is the user key on GPIO21 (`BOARD_BTN_RIGHT_PIN`). With a
+   `-DDEV_FORCE_SLEEP` build on USB the board deep-sleeps 60 s on the timer
+   (`wakeup_cause=4`); a press on SENSOR_VN while asleep wakes it on ext1
+   (`wakeup_cause=3`), logs `woke on 'right' button`, the server answers the
+   event with 200 and the board fetches and paints the new frame. STR_IO0 is
+   BOOT on GPIO0, the 74HCT4094 strobe, so it is not mapped.
