@@ -42,9 +42,16 @@
  * I2C one, which more than one task may use, and a tap must not wait on the
  * renderer. */
 #define LIT_TOUCH_TASK 1
+/* Each change goes onto the glass whole, between two of the panel's readings
+ * of its frame, so nothing that moves tears (native_run_lit.c). Needs the
+ * band to be the whole glass, above, and the panel's pixel order. */
+#define LIT_TEAR_FREE 1
 /* The panel shows a frame held in the chip's memory, so a camera's rows can
  * be written straight into it. */
 #define LIT_GLASS_ROWS 1
+/* Pages kept built, each with a picture of itself, so turning to one is a
+ * copy and not a page built and drawn (tn_keep_pages): a picture of the glass is 450 KB of its 8 MB of PSRAM; the pages' objects come out of internal memory, which is short. */
+#define LIT_KEEP_PAGES 3
 
 /* The picture: timing lines, then blue, green and red, low bit first. */
 #define LCD_PIN_DE      40

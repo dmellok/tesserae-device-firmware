@@ -68,6 +68,7 @@ static bool s_scene_stands;   /* a scene of the server's is on the glass */
 static int64_t s_dark_since_ms;   /* the light was put out for a write, and the renderer has not yet set it */
 #endif
 static int32_t s_clock_offset_s;
+static int s_let_go;   /* camera frames let go unseen during gestures, counted up for ever */
 
 static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
 static uint32_t tick(void) { return (uint32_t)now_ms(); }
@@ -93,7 +94,18 @@ static void glass_turned(int x1, int y1, int x2, int y2, const uint8_t *px, int 
     const int w = x2 - x1 + 1, h = y2 - y1 + 1;
     if (turn == LV_DISPLAY_ROTATION_0) {
 #ifdef LIT_GLASS_ROWS
-        if (rows) { lit_glass_rows(x1, y1, w, h, (const uint16_t *)(uintptr_t)px, stride_px); return; }
+#if defined(LCD_ROTATE_180) && LCD_ROTATE_180
+        /* A glass mounted the other way up: lit_glass_blit turns the pixels
+         * end for end where they lie, and these are LVGL's own buffer, which
+         * holds the page as shown. A page copied out of it afterwards (a kept
+         * page's picture, a slide's) came out upside down. The rows are
+         * turned on their way to the glass instead. */
+        (void)rows;
+        lit_glass_rows(x1, y1, w, h, (const uint16_t *)(uintptr_t)px, stride_px);
+        return;
+#else
+        if (rows || stride_px != w) { lit_glass_rows(x1, y1, w, h, (const uint16_t *)(uintptr_t)px, stride_px); return; }
+#endif
 #endif
         lit_glass_blit(x1, y1, x2, y2, px);
         return;
@@ -128,12 +140,10 @@ static void take_turn(const char *scene_json)
     lv_display_set_rotation(s_display, turn);
 }
 
-static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *px)
+/* Part of the picture onto the glass: `px` is its top left corner, `stride`
+ * pixels a row. Where a playing camera has the glass, it is left out. */
+static void put_area(const lv_area_t *area, uint8_t *px, int stride)
 {
-    const int64_t flush_t0 = esp_timer_get_time();
-#ifndef LIT_GLASS_NATIVE_ORDER   /* a serial panel takes the high byte first */
-    lv_draw_sw_rgb565_swap(px, (uint32_t)lv_area_get_width(area) * lv_area_get_height(area));
-#endif
 #ifdef LIT_GLASS_ROWS
     /* A camera that plays is written to its part of the glass as its frames
      * come (glass_rows, below). What the renderer draws there is what lies
@@ -141,23 +151,115 @@ static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *px)
     int32_t cam[4];
     if (s_tn && tn_glass_rect(s_tn, cam)) {
         const int cx1 = cam[0], cy1 = cam[1], cx2 = cam[0] + cam[2] - 1, cy2 = cam[1] + cam[3] - 1;
-        const int w = lv_area_get_width(area);
         if (area->x1 <= cx2 && area->x2 >= cx1 && area->y1 <= cy2 && area->y2 >= cy1) {
-            for (int y = area->y1; y <= area->y2; y++) {
-                uint8_t *row = px + (size_t)(y - area->y1) * w * 2;
-                if (y < cy1 || y > cy2) { glass_turned(area->x1, y, area->x2, y, row, w, false); continue; }
-                if (area->x1 < cx1) glass_turned(area->x1, y, cx1 - 1, y, row, w, false);
-                if (area->x2 > cx2) glass_turned(cx2 + 1, y, area->x2, y, row + (size_t)(cx2 + 1 - area->x1) * 2, w, false);
-            }
-            s_cost.flush_ms += (esp_timer_get_time() - flush_t0 + 500) / 1000;
-            lv_display_flush_ready(display);
+            /* At most four blocks around it, each sent whole: a row at a time,
+             * a whole page under a camera was hundreds of small sends, and on
+             * a glass that is turned (the D1001) each was a turn and a cache
+             * flush of its own, 300 ms and more a repaint. */
+#define AT(x, y) (px + ((size_t)((y) - area->y1) * stride + (size_t)((x) - area->x1)) * 2)
+            const int my1 = LV_MAX(area->y1, cy1), my2 = LV_MIN(area->y2, cy2);
+            if (area->y1 < cy1) glass_turned(area->x1, area->y1, area->x2, cy1 - 1, AT(area->x1, area->y1), stride, false);
+            if (area->x1 < cx1) glass_turned(area->x1, my1, cx1 - 1, my2, AT(area->x1, my1), stride, false);
+            if (area->x2 > cx2) glass_turned(cx2 + 1, my1, area->x2, my2, AT(cx2 + 1, my1), stride, false);
+            if (area->y2 > cy2) glass_turned(area->x1, cy2 + 1, area->x2, area->y2, AT(area->x1, cy2 + 1), stride, false);
+#undef AT
             return;
         }
     }
 #endif
-    glass_turned(area->x1, area->y1, area->x2, area->y2, px, lv_area_get_width(area), false);
-    s_cost.flush_ms += (esp_timer_get_time() - flush_t0 + 500) / 1000;
+    glass_turned(area->x1, area->y1, area->x2, area->y2, px, stride, false);
+}
+
+/* Switches for measuring what each way of drawing is worth, set from the
+ * server as values ("_lab_direct", "_lab_wait": true or false; the camera's
+ * hush is the renderer's, "_lab_hush"). Each gesture says what it cost
+ * (gesture_tick, below). */
+static struct { bool direct, wait; } s_lab = {
+#ifdef LIT_TEAR_FREE
+    .direct = true, .wait = true,
+#endif
+};
+static int64_t s_flush_us, s_wait_us;   /* counted up for ever: the gesture line takes differences */
+
+/* The page is drawn whole into a picture of its own (LVGL's direct mode:
+ * each change is drawn where it lies, and the rest stays as it was), and
+ * what changed goes onto the glass only when LVGL has drawn all of it: the
+ * moment the panel has read out a frame, top down. The copy runs ahead of the
+ * panel's reading, so the glass never shows half of one step and half of the
+ * next (text that rolls, a list that scrolls, a page that slides). */
+#define CHANGED_MAX 16
+#define TEAR_FREE_SHARE 4   /* a change of up to a quarter of the glass waits for the panel */
+static lv_area_t s_changed[CHANGED_MAX];
+static int s_changed_n;
+
+static int by_top(const void *a, const void *b)
+{
+    return ((const lv_area_t *)a)->y1 - ((const lv_area_t *)b)->y1;
+}
+
+static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *px)
+{
+    if (!s_lab.direct) {
+        const int64_t t0 = esp_timer_get_time();
+#ifndef LIT_GLASS_NATIVE_ORDER   /* a serial panel takes the high byte first */
+        lv_draw_sw_rgb565_swap(px, (uint32_t)lv_area_get_width(area) * lv_area_get_height(area));
+#endif
+        put_area(area, px, lv_area_get_width(area));
+        const int64_t took = esp_timer_get_time() - t0;
+        s_flush_us += took;
+        s_cost.flush_ms += (took + 500) / 1000;
+        lv_display_flush_ready(display);
+        return;
+    }
+    if (s_changed_n < CHANGED_MAX) s_changed[s_changed_n++] = *area;
+    else {   /* the last takes in any more */
+        lv_area_t *last = &s_changed[CHANGED_MAX - 1];
+        last->x1 = LV_MIN(last->x1, area->x1); last->y1 = LV_MIN(last->y1, area->y1);
+        last->x2 = LV_MAX(last->x2, area->x2); last->y2 = LV_MAX(last->y2, area->y2);
+    }
+    if (!lv_display_flush_is_last(display)) {
+        lv_display_flush_ready(display);
+        return;
+    }
+    /* Only a change small enough to be copied ahead of the panel's reading is
+     * held for it: text that rolls, a value, a knob. A large one (a scroll, a
+     * page) could not be, and waiting for the panel then only made each step
+     * slip a frame: a scroll ran at half its pace (the D1001, 8 Dec 2026). */
+    const int stride = (int)lv_display_get_horizontal_resolution(display);
+    int64_t changed_px = 0;
+    for (int i = 0; i < s_changed_n; i++) changed_px += (int64_t)lv_area_get_width(&s_changed[i]) * lv_area_get_height(&s_changed[i]);
+#ifdef LIT_TEAR_FREE
+    if (s_lab.wait && changed_px * TEAR_FREE_SHARE <= (int64_t)stride * lv_display_get_vertical_resolution(display)) {
+        const int64_t w0 = esp_timer_get_time();
+        lit_glass_wait_frame(17);
+        s_wait_us += esp_timer_get_time() - w0;
+    }
+#endif
+    const int64_t flush_t0 = esp_timer_get_time();
+    qsort(s_changed, (size_t)s_changed_n, sizeof s_changed[0], by_top);
+    for (int i = 0; i < s_changed_n; i++)
+        put_area(&s_changed[i], px + ((size_t)s_changed[i].y1 * stride + s_changed[i].x1) * 2, stride);
+    s_changed_n = 0;
+    const int64_t took = esp_timer_get_time() - flush_t0;
+    s_flush_us += took;
+    s_cost.flush_ms += (took + 500) / 1000;
     lv_display_flush_ready(display);
+}
+
+/* Direct mode needs the band to be the whole glass in the panel's own order. */
+static void lab_mode(lv_display_t *display, bool direct)
+{
+#if defined(LIT_GLASS_NATIVE_ORDER)
+    if (BAND_ROWS < UI_H) direct = false;
+#else
+    direct = false;
+#endif
+    if (direct == s_lab.direct) return;
+    s_lab.direct = direct;
+    s_changed_n = 0;
+    lv_display_set_render_mode(display, direct ? LV_DISPLAY_RENDER_MODE_DIRECT : LV_DISPLAY_RENDER_MODE_PARTIAL);
+    if (s_tn) tn_page_kept(s_tn, direct);
+    lv_obj_invalidate(lv_display_get_screen_active(display));
 }
 
 #ifdef LIT_GLASS_ROWS
@@ -368,7 +470,7 @@ static uint8_t *fit_to_place(const char *key, uint8_t *px, int *w, int *h)
     if (sixteenths < 16) sixteenths = 16;
     const int ow = *w * sixteenths / 16, oh = *h * sixteenths / 16;
     if (!chip) {
-        const ppa_client_config_t config = {.oper_type = PPA_OPERATION_SRM};
+        const ppa_client_config_t config = {.oper_type = PPA_OPERATION_SRM, .data_burst_length = PPA_DATA_BURST_LENGTH_64};
         if (ppa_register_client(&config, &chip) != ESP_OK) { chip = NULL; none = true; return px; }
     }
     /* The picture given back is the place's size to the pixel, with the
@@ -420,6 +522,9 @@ static void take_jpeg(const char *key, uint8_t *jpeg, size_t len)
     s_last_frame.jpeg = jpeg;
     s_last_frame.len = len;
     snprintf(s_last_frame.key, sizeof s_last_frame.key, "%s", key);
+    /* A finger is on the glass, or something moves: the frame is kept as it
+     * came, not decoded, and the camera shows the one it had. */
+    if (tn_frame_unwanted(s_tn, key)) { s_let_go++; return; }
     const int64_t t0 = esp_timer_get_time();
     int w = 0, h = 0;
     uint8_t *px = jpeg_chip(jpeg, len, &w, &h);
@@ -629,10 +734,100 @@ static void on_pointer_event(lv_event_t *e)
              s_tn ? tn_brightness(s_tn) : -1);
 }
 
+/* ---- what a gesture cost --------------------------------------------------
+ *
+ * From the moment a finger is down, or anything scrolls or the page changes,
+ * until GESTURE_ENDS_MS after all of that is over: how many pictures were
+ * drawn and how fast, what each cost (LVGL's drawing, the copy onto the glass,
+ * any wait for the panel), the first picture after the touch, the longest the
+ * loop went without a turn, and the camera frames let go unseen. One line a
+ * gesture, with the switches as they were, so two ways can be set side by
+ * side on the glass. */
+#define GESTURE_ENDS_MS 500
+static lv_indev_t *s_indev;
+static struct {
+    bool on;
+    int64_t began_ms, busy_ms, first_ms, render_start_us;
+    int repaints, frames_let_go;
+    int64_t total_us, flush_us, wait_us, worst_us, gap_us;
+    int64_t flush_was_us, wait_was_us;
+} s_gesture;
+
+static bool gesture_busy(void)
+{
+    if (!s_indev || !s_display) return false;
+    return lv_indev_get_state(s_indev) == LV_INDEV_STATE_PRESSED || lv_indev_get_scroll_obj(s_indev) ||
+           lv_display_get_screen_prev(s_display) != NULL;
+}
+
+static void gesture_render(bool start)
+{
+    if (!s_gesture.on) return;
+    if (start) {
+        s_gesture.render_start_us = esp_timer_get_time();
+        s_gesture.flush_was_us = s_flush_us;
+        s_gesture.wait_was_us = s_wait_us;
+        return;
+    }
+    const int64_t took = esp_timer_get_time() - s_gesture.render_start_us;
+    s_gesture.repaints++;
+    s_gesture.total_us += took;
+    s_gesture.flush_us += s_flush_us - s_gesture.flush_was_us;
+    s_gesture.wait_us += s_wait_us - s_gesture.wait_was_us;
+    if (took > s_gesture.worst_us) s_gesture.worst_us = took;
+    if (!s_gesture.first_ms) s_gesture.first_ms = now_ms() - s_gesture.began_ms;
+}
+
+static void gesture_tick(int64_t loop_gap_us)
+{
+    const int64_t now = now_ms();
+    const bool busy = gesture_busy();
+    if (busy) {
+        if (!s_gesture.on) {
+            memset(&s_gesture, 0, sizeof s_gesture);
+            s_gesture.on = true;
+            s_gesture.began_ms = now;
+            s_gesture.frames_let_go = s_let_go;
+        }
+        s_gesture.busy_ms = now;
+    }
+    if (!s_gesture.on) return;
+    if (loop_gap_us > s_gesture.gap_us) s_gesture.gap_us = loop_gap_us;
+    if (busy || now - s_gesture.busy_ms < GESTURE_ENDS_MS) return;
+    s_gesture.on = false;
+    s_gesture.frames_let_go = s_let_go - s_gesture.frames_let_go;
+    const int n = s_gesture.repaints ? s_gesture.repaints : 1;
+    const int64_t span = s_gesture.busy_ms - s_gesture.began_ms + GESTURE_ENDS_MS;
+    ESP_LOGI(TAG, "gesture: %.1f s, %d pictures (%.1f a second); a picture %lld ms: drawing %lld, onto the glass %lld, "
+                  "waiting for the panel %lld; worst %lld; first picture %lld ms after the touch; longest stall %lld ms; "
+                  "camera frames let go %d [direct %d, wait %d]",
+             span / 1000.0, s_gesture.repaints, s_gesture.repaints * 1000.0 / (span ? span : 1),
+             s_gesture.total_us / n / 1000, (s_gesture.total_us - s_gesture.flush_us - s_gesture.wait_us) / n / 1000,
+             s_gesture.flush_us / n / 1000, s_gesture.wait_us / n / 1000, s_gesture.worst_us / 1000,
+             (long long)s_gesture.first_ms, s_gesture.gap_us / 1000, s_gesture.frames_let_go, s_lab.direct, s_lab.wait);
+}
+
+/* A value the server set for the switches above. */
+static bool lab_value(const char *key, const char *json)
+{
+    if (strncmp(key, "_lab_", 5) != 0) return false;
+    const bool on = json && (strcmp(json, "true") == 0 || strcmp(json, "1") == 0);
+    if (strcmp(key, "_lab_direct") == 0) lab_mode(s_display, on);
+    else if (strcmp(key, "_lab_wait") == 0) s_lab.wait = on;
+    else if (strcmp(key, "_lab_hush") == 0) tn_hush(s_tn, on);
+    else if (strcmp(key, "_lab_straight") == 0) tn_sheet_straight(s_tn, on);
+#ifdef LIT_KEEP_PAGES
+    else if (strcmp(key, "_lab_keep") == 0) tn_keep_pages(s_tn, on ? LIT_KEEP_PAGES : 0);
+#endif
+    ESP_LOGI(TAG, "lab: %s %s", key + 5, on ? "on" : "off");
+    return true;
+}
+
 /* How long a repaint took, said when it was long enough to be felt: what a
  * page change or a heavy page costs on this board is read off the log. */
 static void on_render(lv_event_t *e)
 {
+    gesture_render(lv_event_get_code(e) == LV_EVENT_RENDER_START);
     static int64_t began_ms, flush_was_ms;
     if (lv_event_get_code(e) == LV_EVENT_RENDER_START) {
         began_ms = now_ms();
@@ -713,7 +908,10 @@ static void boot_line(const char *fmt, ...)
 
 static void boot_begin(void)
 {
-    const int pad = UI_W >= 400 ? 20 : 12, side = UI_W >= 400 ? 44 : 32;
+    /* The mark a sixth of the glass's short side: 133 px on the D1001, 80 on
+     * a 480 px glass. It is drawn of rectangles, so it is sharp at any size. */
+    const int short_side = UI_W < UI_H ? UI_W : UI_H;
+    const int pad = UI_W >= 400 ? 20 : 12, side = short_side / 6 > 32 ? short_side / 6 : 32;
     s_boot = boot_rect(lv_layer_top(), 0, 0, UI_W, UI_H, 0x0B0B0A, 0);
     lv_obj_add_flag(s_boot, LV_OBJ_FLAG_CLICKABLE);   /* a touch does not reach the page under it */
     boot_mark(s_boot, pad, pad, side);
@@ -966,6 +1164,8 @@ static void take_messages(QueueHandle_t queue)
                          (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size());
             }
             else ESP_LOGW(TAG, "scene from the server refused: %s", err);
+        } else if (msg.kind == NATIVE_MSG_VALUE && lab_value(msg.a, msg.b)) {
+            /* a switch for measuring, not the scene's */
         } else if (msg.kind == NATIVE_MSG_VALUE) {
             if (!tn_set(s_tn, msg.a, msg.b)) ESP_LOGW(TAG, "value %s is not JSON", msg.a);
         }
@@ -1012,11 +1212,16 @@ void native_run(int woke_key)
     lv_display_t *display = lv_display_create(UI_W, UI_H);
     s_display = display;
     lv_display_set_color_format(display, LV_COLOR_FORMAT_RGB565);
+#ifdef LIT_TEAR_FREE
+    lv_display_set_buffers(display, band, NULL, band_bytes, LV_DISPLAY_RENDER_MODE_DIRECT);
+#else
     lv_display_set_buffers(display, band, NULL, band_bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
+#endif
     lv_display_set_flush_cb(display, flush);
     lv_display_add_event_cb(display, on_render, LV_EVENT_RENDER_START, NULL);
     lv_display_add_event_cb(display, on_render, LV_EVENT_RENDER_READY, NULL);
     lv_indev_t *indev = lv_indev_create();
+    s_indev = indev;
     lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(indev, pointer);
     lv_indev_add_event_cb(indev, on_pointer_event, LV_EVENT_PRESSED, NULL);
@@ -1046,6 +1251,12 @@ void native_run(int woke_key)
     };
     s_tn = tn_create(display, TN_GLASS_LCD, &host);
     if (!s_tn) stop("no memory for the renderer");
+    /* In direct mode the one buffer is the whole page as shown: a picture of
+     * the page (the sheet's slide) is a copy of it, not a second drawing. */
+    tn_page_kept(s_tn, s_lab.direct);
+#ifdef LIT_KEEP_PAGES
+    if (s_lab.direct) tn_keep_pages(s_tn, LIT_KEEP_PAGES);
+#endif
 
     /* The scene: the one kept in flash; failing that, with a server, a line
      * that says it is on its way, and without one the built-in demo. */
@@ -1119,6 +1330,10 @@ void native_run(int woke_key)
             memset(&s_cost, 0, sizeof s_cost);
             cost_said_ms = now_ms();
         }
+        static int64_t turned_us;
+        const int64_t turn_us = esp_timer_get_time();
+        gesture_tick(turned_us ? turn_us - turned_us : 0);
+        turned_us = turn_us;
         uint32_t wait = lv_timer_handler();
         if (now_ms() - said_ms > 60000) {
             said_ms = now_ms();

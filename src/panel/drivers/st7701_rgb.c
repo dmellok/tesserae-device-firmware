@@ -27,6 +27,7 @@
 #include <string.h>
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#include "esp_attr.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_lcd_panel_ops.h"
@@ -34,6 +35,7 @@
 #include "esp_log.h"
 #include "esp_rom_sys.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "i2c_bus.h"
 #include "lit_glass.h"
@@ -45,6 +47,24 @@ static const char *TAG = "st7701";
 
 static esp_lcd_panel_handle_t s_panel;
 static bool s_port, s_up;
+static SemaphoreHandle_t s_read_out;   /* given each time the panel has read a whole frame out of PSRAM */
+
+/* With bounce buffers the driver says "vsync" when the last of the frame has
+ * been copied out for the lines, which is the moment a change may begin. */
+static IRAM_ATTR bool frame_read(esp_lcd_panel_handle_t panel, const esp_lcd_rgb_panel_event_data_t *e, void *ctx)
+{
+    (void)panel; (void)e; (void)ctx;
+    BaseType_t woke = pdFALSE;
+    xSemaphoreGiveFromISR(s_read_out, &woke);
+    return woke == pdTRUE;
+}
+
+void lit_glass_wait_frame(int max_ms)
+{
+    if (!s_up || !s_read_out) return;
+    xSemaphoreTake(s_read_out, 0);   /* one given a while ago says nothing of now */
+    xSemaphoreTake(s_read_out, pdMS_TO_TICKS(max_ms));
+}
 
 /* ---------- the helper chip ---------- */
 
@@ -245,6 +265,9 @@ static esp_err_t st7701_port_init(void)
         .flags = {.fb_in_psram = 1},
     };
     ESP_RETURN_ON_ERROR(esp_lcd_new_rgb_panel(&cfg, &s_panel), TAG, "rgb panel");
+    s_read_out = xSemaphoreCreateBinary();
+    const esp_lcd_rgb_panel_event_callbacks_t told = {.on_vsync = frame_read};
+    if (s_read_out) esp_lcd_rgb_panel_register_event_callbacks(s_panel, &told, NULL);
     s_port = true;
     return ESP_OK;
 }
