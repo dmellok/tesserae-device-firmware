@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- Seeed reTerminal D1001: a page that reads several things at once (a camera, a cover, the stream of values) no longer stops the board at start-up, over and over. The link to the Wi-Fi chip takes each burst in one buffer, which ESP-Hosted asks for from the chip's own memory alone and stops the board when no block that long is free (`assert failed: sdio_rx_get_buffer`). A buffer that does not fit there is now given in the external memory, which this chip's SD interface can read into. Seen on one sample: a panel that stopped it a quarter of a second after it reached the server ran for four minutes with its camera playing.
+- Seeed reTerminal D1001: a camera shown among other things on a page plays again. The screen told the server it could scale every picture (`fit=1`), but only a camera that has the whole glass is scaled, so a smaller camera was sent frames of another size than it asked for and dropped each one. The word is now said only while a camera has the glass.
+
 ### Added
 - Seeed reTerminal D1001: a playing camera has a task and a connection of its own, so the next frame is on its way while the last is shown, and a tap no longer waits behind a picture. With the network settings below a full-screen camera went from 5 pictures a second to 6 to 10 on one sample, on frames of 110 KB, and played for six minutes without a fault.
 - Seeed reTerminal D1001: a 16 KB TCP window (the stock one is 5.7 KB). It is no larger because the link to the Wi-Fi chip reads each burst into one block of the chip's own memory and stops the board when there is no block that large: at 32 KB a playing camera stopped it inside two minutes. Each packet is copied out to PSRAM as it arrives (`CONFIG_LWIP_L2_TO_L3_COPY`), allocations over 2 KB go to PSRAM, and 64 KB is held back.
