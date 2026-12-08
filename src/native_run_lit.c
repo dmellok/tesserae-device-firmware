@@ -333,6 +333,7 @@ static void asked_note(const char *key, int w, int h)
 
 #if SOC_PPA_SUPPORTED && SOC_JPEG_DECODE_SUPPORTED
 #include "driver/ppa.h"
+#include "esp_cache.h"
 
 /* A picture that came smaller than its place, made the size of its place by
  * the chip's pixel accelerator, which scales in sixteenths: the result can
@@ -364,6 +365,11 @@ static uint8_t *fit_to_place(const char *key, uint8_t *px, int *w, int *h)
     size_t got = 0;
     uint8_t *out = jpeg_alloc_decoder_mem((size_t)aw * ah * 2, &mem, &got);
     if (!out) return px;
+    /* The zeros are written out to the memory before the accelerator has it:
+     * it drops what the cache holds of the rows it writes, and the zeros of
+     * the margins beside the picture went with them, leaving whatever was in
+     * that memory before as coloured lines. */
+    esp_cache_msync(out, got, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
     const ppa_srm_oper_config_t job = {
         .in = {.buffer = px, .pic_w = (uint32_t)*w, .pic_h = (uint32_t)*h, .block_w = (uint32_t)*w,
                .block_h = (uint32_t)*h, .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
