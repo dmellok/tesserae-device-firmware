@@ -279,13 +279,27 @@ static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *px)
     lv_display_flush_ready(display);
 }
 
-/* The changed rectangle, as inks, into the panel's frame: 2 bits a pixel, four
- * pixels a byte with the first highest, 0 black to 3 white; or 4 bits a pixel,
- * two a byte, in the panel's sixteen greys. */
-static void ink_rect(int x1, int y1, int x2, int y2)
+#ifdef PANEL_DRIVER_IT8951_GRAY
+static inline void include_changed_span(lv_area_t *bounds, int left, int right, int y)
+{
+    if (left < bounds->x1) bounds->x1 = left;
+    if (right > bounds->x2) bounds->x2 = right;
+    if (y < bounds->y1) bounds->y1 = y;
+    if (y > bounds->y2) bounds->y2 = y;
+}
+#endif
+
+/* Update the packed panel frame from LVGL's redraw. On the IT8951, return only
+ * the bounds of pixels whose sixteen-level ink actually changed. */
+static lv_area_t ink_rect(int x1, int y1, int x2, int y2)
 {
     long grey = 0;
     bool any_grey = false;
+#ifdef PANEL_DRIVER_IT8951_GRAY
+    lv_area_t changed = {.x1 = UI_W, .y1 = UI_H, .x2 = -1, .y2 = -1};
+#else
+    const lv_area_t changed = {.x1 = x1, .y1 = y1, .x2 = x2, .y2 = y2};
+#endif
 #if FRAME_BITS == 4 && defined(PANEL_DRIVER_IT8951_GRAY)
     if (s_turn == 0) {
         /* The page lies as the frame does: whole bytes, two pixels at a time,
@@ -316,6 +330,12 @@ static void ink_rect(int x1, int y1, int x2, int y2)
                 /* x1 is a multiple of four, so a pair is columns 0 and 1 of the pattern, or 2 and 3 */
                 const uint8_t now = (x & 2) ? (uint8_t)(l2[row[x]] << 4 | l3[row[x + 1]]) : (uint8_t)(l0[row[x]] << 4 | l1[row[x + 1]]);
                 const uint8_t was = *fb;
+                const uint8_t diff = was ^ now;
+                if (diff) {
+                    const int left = x + ((diff & 0xF0) == 0);
+                    const int right = x + ((diff & 0x0F) != 0);
+                    include_changed_span(&changed, left, right, y);
+                }
                 *fb = now;
                 *bw = (uint8_t)((row[x] >= 128 ? 0xF0 : 0) | (row[x + 1] >= 128 ? 0x0F : 0));
                 /* A grey, before or now: a nibble that is neither 0 nor 15. */
@@ -325,7 +345,7 @@ static void ink_rect(int x1, int y1, int x2, int y2)
         }
         s_grey_changed = 0;
         s_rect_grey = any_grey;
-        return;
+        return changed;
     }
 #endif
     for (int y = y1; y <= y2; y++) {
@@ -352,6 +372,7 @@ static void ink_rect(int x1, int y1, int x2, int y2)
             const uint8_t was16 = (uint8_t)((*byte >> shift) & 15), now16 = tn_ink_dither(row[x], 16, x, y);
             *byte = (uint8_t)((*byte & ~(15 << shift)) | (now16 << shift));
 #ifdef PANEL_DRIVER_IT8951_GRAY
+            if (was16 != now16) include_changed_span(&changed, x, x, y);
             uint8_t *bw = s_bw + (size_t)fy * (EPD_WIDTH / 2) + fx / 2;
             *bw = (uint8_t)((*bw & ~(15 << shift)) | ((row[x] >= 128 ? 15 : 0) << shift));
 #endif
@@ -371,6 +392,7 @@ static void ink_rect(int x1, int y1, int x2, int y2)
     }
     s_grey_changed = grey;
     s_rect_grey = any_grey;
+    return changed;
 }
 
 static void print_whole(const char *why)
@@ -391,7 +413,7 @@ static void print(void)
     int x1 = s_x1, y1 = s_y1, x2 = s_x2, y2 = s_y2;
     s_dirty = s_round_done = false;
     int64_t t0 = now_ms();
-    ink_rect(x1, y1, x2, y2);
+    const lv_area_t changed = ink_rect(x1, y1, x2, y2);
     int64_t inked = now_ms() - t0;
 
     if (s_first && s_woke && esp_rom_crc32_le(0, s_frame, EPD_BUF_BYTES) == s_kept_frame_crc) {
@@ -420,10 +442,11 @@ static void print(void)
         print_whole(s_first ? "first picture" : large ? "most of the glass changed" : "no partial now");
         s_first = false;
     } else {
+        if (changed.x1 > changed.x2) return;
         /* The rectangle in the frame: the two corners, turned. */
         int ax, ay, bx, by;
-        to_frame(x1, y1, &ax, &ay);
-        to_frame(x2, y2, &bx, &by);
+        to_frame(changed.x1, changed.y1, &ax, &ay);
+        to_frame(changed.x2, changed.y2, &bx, &by);
         int fx = ax < bx ? ax : bx, fy = ay < by ? ay : by;
         int fw = (ax < bx ? bx - ax : ax - bx) + 1, fh = (ay < by ? by - ay : ay - by) + 1;
         t0 = now_ms();
