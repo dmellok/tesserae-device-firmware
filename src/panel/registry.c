@@ -47,6 +47,9 @@ const epd_driver_t *epd_active_driver(void) { return &st7789_lcd_driver; }
 #elif defined(PANEL_DRIVER_ST7701_RGB)
 #  include "drivers/st7701_rgb.h"
 const epd_driver_t *epd_active_driver(void) { return &st7701_rgb_driver; }
+#elif defined(PANEL_DRIVER_JD9365_DSI)
+#  include "drivers/jd9365_dsi.h"
+const epd_driver_t *epd_active_driver(void) { return &jd9365_dsi_driver; }
 #elif defined(PANEL_DRIVER_ST7305_RLCD)
 #  include "drivers/st7305_rlcd.h"
 const epd_driver_t *epd_active_driver(void) { return &st7305_rlcd_driver; }

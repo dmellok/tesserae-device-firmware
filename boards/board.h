@@ -86,6 +86,8 @@
 #  include "esp32_32e_cyd.h"
 #elif defined(TESSERAE_BOARD_WAVESHARE_ESP32S3_TOUCH_LCD_4)
 #  include "waveshare_esp32s3_touch_lcd_4.h"
+#elif defined(TESSERAE_BOARD_SEEED_RETERMINAL_D1001)
+#  include "seeed_reterminal_d1001.h"
 #else
 #  error "No TESSERAE_BOARD_* selected. Set one in platformio.ini build_flags."
 #endif
