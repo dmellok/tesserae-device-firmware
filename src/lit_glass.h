@@ -27,4 +27,9 @@ void lit_glass_rows(int x, int y, int w, int rows, const uint16_t *px, int strid
 void lit_glass_brightness(int percent);
 /* Where a finger is, in the glass's pixels. False when there is none. */
 bool lit_glass_touch(int *x, int *y);
+/* Waits, up to `max_ms`, for the panel to have read out a whole frame: a
+ * change written from the top down straight after that stays ahead of the
+ * reading, and the glass never shows half of it (a board that defines
+ * LIT_TEAR_FREE has it). */
+void lit_glass_wait_frame(int max_ms);
 #endif

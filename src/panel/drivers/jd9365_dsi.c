@@ -31,6 +31,7 @@
 #include "driver/i2c_master.h"
 #include "driver/ledc.h"
 #include "driver/ppa.h"
+#include "esp_attr.h"
 #include "esp_cache.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
@@ -43,6 +44,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "i2c_bus.h"
 #include "jd9365_dsi.h"
@@ -54,6 +56,15 @@ static const char *TAG = "jd9365";
 #define PH LCD_PANEL_H
 
 static esp_lcd_panel_handle_t s_panel;
+static SemaphoreHandle_t s_read_out;   /* given each time the panel has read a whole frame out of PSRAM */
+
+static IRAM_ATTR bool frame_read(esp_lcd_panel_handle_t panel, esp_lcd_dpi_panel_event_data_t *e, void *ctx)
+{
+    (void)panel; (void)e; (void)ctx;
+    BaseType_t woke = pdFALSE;
+    xSemaphoreGiveFromISR(s_read_out, &woke);
+    return woke == pdTRUE;
+}
 static uint16_t *s_frame;   /* the frame the chip shows, PW x PH */
 static bool s_port, s_up;
 
@@ -149,6 +160,9 @@ static esp_err_t jd9365_port_init(void)
         .flags.use_dma2d = true,
     };
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_dpi(bus, &dpi, &s_panel), TAG, "the picture channel");
+    s_read_out = xSemaphoreCreateBinary();
+    const esp_lcd_dpi_panel_event_callbacks_t told = {.on_refresh_done = frame_read};
+    if (s_read_out) esp_lcd_dpi_panel_register_event_callbacks(s_panel, &told, NULL);
 
     /* The panel's reset, on the expander: high 5 ms, low 10, high 120. */
     expander_set(EXPANDER_LCD_RESET, true);
@@ -200,7 +214,10 @@ static bool turn_by_chip(int x, int y, int w, int rows, const uint16_t *px, int 
     static bool none;
     if (none) return false;
     if (!chip) {
-        const ppa_client_config_t config = {.oper_type = PPA_OPERATION_SRM};
+        /* Bursts of 64 bytes, not the 128 it would take: the panel reads its
+         * frame out of the same PSRAM sixty times a second, and the longer
+         * bursts could leave it short for a line (a frame of the wrong colour). */
+        const ppa_client_config_t config = {.oper_type = PPA_OPERATION_SRM, .data_burst_length = PPA_DATA_BURST_LENGTH_64};
         if (ppa_register_client(&config, &chip) != ESP_OK) { chip = NULL; none = true; return false; }
     }
     const ppa_srm_oper_config_t job = {
@@ -231,6 +248,13 @@ static void turn(int x, int y, int w, int rows, const uint16_t *px, int stride)
         }
     }
     shown(PH - x - w, PH - 1 - x);
+}
+
+void lit_glass_wait_frame(int max_ms)
+{
+    if (!s_up || !s_read_out) return;
+    xSemaphoreTake(s_read_out, 0);   /* one given a while ago says nothing of now */
+    xSemaphoreTake(s_read_out, pdMS_TO_TICKS(max_ms));
 }
 
 void lit_glass_blit(int x1, int y1, int x2, int y2, const uint8_t *px)

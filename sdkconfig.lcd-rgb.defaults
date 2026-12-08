@@ -1,8 +1,11 @@
 # A panel on parallel RGB lines, its frame in PSRAM (the Waveshare
-# ESP32-S3-Touch-LCD-4). A flash write stops the chip reading PSRAM for a
-# moment and the picture can slip sideways; this starts each picture afresh
-# at the vertical sync so a slip lasts one frame.
-CONFIG_LCD_RGB_RESTART_IN_VSYNC=y
+# ESP32-S3-Touch-LCD-4). Restarting the DMA at every vertical sync is left
+# off: with it on, IDF 5.5.x never resets its count of bounce buffers sent,
+# so one lost interrupt shifted the picture by a band until the panel was
+# reset (espressif/esp-idf#19070; the "wraps to the top" seen on this board).
+# Off, the driver restarts only when a frame's count comes out wrong, which,
+# with the fixes carried in components/esp_lcd, mends a slip within a frame.
+# CONFIG_LCD_RGB_RESTART_IN_VSYNC is not set
 # The main task, which is the renderer, has the second core to itself. The
 # first has Wi-Fi and the panel: the frame lies in PSRAM and is copied out of
 # it a few rows at a time in an interrupt, sixty frames a second, which is a

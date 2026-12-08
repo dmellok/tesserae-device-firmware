@@ -40,9 +40,16 @@
 /* The touch layer is read on its own task: its driver talks for a
  * millisecond or two a reading, and its start-up takes a second. */
 #define LIT_TOUCH_TASK 1
+/* Each change goes onto the glass whole, between two of the panel's readings
+ * of its frame, so nothing that moves tears (native_run_lit.c). Needs the
+ * band to be the whole glass, above, and the panel's pixel order. */
+#define LIT_TEAR_FREE 1
 /* The panel shows a frame held in the chip's memory, so a camera's rows can
  * be written straight into it. */
 #define LIT_GLASS_ROWS 1
+/* Pages kept built, each with a picture of itself, so turning to one is a
+ * copy and not a page built and drawn (tn_keep_pages): 32 MB of PSRAM: a picture of the glass is 2 MB. */
+#define LIT_KEEP_PAGES 6
 /* A playing camera is fetched by a task of its own, so the next frame is on
  * its way while the last is shown (native_net.c). */
 #define LIT_CAMERA_TASK 1
