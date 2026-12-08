@@ -28,3 +28,8 @@ CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D3_4BIT_BUS_SLOT_1=10
 # first has the link to the Wi-Fi chip and the connection (native_net.c pins
 # its task there on a board that writes a camera's rows itself).
 CONFIG_ESP_MAIN_TASK_AFFINITY_CPU1=y
+
+# The chip's second-level cache at its largest, in long lines: the renderer's
+# band and the panel's frame are megabytes of PSRAM walked end to end.
+CONFIG_CACHE_L2_CACHE_256KB=y
+CONFIG_CACHE_L2_CACHE_LINE_128B=y

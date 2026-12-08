@@ -177,15 +177,25 @@ static void shown(int row_from, int row_to)
 }
 
 /* Rows of the page into the frame, a quarter turn round: the page's x, y is
- * the panel's column y in row PH - 1 - x. Written a panel row at a time, so
- * what is written lies together; what is read is a column of the page. */
+ * the panel's column y in row PH - 1 - x. Both lie in PSRAM, megabytes of
+ * it, and a turn walks one of them across its grain whichever way it goes.
+ * So it goes a few rows of the page at a time: those rows are read side by
+ * side from left to right, and each lands as a short run in a row of the
+ * panel, which keeps what is being read and what is being written inside
+ * the chip's cache. Taken a whole column at a time it was most of a second
+ * for a whole page. */
+#define TURN_ROWS 16
 static void turn(int x, int y, int w, int rows, const uint16_t *px, int stride)
 {
     if (!s_up || x < 0 || y < 0 || w < 1 || rows < 1 || x + w > EPD_WIDTH || y + rows > EPD_HEIGHT) return;
-    for (int i = w - 1; i >= 0; i--) {
-        uint16_t *to = s_frame + (size_t)(PH - 1 - (x + i)) * PW + y;
-        const uint16_t *from = px + i;
-        for (int r = 0; r < rows; r++, from += stride) to[r] = *from;
+    for (int r0 = 0; r0 < rows; r0 += TURN_ROWS) {
+        const int n = rows - r0 < TURN_ROWS ? rows - r0 : TURN_ROWS;
+        const uint16_t *from = px + (size_t)r0 * stride;
+        uint16_t *to = s_frame + (size_t)(PH - 1 - x) * PW + y + r0;
+        for (int i = 0; i < w; i++, to -= PW) {
+            const uint16_t *p = from + i;
+            for (int r = 0; r < n; r++, p += stride) to[r] = *p;
+        }
     }
     shown(PH - x - w, PH - 1 - x);
 }

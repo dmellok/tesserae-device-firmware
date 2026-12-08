@@ -368,9 +368,10 @@ static void on_pointer_event(lv_event_t *e)
  * page change or a heavy page costs on this board is read off the log. */
 static void on_render(lv_event_t *e)
 {
-    static int64_t began_ms;
+    static int64_t began_ms, flush_was_ms;
     if (lv_event_get_code(e) == LV_EVENT_RENDER_START) {
         began_ms = now_ms();
+        flush_was_ms = s_cost.flush_ms;
         return;
     }
     const int64_t took = now_ms() - began_ms;
@@ -379,7 +380,8 @@ static void on_render(lv_event_t *e)
     if (took > s_cost.worst_ms) s_cost.worst_ms = took;
     /* Each one is said only when no camera is playing: one that is repaints
      * all the time, and has the ten-second line. */
-    if (took >= 120 && !s_cost.pictures) ESP_LOGI(TAG, "a repaint took %lld ms", took);
+    if (took >= 120 && !s_cost.pictures)
+        ESP_LOGI(TAG, "a repaint took %lld ms (%lld of it to the panel)", took, s_cost.flush_ms - flush_was_ms);
 }
 
 /* ---- the start-up screen ---------------------------------------------------
