@@ -51,6 +51,18 @@ static const char *TAG = "native";
 #define TOUCH_HOLD_MS 60 /* a finger counts as down this long after its last reading */
 
 static tn_t *s_tn;
+
+/* A camera's frames are taken no faster than leaves the renderer a quarter
+ * of its time. A server that gives 15 a second to a board that needs 69 ms
+ * to put one on the glass had the renderer's core busy without a break: the
+ * idle task starved (the watchdog said so every five seconds), touches
+ * waited, and everything the frame passes through was at its limit. So one
+ * frame is asked for no sooner than a frame's cost and a third after the
+ * last was asked for, which the board sets for itself as that cost changes.
+ * Counted from the asking, not from the frame being done, so the next is
+ * still on its way while this one is put on the glass. */
+static int64_t s_ask_after_ms, s_asked_ms;
+static struct { char key[40]; int w, h; bool waiting; } s_held_ask;
 static bool s_scene_stands;   /* a scene of the server's is on the glass */
 static int32_t s_clock_offset_s;
 
@@ -418,7 +430,11 @@ static void take_jpeg(const char *key, uint8_t *jpeg, size_t len)
             ESP_LOGW(TAG, "picture %s was not taken", key);
             return;
         }
-    } else if (!jpeg_bands(key, jpeg, len)) {
+    } else if (jpeg_bands(key, jpeg, len)) {
+        /* Put on the glass a strip at a time by this core: the next is
+         * asked for no sooner than this one's cost and a third. */
+        s_ask_after_ms = s_asked_ms + (esp_timer_get_time() - t0) * 4 / 3000;
+    } else {
         px = jpeg_whole(jpeg, len, &w, &h);
         if (!px || !tn_take_image(s_tn, key, w, h, px)) { ESP_LOGW(TAG, "picture %s was not taken", key); return; }
     }
@@ -772,7 +788,28 @@ static void on_image_wanted(const char *key, int32_t w, int32_t h, void *ctx)
 #ifdef LIT_JPEG_BANDS
     asked_note(key, (int)w, (int)h);
 #endif
+    /* A camera that has the glass is asked for its next frame no sooner
+     * than the board has room for it (take_jpeg, below, says when). */
+    if (now_ms() < s_ask_after_ms) {
+        snprintf(s_held_ask.key, sizeof s_held_ask.key, "%s", key);
+        s_held_ask.w = (int)w;
+        s_held_ask.h = (int)h;
+        s_held_ask.waiting = true;
+        return;
+    }
+    s_held_ask.waiting = false;
+    s_asked_ms = now_ms();
     if (!native_net_image(key, (int)w, (int)h, 0)) ESP_LOGW(TAG, "picture %s could not be asked for", key);
+}
+
+/* The ask that was held back, made when its time has come. */
+static void ask_held(void)
+{
+    if (!s_held_ask.waiting || now_ms() < s_ask_after_ms) return;
+    s_held_ask.waiting = false;
+    s_asked_ms = now_ms();
+    if (!native_net_image(s_held_ask.key, s_held_ask.w, s_held_ask.h, 0))
+        ESP_LOGW(TAG, "picture %s could not be asked for", s_held_ask.key);
 }
 
 static void on_brightness(int percent, void *ctx)
@@ -1005,6 +1042,7 @@ void native_run(int woke_key)
         int32_t cam[4];
         const bool has = s_tn && tn_glass_rect(s_tn, cam);
         if (has != as_it_came) native_net_jpeg_as_it_came(as_it_came = has);
+        ask_held();
 #endif
         boot_tick();
         static int64_t cost_said_ms;
