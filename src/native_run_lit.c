@@ -615,8 +615,11 @@ static void demo_take(const char *json)
     }
     s_demo_began_ms = now_ms();
     s_demo_n = n;
-    /* Where each lands is shown, unless the list says not to. */
-    if (s_tn) tn_touch_mark(s_tn, n > 0 && !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(doc, "mark")));
+    /* Where each lands is shown, unless the list says not to. An empty list
+     * (what was playing stopped) leaves the ring as it is: while Demo is on
+     * the server keeps it on for a hand's touches too (the value
+     * "_touch_mark"), and turns it off with Demo. */
+    if (s_tn && n > 0) tn_touch_mark(s_tn, !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(doc, "mark")));
     ESP_LOGI(TAG, "touches to play: %d", n);
     cJSON_Delete(doc);
 }
