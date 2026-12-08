@@ -149,6 +149,7 @@ jobs:
           - m5stack-papermono
           - m5stack-paperdiy
           - lilygo-t5s3-pro
+          - lilygo-t5s3-epd47
           - xteink-x4
           - paperlesspaper-openpaper-7
           - paperlesspaper-openpaper-l
