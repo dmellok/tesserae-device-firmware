@@ -77,3 +77,10 @@ phase, as both references do. Bus clock 10 MHz (LilyGo's) to start.
 
 If the greys are uneven, raise the row hold first (`EPD_PAR_PASS_SETTLE_US`,
 `EPD_PAR_LAST_ROW_US`, the bus clock) before retuning the matrix.
+
+3. Same unit against a server carrying `hardware/lilygo/t5s3_epd47.json`
+   (2026-12-08): the build with its own kind reports `lilygo_t5s3_epd47`. A
+   board that first registered under another kind keeps that kind on the
+   server (it is stored at registration); switching the device record's
+   `kind` to `lilygo_t5s3_epd47` kept its id and token, and the board went on
+   fetching (304) and reporting status (200) with no re-registration.
