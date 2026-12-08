@@ -193,7 +193,7 @@ static void shown(int row_from, int row_to)
  * block from where it lies and writes it into the frame past the cache. A
  * small block is quicker by hand, and the loop is still the way when the
  * chip will not have one. */
-#define TURN_BY_CHIP_PIXELS 4096
+#define TURN_BY_CHIP_SIDE 64   /* thinner than this either way and the loop has it: quick by hand, and no shape for the accelerator */
 static bool turn_by_chip(int x, int y, int w, int rows, const uint16_t *px, int stride)
 {
     static ppa_client_handle_t chip;
@@ -220,7 +220,7 @@ static bool turn_by_chip(int x, int y, int w, int rows, const uint16_t *px, int 
 static void turn(int x, int y, int w, int rows, const uint16_t *px, int stride)
 {
     if (!s_up || x < 0 || y < 0 || w < 1 || rows < 1 || x + w > EPD_WIDTH || y + rows > EPD_HEIGHT) return;
-    if (w * rows >= TURN_BY_CHIP_PIXELS && turn_by_chip(x, y, w, rows, px, stride)) return;
+    if (w >= TURN_BY_CHIP_SIDE && rows >= TURN_BY_CHIP_SIDE && turn_by_chip(x, y, w, rows, px, stride)) return;
     for (int r0 = 0; r0 < rows; r0 += TURN_ROWS) {
         const int n = rows - r0 < TURN_ROWS ? rows - r0 : TURN_ROWS;
         const uint16_t *from = px + (size_t)r0 * stride;

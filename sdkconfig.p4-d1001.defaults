@@ -33,3 +33,29 @@ CONFIG_ESP_MAIN_TASK_AFFINITY_CPU1=y
 # band and the panel's frame are megabytes of PSRAM walked end to end.
 CONFIG_CACHE_L2_CACHE_256KB=y
 CONFIG_CACHE_L2_CACHE_LINE_128B=y
+
+# Everything this board hears comes through the Wi-Fi chip over SDIO, a hop
+# that makes each round trip dear. With the stock 5.7 KB window a camera's
+# frame of 30 KB was six round trips; a 32 KB window makes it one. The
+# mailboxes hold a window of segments, and the send side is raised for what
+# the board posts.
+CONFIG_LWIP_TCP_WND_DEFAULT=32768
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=16384
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=32
+CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=48
+
+# The link to the Wi-Fi chip takes what it reads into one block of the
+# chip's own memory, as large as the burst that came, and stops the board
+# (an assert) when there is no such block. A larger window means larger
+# bursts, so the chip's own memory is kept for those who must have it:
+# anything over 2 KB that can live in PSRAM does, and 64 KB is held back
+# from ordinary use (the chip has too little of its own at start-up to hold
+# back much more: a quarter of a megabyte stopped it starting at all).
+# What the link has read waits for lwIP in the link's own buffers, which are
+# the chip's own memory too, and a window's worth of them waiting was enough
+# to leave it none. Each packet is copied to one of lwIP's (PSRAM, by
+# CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP) as it arrives, and the link has its
+# buffer back at once.
+CONFIG_LWIP_L2_TO_L3_COPY=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=2048
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536

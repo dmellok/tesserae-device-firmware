@@ -801,6 +801,7 @@ static void take_messages(QueueHandle_t queue)
         } else if (msg.kind == NATIVE_MSG_JPEG) {
 #ifdef LIT_JPEG_BANDS
             if (msg.b) take_jpeg(msg.a, (uint8_t *)msg.b, (size_t)msg.n);
+            native_net_frame_shown(msg.a);
             msg.b = NULL;
 #endif
         } else if (msg.kind == NATIVE_MSG_SCENE) {
