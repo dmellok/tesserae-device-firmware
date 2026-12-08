@@ -517,7 +517,7 @@ static void on_image_wanted(const char *key, int32_t w, int32_t h, void *ctx)
 static void on_brightness(int percent, void *ctx)
 {
     (void)ctx;
-    ESP_LOGI(TAG, "light: %d%%", percent);
+    ESP_LOGD(TAG, "light: %d%%", percent);   /* every step of a fade comes through here */
     if (s_boot) return;   /* the start-up screen is at full light; the page's own comes after */
     lit_glass_brightness(percent);
 }
