@@ -33,3 +33,9 @@ CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536
 CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8
 CONFIG_ESP_WIFI_RX_BA_WIN=8
+# The panel's interrupt, which copies each strip of the frame out of PSRAM
+# for the lines, and the DMA's own, run from the chip's memory. This build
+# keeps its code in PSRAM (above), so without this the interrupt that feeds
+# the panel waited on the very memory it was reading the picture from.
+CONFIG_LCD_RGB_ISR_IRAM_SAFE=y
+CONFIG_GDMA_ISR_IRAM_SAFE=y
