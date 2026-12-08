@@ -75,6 +75,12 @@ void native_net_notes(bool on);
  * strip at a time, straight onto the panel. Safe from the UI task. */
 void native_net_jpeg_as_it_came(bool on);
 
+/* The one who takes a new scene keeps it in flash itself, at a moment of its
+ * choosing: this task then hands the scene on unkept. A write to flash stops
+ * the chip reading its external memory, and a panel that is fed its picture
+ * from there shows it (native_run_lit.c). */
+void native_net_scene_kept_by_ui(bool on);
+
 /* Ask the server for an action. Safe from the UI task: it only queues. */
 void native_net_action(const char *id, const char *value_json);
 
