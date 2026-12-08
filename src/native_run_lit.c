@@ -336,7 +336,7 @@ static void asked_note(const char *key, int w, int h)
 
 /* A picture that came smaller than its place, made the size of its place by
  * the chip's pixel accelerator, which scales in sixteenths: the result can
- * fall a few pixels short, and the renderer sets it in the middle. Takes
+ * fall a few pixels short, and is set in the middle of its place. Takes
  * `px` and gives back the picture to use, which may be the same one. */
 static uint8_t *fit_to_place(const char *key, uint8_t *px, int *w, int *h)
 {
@@ -346,22 +346,29 @@ static uint8_t *fit_to_place(const char *key, uint8_t *px, int *w, int *h)
     for (int i = 0; i < 8; i++)
         if (strcmp(s_asked[i].key, key) == 0) { aw = s_asked[i].w; ah = s_asked[i].h; }
     if (none || aw < 1 || ah < 1 || *w < 1 || *h < 1) return px;
+    if (*w > aw || *h > ah || (*w == aw && *h == ah)) return px;   /* its size already, or larger */
     int sixteenths = aw * 16 / *w;
     if (ah * 16 / *h < sixteenths) sixteenths = ah * 16 / *h;
-    if (sixteenths <= 16) return px;   /* already its size, or larger */
+    if (sixteenths < 16) sixteenths = 16;
     const int ow = *w * sixteenths / 16, oh = *h * sixteenths / 16;
     if (!chip) {
         const ppa_client_config_t config = {.oper_type = PPA_OPERATION_SRM};
         if (ppa_register_client(&config, &chip) != ESP_OK) { chip = NULL; none = true; return px; }
     }
+    /* The picture given back is the place's size to the pixel, with the
+     * scaled one in its middle and black in what is left over (the memory
+     * comes zeroed). A picture a few pixels short of its place was taken for
+     * another picture: the camera lost the glass, an exact one was fetched
+     * the slow way, the camera had the glass again, and so on round. */
     const jpeg_decode_memory_alloc_cfg_t mem = {.buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER};
     size_t got = 0;
-    uint8_t *out = jpeg_alloc_decoder_mem((size_t)ow * oh * 2, &mem, &got);
+    uint8_t *out = jpeg_alloc_decoder_mem((size_t)aw * ah * 2, &mem, &got);
     if (!out) return px;
     const ppa_srm_oper_config_t job = {
         .in = {.buffer = px, .pic_w = (uint32_t)*w, .pic_h = (uint32_t)*h, .block_w = (uint32_t)*w,
                .block_h = (uint32_t)*h, .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
-        .out = {.buffer = out, .buffer_size = (uint32_t)got, .pic_w = (uint32_t)ow, .pic_h = (uint32_t)oh,
+        .out = {.buffer = out, .buffer_size = (uint32_t)got, .pic_w = (uint32_t)aw, .pic_h = (uint32_t)ah,
+                .block_offset_x = (uint32_t)((aw - ow) / 2), .block_offset_y = (uint32_t)((ah - oh) / 2),
                 .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
         .rotation_angle = PPA_SRM_ROTATION_ANGLE_0,
         .scale_x = sixteenths / 16.0f,
@@ -370,8 +377,8 @@ static uint8_t *fit_to_place(const char *key, uint8_t *px, int *w, int *h)
     };
     if (ppa_do_scale_rotate_mirror(chip, &job) != ESP_OK) { free(out); return px; }
     free(px);
-    *w = ow;
-    *h = oh;
+    *w = aw;
+    *h = ah;
     return out;
 }
 #else
