@@ -281,6 +281,38 @@ static uint8_t *jpeg_chip(const uint8_t *jpeg, size_t len, int *w, int *h)
 }
 #endif
 
+#if CONFIG_HEAP_TASK_TRACKING
+#include "esp_heap_task_info.h"
+/* Who holds the chip's own memory, by task: a build with heap task tracking
+ * on says it beside the heap line. */
+static void own_memory_by_task(void)
+{
+    heap_all_tasks_stat_t all = {0};
+    if (heap_caps_alloc_all_task_stat_arrays(&all) != ESP_OK) return;
+    if (heap_caps_get_all_task_stat(&all) == ESP_OK)
+        for (size_t t = 0; t < all.task_count; t++) {
+            const task_stat_t *task = &all.stat_arr[t];
+            size_t held = 0, blocks = 0, small = 0, small_blocks = 0;
+            for (size_t i = 0; i < task->heap_count; i++) {
+                const heap_stat_t *heap = &task->heap_stat[i];
+                if (!(heap->caps & MALLOC_CAP_INTERNAL)) continue;
+                held += heap->current_usage;
+                blocks += heap->alloc_count;
+                for (size_t b = 0; b < heap->alloc_count && heap->alloc_stat; b++)
+                    if (heap->alloc_stat[b].size <= 2048) { small += heap->alloc_stat[b].size; small_blocks++; }
+            }
+            if (held) ESP_LOGI(TAG, "the chip's own, %s%s: %u bytes in %u blocks; %u of them in %u blocks of 2 KB or less",
+                               task->name, task->is_alive ? "" : " (gone)", (unsigned)held, (unsigned)blocks,
+                               (unsigned)small, (unsigned)small_blocks);
+        }
+    heap_caps_free_all_task_stat_arrays(&all);
+}
+#define OWN_MEMORY_SAID_EARLY_MS 40000   /* a tracking build says it 20 s in */
+#else
+static void own_memory_by_task(void) {}
+#define OWN_MEMORY_SAID_EARLY_MS 0
+#endif
+
 /* The size each picture was last asked for, by its key: a chip that can
  * scale a picture says so when it asks (native_net.c, "fit=1"), and the
  * server may then send a smaller one, which is a fraction of the bytes and
@@ -929,6 +961,7 @@ void native_run(int woke_key)
     ESP_LOGI(TAG, "scene built in %lld ms (%s); heap free %u, largest block %u", now_ms() - t0,
              loaded ? "kept in flash" : "built in", (unsigned)esp_get_free_heap_size(),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    own_memory_by_task();
 
     if (loaded) boot_line("scene: kept in flash, built in %lld ms", now_ms() - t0);
     else boot_line(online ? "scene: none kept, asking the server" : "scene: the built-in one");
@@ -950,7 +983,7 @@ void native_run(int woke_key)
         s_boot_done_ms = now_ms() + 1500;   /* long enough to read */
     }
 
-    int64_t said_ms = now_ms();
+    int64_t said_ms = now_ms() - OWN_MEMORY_SAID_EARLY_MS;
     for (;;) {
         if (from_net) take_messages(from_net);
 #ifdef LIT_JPEG_BANDS
@@ -978,6 +1011,7 @@ void native_run(int woke_key)
                      (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size(),
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+            own_memory_by_task();
         }
         /* A whole tick at least: a wait shorter than one is no wait, and a
          * page with work every round then kept the idle task from running. */
