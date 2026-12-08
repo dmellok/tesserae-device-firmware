@@ -62,6 +62,57 @@ static uint32_t tick(void) { return (uint32_t)now_ms(); }
  * much of it was putting the pixels on the panel. */
 static struct { int repaints, pictures; int64_t repaint_ms, flush_ms, worst_ms, picture_us, rows_us, decode_us; } s_cost;
 
+/* Which way the glass is mounted. The scene a screen is handed says
+ * ("_turn": 0, 90, 180 or 270, a quarter turn clockwise each; the server
+ * sets it for the screen, not for a page), and the page is then laid out
+ * for the glass as it hangs: LVGL swaps the sides and turns the touches, and
+ * what it draws is turned here on its way to the panel, which goes on being
+ * addressed as it is made. */
+static lv_display_t *s_display;
+static uint8_t *s_turned;        /* a band of the picture, turned */
+static size_t s_turned_bytes;
+
+static void glass_turned(int x1, int y1, int x2, int y2, const uint8_t *px, int stride_px, bool rows)
+{
+    const lv_display_rotation_t turn = s_display ? lv_display_get_rotation(s_display) : LV_DISPLAY_ROTATION_0;
+    const int w = x2 - x1 + 1, h = y2 - y1 + 1;
+    if (turn == LV_DISPLAY_ROTATION_0) {
+#ifdef LIT_GLASS_ROWS
+        if (rows) { lit_glass_rows(x1, y1, w, h, (const uint16_t *)(uintptr_t)px, stride_px); return; }
+#endif
+        lit_glass_blit(x1, y1, x2, y2, px);
+        return;
+    }
+    const size_t need = (size_t)w * h * 2;
+    if (need > s_turned_bytes) {
+        free(s_turned);
+        s_turned = heap_caps_malloc(need, TESSERAE_FB_CAPS);
+        s_turned_bytes = s_turned ? need : 0;
+        if (!s_turned) return;
+    }
+    const bool side = turn == LV_DISPLAY_ROTATION_90 || turn == LV_DISPLAY_ROTATION_270;
+    lv_draw_sw_rotate(px, s_turned, w, h, stride_px * 2, (side ? h : w) * 2, turn, LV_COLOR_FORMAT_RGB565);
+    lv_area_t to = {x1, y1, x2, y2};
+    lv_display_rotate_area(s_display, &to);
+    lit_glass_blit(to.x1, to.y1, to.x2, to.y2, s_turned);
+    (void)rows;
+}
+
+/* The scene's word for how the glass hangs, taken before the scene is
+ * built, since its layout goes by the sides of the glass. */
+static void take_turn(const char *scene_json)
+{
+    if (!s_display || !scene_json) return;
+    int degrees = 0;
+    const char *at = strstr(scene_json, "\"_turn\"");
+    if (at && (at = strchr(at + 7, ':')) != NULL) degrees = atoi(at + 1);
+    const lv_display_rotation_t turn = degrees == 90 ? LV_DISPLAY_ROTATION_90 : degrees == 180 ? LV_DISPLAY_ROTATION_180
+                                       : degrees == 270 ? LV_DISPLAY_ROTATION_270 : LV_DISPLAY_ROTATION_0;
+    if (turn == lv_display_get_rotation(s_display)) return;
+    ESP_LOGI(TAG, "the glass is turned %d degrees", degrees);
+    lv_display_set_rotation(s_display, turn);
+}
+
 static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *px)
 {
     const int64_t flush_t0 = esp_timer_get_time();
@@ -79,9 +130,9 @@ static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *px)
         if (area->x1 <= cx2 && area->x2 >= cx1 && area->y1 <= cy2 && area->y2 >= cy1) {
             for (int y = area->y1; y <= area->y2; y++) {
                 uint8_t *row = px + (size_t)(y - area->y1) * w * 2;
-                if (y < cy1 || y > cy2) { lit_glass_blit(area->x1, y, area->x2, y, row); continue; }
-                if (area->x1 < cx1) lit_glass_blit(area->x1, y, cx1 - 1, y, row);
-                if (area->x2 > cx2) lit_glass_blit(cx2 + 1, y, area->x2, y, row + (size_t)(cx2 + 1 - area->x1) * 2);
+                if (y < cy1 || y > cy2) { glass_turned(area->x1, y, area->x2, y, row, w, false); continue; }
+                if (area->x1 < cx1) glass_turned(area->x1, y, cx1 - 1, y, row, w, false);
+                if (area->x2 > cx2) glass_turned(cx2 + 1, y, area->x2, y, row + (size_t)(cx2 + 1 - area->x1) * 2, w, false);
             }
             s_cost.flush_ms += (esp_timer_get_time() - flush_t0 + 500) / 1000;
             lv_display_flush_ready(display);
@@ -89,7 +140,7 @@ static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *px)
         }
     }
 #endif
-    lit_glass_blit(area->x1, area->y1, area->x2, area->y2, px);
+    glass_turned(area->x1, area->y1, area->x2, area->y2, px, lv_area_get_width(area), false);
     s_cost.flush_ms += (esp_timer_get_time() - flush_t0 + 500) / 1000;
     lv_display_flush_ready(display);
 }
@@ -99,7 +150,7 @@ static void glass_rows(int32_t x, int32_t y, int32_t w, int32_t rows, const uint
 {
     (void)ctx;
     const int64_t t0 = esp_timer_get_time();
-    lit_glass_rows(x, y, w, rows, px, stride);
+    glass_turned(x, y, x + w - 1, y + rows - 1, (const uint8_t *)px, stride, true);
     s_cost.rows_us += esp_timer_get_time() - t0;
 }
 #endif
@@ -267,6 +318,20 @@ static void demo_take(const char *json)
     cJSON_Delete(doc);
 }
 
+/* A played touch is a point on the page; LVGL takes every point as the
+ * panel's and turns it. So it is turned back first, the other way. */
+static void page_to_panel(int *x, int *y)
+{
+    if (!s_display) return;
+    const int ux = *x, uy = *y;
+    switch (lv_display_get_rotation(s_display)) {
+    case LV_DISPLAY_ROTATION_90:  *x = uy; *y = UI_H - 1 - ux; break;
+    case LV_DISPLAY_ROTATION_180: *x = UI_W - 1 - ux; *y = UI_H - 1 - uy; break;
+    case LV_DISPLAY_ROTATION_270: *x = UI_W - 1 - uy; *y = ux; break;
+    default: break;
+    }
+}
+
 #ifdef LIT_TOUCH_TASK
 /* The touch layer is asked on a task of its own, a hundred times a second,
  * and not by the renderer as it comes round: a heavy page (a camera playing
@@ -300,6 +365,7 @@ static void pointer(lv_indev_t *indev, lv_indev_data_t *data)
     (void)indev;
     int played_x, played_y;
     if (demo_touch(&played_x, &played_y)) {
+        page_to_panel(&played_x, &played_y);
         data->point.x = played_x;
         data->point.y = played_y;
         data->state = LV_INDEV_STATE_PRESSED;
@@ -321,6 +387,7 @@ static void pointer(lv_indev_t *indev, lv_indev_data_t *data)
     (void)indev;
     int played_x, played_y;
     if (demo_touch(&played_x, &played_y)) {
+        page_to_panel(&played_x, &played_y);
         data->point.x = played_x;
         data->point.y = played_y;
         data->state = LV_INDEV_STATE_PRESSED;
@@ -473,6 +540,16 @@ static void boot_begin(void)
     s_boot_done_ms = 0;
 }
 
+/* The glass has been turned while the start-up screen is up: it takes the
+ * new sides. */
+static void boot_fit(void)
+{
+    if (!s_boot || !s_display) return;
+    const int w = lv_display_get_horizontal_resolution(s_display), h = lv_display_get_vertical_resolution(s_display);
+    lv_obj_set_size(s_boot, w, h);
+    if (s_boot_lines) lv_obj_set_width(s_boot_lines, w - 2 * (UI_W >= 400 ? 20 : 12));
+}
+
 /* The screen goes: the page beneath it is whole already. */
 static void boot_end(void)
 {
@@ -603,6 +680,8 @@ static void take_messages(QueueHandle_t queue)
             }
 #endif
             lighten(msg.a);
+            take_turn(msg.a);
+            boot_fit();
             if (tn_load(s_tn, msg.a, err, sizeof err))
             {
                 s_scene_stands = true;
@@ -654,6 +733,7 @@ void native_run(int woke_key)
     lv_init();
     lv_tick_set_cb(tick);
     lv_display_t *display = lv_display_create(UI_W, UI_H);
+    s_display = display;
     lv_display_set_color_format(display, LV_COLOR_FORMAT_RGB565);
     lv_display_set_buffers(display, band, NULL, band_bytes, LV_DISPLAY_RENDER_MODE_PARTIAL);
     lv_display_set_flush_cb(display, flush);
@@ -698,6 +778,8 @@ void native_run(int woke_key)
     const bool online = native_net_configured();
     int64_t t0 = now_ms();
     if (kept) lighten(kept);
+    take_turn(kept);
+    boot_fit();
     bool loaded = kept && tn_load(s_tn, kept, err, sizeof err);
     if (kept && !loaded) ESP_LOGW(TAG, "the kept scene was refused: %s", err);
     free(kept);
