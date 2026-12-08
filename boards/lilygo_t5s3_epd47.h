@@ -135,9 +135,24 @@
 #define BOARD_BATTERY_ADC_CHANNEL  ADC_CHANNEL_3
 #define BOARD_BATTERY_DIVIDER      2
 
+/* ------------------------------------------------------------------ */
+/* Button: the user key on GPIO21, silkscreened SENSOR_VN              */
+/* ------------------------------------------------------------------ */
+/* The board's three keys are RST, STR_IO0 and SENSOR_VN. SENSOR_VN is the
+ * user key (the name is the classic-ESP32 board's GPIO39; on the S3 it is
+ * GPIO21): pulled up and shorted to ground when pressed (LilyGo-EPD47 reads it
+ * as BUTTON_1 on GPIO21, active low, and wakes on it with ext1 ANY_LOW).
+ * GPIO21 is an RTC pad on the S3, so it joins the ext1 deep-sleep wake mask and
+ * a press wakes the board (seen on hardware: wakeup_cause 3, "woke on 'right'
+ * button"). Reported as "right": a deck links it to the next page (wrap the
+ * last page back to the first, there is no other key). STR_IO0 (BOOT, GPIO0)
+ * is not a key here: it is the 74HCT4094 strobe, and holding it at reset
+ * enters download mode. */
+#define BOARD_BTN_RIGHT_PIN    21
+
 /* Not wired up yet: GT911 touch (0x5D) and PCF8563 RTC (0x51) on I2C SDA 18 /
  * SCL 17 with touch INT on GPIO47, the microSD slot (SPI CS 42, MOSI 15,
- * MISO 16, SCLK 11), the user button on GPIO21. */
+ * MISO 16, SCLK 11). */
 
 /* Board model -> default device id "LilyGoT5S3EPD47_<mac-suffix>". */
 #define TESSERAE_DEVICE_MODEL  "LilyGoT5S3EPD47"
