@@ -158,6 +158,7 @@ static void glass_rows(int32_t x, int32_t y, int32_t w, int32_t rows, const uint
 #if defined(LIT_GLASS_ROWS) && CONFIG_SPIRAM
 #define LIT_JPEG_BANDS 1
 #include "esp_jpeg_dec.h"
+#include "soc/soc_caps.h"
 
 /* A camera that has the glass (the renderer's words: its frames go to the
  * panel past the drawing everything else has) is decoded here, a strip of
@@ -229,6 +230,126 @@ static uint8_t *jpeg_whole(uint8_t *jpeg, size_t len, int *w, int *h)
     return px;
 }
 
+#if SOC_JPEG_DECODE_SUPPORTED
+#include "driver/jpeg_decode.h"
+
+/* A chip with a JPEG decoder of its own (the ESP32-P4) decodes a frame there:
+ * a whole one in the time the decoder above takes over a strip, and of any
+ * size, where the strips want sides that divide by eight. Its picture comes
+ * out with its sides made up to the decoder's blocks; the rows are closed up
+ * to the picture's own width here. NULL when the chip would not have it (a
+ * progressive JPEG, no memory), and the decoder above is asked. The caller
+ * frees what it is given. */
+static uint8_t *jpeg_chip(const uint8_t *jpeg, size_t len, int *w, int *h)
+{
+    static jpeg_decoder_handle_t dec;
+    static bool none;
+    if (none) return NULL;
+    if (!dec) {
+        const jpeg_decode_engine_cfg_t engine = {.timeout_ms = 500};
+        if (jpeg_new_decoder_engine(&engine, &dec) != ESP_OK) { dec = NULL; none = true; return NULL; }
+    }
+    jpeg_decode_picture_info_t info = {0};
+    if (jpeg_decoder_get_info(jpeg, (uint32_t)len, &info) != ESP_OK || !info.width || !info.height) return NULL;
+    const bool wide = info.sample_method == JPEG_DOWN_SAMPLING_YUV422 || info.sample_method == JPEG_DOWN_SAMPLING_YUV420;
+    const uint32_t stride = wide ? (info.width + 15) & ~15u : (info.width + 7) & ~7u;
+    const jpeg_decode_memory_alloc_cfg_t mem = {.buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER};
+    size_t got = 0;
+    uint8_t *px = jpeg_alloc_decoder_mem((size_t)((info.width + 15) & ~15u) * ((info.height + 15) & ~15u) * 2, &mem, &got);
+    if (!px) return NULL;
+    const jpeg_decode_cfg_t cfg = {.output_format = JPEG_DECODE_OUT_FORMAT_RGB565,
+                                   .rgb_order = JPEG_DEC_RGB_ELEMENT_ORDER_BGR,
+                                   .conv_std = JPEG_YUV_RGB_CONV_STD_BT601};
+    uint32_t out = 0;
+    if (jpeg_decoder_process(dec, &cfg, jpeg, (uint32_t)len, px, (uint32_t)got, &out) != ESP_OK ||
+        out < (uint32_t)stride * info.height * 2) {
+        free(px);
+        return NULL;
+    }
+    if (stride != info.width)
+        for (uint32_t y = 1; y < info.height; y++)
+            memmove(px + (size_t)y * info.width * 2, px + (size_t)y * stride * 2, (size_t)info.width * 2);
+    *w = (int)info.width;
+    *h = (int)info.height;
+    return px;
+}
+#else
+static uint8_t *jpeg_chip(const uint8_t *jpeg, size_t len, int *w, int *h)
+{
+    (void)jpeg; (void)len; (void)w; (void)h;
+    return NULL;
+}
+#endif
+
+/* The size each picture was last asked for, by its key: a chip that can
+ * scale a picture says so when it asks (native_net.c, "fit=1"), and the
+ * server may then send a smaller one, which is a fraction of the bytes and
+ * comes that much sooner. It is brought up to its place here. */
+static struct { char key[40]; int w, h; } s_asked[8];
+
+static void asked_note(const char *key, int w, int h)
+{
+    static int next;
+    int at = -1;
+    for (int i = 0; i < 8 && at < 0; i++)
+        if (strcmp(s_asked[i].key, key) == 0 || !s_asked[i].key[0]) at = i;
+    if (at < 0) at = next++ % 8;
+    snprintf(s_asked[at].key, sizeof s_asked[at].key, "%s", key);
+    s_asked[at].w = w;
+    s_asked[at].h = h;
+}
+
+#if SOC_PPA_SUPPORTED && SOC_JPEG_DECODE_SUPPORTED
+#include "driver/ppa.h"
+
+/* A picture that came smaller than its place, made the size of its place by
+ * the chip's pixel accelerator, which scales in sixteenths: the result can
+ * fall a few pixels short, and the renderer sets it in the middle. Takes
+ * `px` and gives back the picture to use, which may be the same one. */
+static uint8_t *fit_to_place(const char *key, uint8_t *px, int *w, int *h)
+{
+    static ppa_client_handle_t chip;
+    static bool none;
+    int aw = 0, ah = 0;
+    for (int i = 0; i < 8; i++)
+        if (strcmp(s_asked[i].key, key) == 0) { aw = s_asked[i].w; ah = s_asked[i].h; }
+    if (none || aw < 1 || ah < 1 || *w < 1 || *h < 1) return px;
+    int sixteenths = aw * 16 / *w;
+    if (ah * 16 / *h < sixteenths) sixteenths = ah * 16 / *h;
+    if (sixteenths <= 16) return px;   /* already its size, or larger */
+    const int ow = *w * sixteenths / 16, oh = *h * sixteenths / 16;
+    if (!chip) {
+        const ppa_client_config_t config = {.oper_type = PPA_OPERATION_SRM};
+        if (ppa_register_client(&config, &chip) != ESP_OK) { chip = NULL; none = true; return px; }
+    }
+    const jpeg_decode_memory_alloc_cfg_t mem = {.buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER};
+    size_t got = 0;
+    uint8_t *out = jpeg_alloc_decoder_mem((size_t)ow * oh * 2, &mem, &got);
+    if (!out) return px;
+    const ppa_srm_oper_config_t job = {
+        .in = {.buffer = px, .pic_w = (uint32_t)*w, .pic_h = (uint32_t)*h, .block_w = (uint32_t)*w,
+               .block_h = (uint32_t)*h, .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
+        .out = {.buffer = out, .buffer_size = (uint32_t)got, .pic_w = (uint32_t)ow, .pic_h = (uint32_t)oh,
+                .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
+        .rotation_angle = PPA_SRM_ROTATION_ANGLE_0,
+        .scale_x = sixteenths / 16.0f,
+        .scale_y = sixteenths / 16.0f,
+        .mode = PPA_TRANS_MODE_BLOCKING,
+    };
+    if (ppa_do_scale_rotate_mirror(chip, &job) != ESP_OK) { free(out); return px; }
+    free(px);
+    *w = ow;
+    *h = oh;
+    return out;
+}
+#else
+static uint8_t *fit_to_place(const char *key, uint8_t *px, int *w, int *h)
+{
+    (void)key; (void)w; (void)h;
+    return px;
+}
+#endif
+
 /* A camera's frame, as it came: onto the glass a strip at a time when the
  * camera has it, and whole to the renderer when it has not. The frame is kept
  * as it came, for the renderer to ask for whole (glass_frame, below). Takes
@@ -240,9 +361,20 @@ static void take_jpeg(const char *key, uint8_t *jpeg, size_t len)
     s_last_frame.len = len;
     snprintf(s_last_frame.key, sizeof s_last_frame.key, "%s", key);
     const int64_t t0 = esp_timer_get_time();
-    if (!jpeg_bands(key, jpeg, len)) {
-        int w = 0, h = 0;
-        uint8_t *px = jpeg_whole(jpeg, len, &w, &h);
+    int w = 0, h = 0;
+    uint8_t *px = jpeg_chip(jpeg, len, &w, &h);
+    if (px) {
+        px = fit_to_place(key, px, &w, &h);
+        s_cost.decode_us += esp_timer_get_time() - t0;
+        if (tn_glass_frame(s_tn, key, w, h)) {
+            tn_glass_lay(s_tn, 0, h, (uint16_t *)px);
+            free(px);
+        } else if (!tn_take_image(s_tn, key, w, h, px)) {
+            ESP_LOGW(TAG, "picture %s was not taken", key);
+            return;
+        }
+    } else if (!jpeg_bands(key, jpeg, len)) {
+        px = jpeg_whole(jpeg, len, &w, &h);
         if (!px || !tn_take_image(s_tn, key, w, h, px)) { ESP_LOGW(TAG, "picture %s was not taken", key); return; }
     }
     s_cost.pictures++;
@@ -256,7 +388,9 @@ static void glass_frame(const char *key, void *ctx)
     (void)ctx;
     if (!s_last_frame.jpeg || strcmp(s_last_frame.key, key) != 0) return;
     int w = 0, h = 0;
-    uint8_t *px = jpeg_whole(s_last_frame.jpeg, s_last_frame.len, &w, &h);
+    uint8_t *px = jpeg_chip(s_last_frame.jpeg, s_last_frame.len, &w, &h);
+    if (px) px = fit_to_place(key, px, &w, &h);
+    else px = jpeg_whole(s_last_frame.jpeg, s_last_frame.len, &w, &h);
     if (px) tn_take_image(s_tn, key, w, h, px);
 }
 #endif
@@ -590,6 +724,9 @@ static void on_image_wanted(const char *key, int32_t w, int32_t h, void *ctx)
         return;
     }
 #endif
+#ifdef LIT_JPEG_BANDS
+    asked_note(key, (int)w, (int)h);
+#endif
     if (!native_net_image(key, (int)w, (int)h, 0)) ESP_LOGW(TAG, "picture %s could not be asked for", key);
 }
 
@@ -664,6 +801,7 @@ static void take_messages(QueueHandle_t queue)
         } else if (msg.kind == NATIVE_MSG_JPEG) {
 #ifdef LIT_JPEG_BANDS
             if (msg.b) take_jpeg(msg.a, (uint8_t *)msg.b, (size_t)msg.n);
+            native_net_frame_shown(msg.a);
             msg.b = NULL;
 #endif
         } else if (msg.kind == NATIVE_MSG_SCENE) {

@@ -30,6 +30,7 @@
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "driver/ledc.h"
+#include "driver/ppa.h"
 #include "esp_cache.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
@@ -185,9 +186,41 @@ static void shown(int row_from, int row_to)
  * the chip's cache. Taken a whole column at a time it was most of a second
  * for a whole page. */
 #define TURN_ROWS 16
+
+/* The chip turns pictures itself (its pixel accelerator), and a block of any
+ * size is turned there in a fraction of the time the loop below takes: a
+ * whole page in a few milliseconds where the loop takes eighty. It reads the
+ * block from where it lies and writes it into the frame past the cache. A
+ * small block is quicker by hand, and the loop is still the way when the
+ * chip will not have one. */
+#define TURN_BY_CHIP_SIDE 64   /* thinner than this either way and the loop has it: quick by hand, and no shape for the accelerator */
+static bool turn_by_chip(int x, int y, int w, int rows, const uint16_t *px, int stride)
+{
+    static ppa_client_handle_t chip;
+    static bool none;
+    if (none) return false;
+    if (!chip) {
+        const ppa_client_config_t config = {.oper_type = PPA_OPERATION_SRM};
+        if (ppa_register_client(&config, &chip) != ESP_OK) { chip = NULL; none = true; return false; }
+    }
+    const ppa_srm_oper_config_t job = {
+        .in = {.buffer = px, .pic_w = (uint32_t)stride, .pic_h = (uint32_t)rows, .block_w = (uint32_t)w,
+               .block_h = (uint32_t)rows, .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
+        .out = {.buffer = s_frame, .buffer_size = (uint32_t)PW * PH * 2, .pic_w = PW, .pic_h = PH,
+                .block_offset_x = (uint32_t)y, .block_offset_y = (uint32_t)(PH - x - w),
+                .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
+        .rotation_angle = PPA_SRM_ROTATION_ANGLE_90,
+        .scale_x = 1.0f,
+        .scale_y = 1.0f,
+        .mode = PPA_TRANS_MODE_BLOCKING,
+    };
+    return ppa_do_scale_rotate_mirror(chip, &job) == ESP_OK;
+}
+
 static void turn(int x, int y, int w, int rows, const uint16_t *px, int stride)
 {
     if (!s_up || x < 0 || y < 0 || w < 1 || rows < 1 || x + w > EPD_WIDTH || y + rows > EPD_HEIGHT) return;
+    if (w >= TURN_BY_CHIP_SIDE && rows >= TURN_BY_CHIP_SIDE && turn_by_chip(x, y, w, rows, px, stride)) return;
     for (int r0 = 0; r0 < rows; r0 += TURN_ROWS) {
         const int n = rows - r0 < TURN_ROWS ? rows - r0 : TURN_ROWS;
         const uint16_t *from = px + (size_t)r0 * stride;

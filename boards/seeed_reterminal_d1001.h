@@ -43,6 +43,9 @@
 /* The panel shows a frame held in the chip's memory, so a camera's rows can
  * be written straight into it. */
 #define LIT_GLASS_ROWS 1
+/* A playing camera is fetched by a task of its own, so the next frame is on
+ * its way while the last is shown (native_net.c). */
+#define LIT_CAMERA_TASK 1
 
 /* The panel as it is made: 800 across and 1280 down, upright. */
 #define LCD_PANEL_W        800

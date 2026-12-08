@@ -33,3 +33,29 @@ CONFIG_ESP_MAIN_TASK_AFFINITY_CPU1=y
 # band and the panel's frame are megabytes of PSRAM walked end to end.
 CONFIG_CACHE_L2_CACHE_256KB=y
 CONFIG_CACHE_L2_CACHE_LINE_128B=y
+
+# Everything this board hears comes through the Wi-Fi chip over SDIO, a hop
+# that makes each round trip dear, and the stock 5.7 KB window made a
+# camera's frame many of them. The window is 16 KB and no more, because of
+# how the link reads: a whole burst into one block of the chip's own memory,
+# grown to the largest burst yet, and the board is stopped with an assert
+# when there is no block that large. This chip never has one over 27 KB. At
+# 32 KB a playing camera stopped the board inside two minutes. (The link's
+# other way of reading, a packet at a time, is not open to us: the Wi-Fi
+# chip's firmware reads the first way, and the two must agree.)
+CONFIG_LWIP_TCP_WND_DEFAULT=16384
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=11520
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=24
+CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=48
+
+# What the link has read waits for lwIP in the link's own buffers, which are
+# the chip's own memory too, and a window's worth of them waiting was enough
+# to leave it none. Each packet is copied to one of lwIP's (PSRAM, by
+# CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP) as it arrives, and the link has its
+# buffer back at once.
+CONFIG_LWIP_L2_TO_L3_COPY=y
+# The chip's own memory is kept for those who must have it: anything over
+# 2 KB that can live in PSRAM does, and 64 KB is held back from ordinary use
+# (a quarter of a megabyte stopped the board starting at all).
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=2048
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536

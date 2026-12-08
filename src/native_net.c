@@ -23,6 +23,13 @@
 #else
 #define NATIVE_JPEG 0
 #endif
+#include "soc/soc_caps.h"
+#if NATIVE_JPEG && SOC_PPA_SUPPORTED && SOC_JPEG_DECODE_SUPPORTED
+#define NATIVE_FIT 1
+#else
+#define NATIVE_FIT 0
+#endif
+#include "freertos/semphr.h"
 #include "native_run.h"
 #include "net_rest.h"
 #include "native_store.h"
@@ -313,18 +320,20 @@ static esp_http_client_handle_t s_image_client;
 static int s_stream_waits_ms = 150;        /* how long a read of the event stream waits */
 static int64_t s_last_image_ms = -100000;   /* when a picture last came: a camera is playing */
 
-static void close_image_client(void)
+static void close_picture_client(esp_http_client_handle_t *cli)
 {
-    if (s_image_client) {
-        esp_http_client_cleanup(s_image_client);
-        s_image_client = NULL;
+    if (*cli) {
+        esp_http_client_cleanup(*cli);
+        *cli = NULL;
     }
 }
 
-/* One GET on the kept connection: the status, and the body whole in *body
+static void close_image_client(void) { close_picture_client(&s_image_client); }
+
+/* One GET on a kept connection: the status, and the body whole in *body
  * (the caller frees it). A server that closed the connection since the last
  * picture is asked once more on a new one. */
-static int image_get(const char *what, uint8_t **body, size_t *len, bool *jpeg)
+static int picture_get(esp_http_client_handle_t *cli, const char *what, uint8_t **body, size_t *len, bool *jpeg)
 {
     char url[320];
     native_url(url, sizeof url, what);
@@ -332,22 +341,22 @@ static int image_get(const char *what, uint8_t **body, size_t *len, bool *jpeg)
     *len = 0;
     *jpeg = false;
     for (int attempt = 0; attempt < 2; attempt++) {
-        if (!s_image_client) {
+        if (!(*cli)) {
             /* A dashboard is rendered when it is asked for, which takes the server a while. */
-            s_image_client = open_client(url, HTTP_METHOD_GET, 25000, NULL);
-            if (!s_image_client) return 0;
-        } else if (esp_http_client_set_url(s_image_client, url) != ESP_OK) {
-            close_image_client();
+            (*cli) = open_client(url, HTTP_METHOD_GET, 25000, NULL);
+            if (!(*cli)) return 0;
+        } else if (esp_http_client_set_url((*cli), url) != ESP_OK) {
+            close_picture_client(cli);
             continue;
         }
-        if (set_device_auth(s_image_client) != ESP_OK || esp_http_client_open(s_image_client, 0) != ESP_OK) {
-            close_image_client();
+        if (set_device_auth((*cli)) != ESP_OK || esp_http_client_open((*cli), 0) != ESP_OK) {
+            close_picture_client(cli);
             continue;
         }
-        const int64_t length = esp_http_client_fetch_headers(s_image_client);
-        const int status = esp_http_client_get_status_code(s_image_client);
+        const int64_t length = esp_http_client_fetch_headers((*cli));
+        const int status = esp_http_client_get_status_code((*cli));
         if (length < 0 || status <= 0) {
-            close_image_client();
+            close_picture_client(cli);
             continue;
         }
         size_t used = 0;
@@ -357,7 +366,7 @@ static int image_get(const char *what, uint8_t **body, size_t *len, bool *jpeg)
         bool whole = false;
         if (buf) {
             while (used < (size_t)length) {
-                int n = esp_http_client_read(s_image_client, (char *)buf + used, (int)((size_t)length - used));
+                int n = esp_http_client_read((*cli), (char *)buf + used, (int)((size_t)length - used));
                 if (n <= 0) break;
                 used += (size_t)n;
             }
@@ -367,14 +376,14 @@ static int image_get(const char *what, uint8_t **body, size_t *len, bool *jpeg)
             char spill[256];
             int64_t left = length;
             while (left > 0) {
-                int n = esp_http_client_read(s_image_client, spill, left > (int64_t)sizeof spill ? (int)sizeof spill : (int)left);
+                int n = esp_http_client_read((*cli), spill, left > (int64_t)sizeof spill ? (int)sizeof spill : (int)left);
                 if (n <= 0) break;
                 left -= n;
             }
             whole = left == 0;
         }
         /* Anything not read to its end leaves the connection in the middle of an answer. */
-        if (!whole) close_image_client();
+        if (!whole) close_picture_client(cli);
         if (buf && !whole) {
             free(buf);
             buf = NULL;
@@ -387,6 +396,11 @@ static int image_get(const char *what, uint8_t **body, size_t *len, bool *jpeg)
         return status;
     }
     return 0;
+}
+
+static int image_get(const char *what, uint8_t **body, size_t *len, bool *jpeg)
+{
+    return picture_get(&s_image_client, what, body, len, jpeg);
 }
 
 #if NATIVE_JPEG
@@ -430,8 +444,10 @@ static void fetch_image(const image_ask_t *ask)
 {
     char what[176];
     const bool ask_jpeg = NATIVE_JPEG && ask->inks == 0;
-    snprintf(what, sizeof what, "image/%s?w=%d&h=%d&inks=%d%s", ask->key, ask->w, ask->h, ask->inks,
-             ask_jpeg ? "&fmt=jpeg" : "");
+    /* "fit=1": this chip scales a picture up to its place itself (the
+     * ESP32-P4's pixel accelerator), so a smaller one may be sent. */
+    snprintf(what, sizeof what, "image/%s?w=%d&h=%d&inks=%d%s%s", ask->key, ask->w, ask->h, ask->inks,
+             ask_jpeg ? "&fmt=jpeg" : "", ask_jpeg && NATIVE_FIT ? "&fit=1" : "");
     const size_t want = (size_t)ask->w * ask->h * (ask->inks == 0 ? 2 : 1);
     uint8_t *body = NULL, *px = NULL;
     size_t len = 0;
@@ -465,6 +481,116 @@ static void fetch_image(const image_ask_t *ask)
     to_ui_n(NATIVE_MSG_IMAGE, strdup(ask->key), (char *)px, (ask->w << 16) | ask->h);
     s_posting = false;
 }
+
+#if defined(LIT_CAMERA_TASK) && NATIVE_JPEG
+/* ---------- a playing camera's own road ----------
+ *
+ * A camera that has the glass is fetched by a task of its own, on a
+ * connection of its own. The renderer asks for the next frame when it has
+ * shown the last, so on the one connection a frame was fetched, then shown,
+ * then asked for again, each waiting on the one before; and a tap waited
+ * behind whichever picture was on its way. Here the next frame is on the
+ * road while the last is being shown.
+ *
+ * The renderer's asks are still what keeps it going: a key asked for twice
+ * within a second is a camera playing, and it is fetched for as long as the
+ * asks keep coming. No more than one frame is ever waiting for the UI, so
+ * what is shown is never more than a frame behind what was fetched. */
+#define CAMERA_ASKS_WITHIN_MS 1000
+static struct {
+    SemaphoreHandle_t lock;
+    TaskHandle_t task;
+    image_ask_t ask;          /* the camera being played */
+    int64_t asked_ms, before_ms;   /* its last ask, and the one before */
+} s_camera;
+static atomic_int s_camera_ahead;   /* frames handed to the UI and not yet shown */
+
+/* An ask the camera's task answers: true, and the connection's own task has
+ * nothing to do. */
+static bool camera_takes(const image_ask_t *ask)
+{
+    if (!s_camera.task || ask->inks != 0 || !atomic_load(&s_jpeg_as_it_came)) return false;
+    bool ours = false;
+    xSemaphoreTake(s_camera.lock, portMAX_DELAY);
+    const int64_t now = now_ms();
+    const bool playing = now - s_camera.asked_ms < CAMERA_ASKS_WITHIN_MS;
+    const bool same = strcmp(s_camera.ask.key, ask->key) == 0;
+    if (same || !playing) {
+        s_camera.before_ms = same ? s_camera.asked_ms : -100000;
+        s_camera.asked_ms = now;
+        s_camera.ask = *ask;
+        /* The first ask goes the ordinary way; the second says it plays. */
+        ours = same && now - s_camera.before_ms < CAMERA_ASKS_WITHIN_MS;
+    }
+    xSemaphoreGive(s_camera.lock);
+    if (ours) xTaskNotifyGive(s_camera.task);
+    return ours;
+}
+
+static void camera_task(void *arg)
+{
+    (void)arg;
+    esp_http_client_handle_t cli = NULL;
+    int frames = 0;
+    int64_t fetch_ms = 0, bytes = 0, said_ms = now_ms();
+    for (;;) {
+        xSemaphoreTake(s_camera.lock, portMAX_DELAY);
+        const image_ask_t ask = s_camera.ask;
+        const bool playing = now_ms() - s_camera.asked_ms < CAMERA_ASKS_WITHIN_MS;
+        xSemaphoreGive(s_camera.lock);
+        if (!playing || !atomic_load(&s_jpeg_as_it_came)) {
+            atomic_store(&s_camera_ahead, 0);
+            close_picture_client(&cli);
+            frames = 0;
+            fetch_ms = bytes = 0;
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            said_ms = now_ms();
+            continue;
+        }
+        if (atomic_load(&s_camera_ahead) >= 2) {   /* one being shown, one waiting */
+            vTaskDelay(pdMS_TO_TICKS(2));
+            continue;
+        }
+        char what[176];
+        snprintf(what, sizeof what, "image/%s?w=%d&h=%d&inks=0&fmt=jpeg%s", ask.key, ask.w, ask.h,
+                 NATIVE_FIT ? "&fit=1" : "");
+        uint8_t *body = NULL;
+        size_t len = 0;
+        bool jpeg = false;
+        const int64_t t0 = now_ms();
+        const int status = picture_get(&cli, what, &body, &len, &jpeg);
+        if (!body || !jpeg) {
+            free(body);
+            if (status != 200) vTaskDelay(pdMS_TO_TICKS(250));   /* no camera just now, or no server */
+            continue;
+        }
+        fetch_ms += now_ms() - t0;
+        bytes += (int64_t)len;
+        frames++;
+        atomic_fetch_add(&s_camera_ahead, 1);
+        to_ui_n(NATIVE_MSG_JPEG, strdup(ask.key), (char *)body, (int32_t)len);
+        if (now_ms() - said_ms >= 10000) {
+            ESP_LOGI(TAG, "camera %s: %d frames in %lld s, %lld ms and %lld bytes each on the road", ask.key, frames,
+                     (now_ms() - said_ms) / 1000, fetch_ms / frames, bytes / frames);
+            frames = 0;
+            fetch_ms = bytes = 0;
+            said_ms = now_ms();
+        }
+    }
+}
+
+void native_net_frame_shown(const char *key)
+{
+    bool ours = false;
+    if (!s_camera.lock) return;
+    xSemaphoreTake(s_camera.lock, portMAX_DELAY);
+    ours = strcmp(s_camera.ask.key, key) == 0;
+    xSemaphoreGive(s_camera.lock);
+    if (ours && atomic_load(&s_camera_ahead) > 0) atomic_fetch_sub(&s_camera_ahead, 1);
+}
+#else
+void native_net_frame_shown(const char *key) { (void)key; }
+#endif
 
 static void stream_close(void)
 {
@@ -671,6 +797,9 @@ bool native_net_image(const char *key, int w, int h, int inks)
     if (!s_images || w <= 0 || h <= 0 || w > 0xFFFF || h > 0xFFFF) return false;
     image_ask_t ask = {.w = w, .h = h, .inks = inks};
     snprintf(ask.key, sizeof ask.key, "%s", key);
+#if defined(LIT_CAMERA_TASK) && NATIVE_JPEG
+    if (camera_takes(&ask)) return true;
+#endif
     return xQueueSend(s_images, &ask, 0) == pdTRUE;
 }
 
@@ -693,6 +822,11 @@ void native_net_start(QueueHandle_t to_ui_queue, uint32_t scene_crc)
         return;
     }
     s_data[0] = '\0';
+#if defined(LIT_CAMERA_TASK) && NATIVE_JPEG
+    s_camera.lock = xSemaphoreCreateMutex();
+    s_camera.asked_ms = s_camera.before_ms = -100000;
+    if (s_camera.lock) xTaskCreatePinnedToCore(camera_task, "native_cam", 8 * 1024, NULL, 4, &s_camera.task, 0);
+#endif
 #if defined(LIT_GLASS_ROWS) && !CONFIG_FREERTOS_UNICORE
     /* On the first core, with Wi-Fi: the second is the renderer's, which
      * puts a camera's frame on the glass while the next is fetched here. */

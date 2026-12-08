@@ -83,3 +83,7 @@ void native_net_action(const char *id, const char *value_json);
  * comes back as a NATIVE_MSG_IMAGE, with no pixels when there is none. False
  * when it could not even be asked for. Safe from the UI task. */
 bool native_net_image(const char *key, int w, int h, int inks);
+/* The UI has shown a JPEG it was handed for `key`. A board whose playing
+ * camera has a task of its own (LIT_CAMERA_TASK) fetches the next frame
+ * while one is being shown, and goes by this to stay no further ahead. */
+void native_net_frame_shown(const char *key);
