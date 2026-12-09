@@ -414,6 +414,24 @@ holds nothing and declines each stroke so the existing v2/v1 paths handle it
 exactly as they do today; swallowing it would disable working touch on every
 device with the flag off.
 
+### Always-on and battery safety
+
+`config.always_on` is an operator-controlled mode, not a battery-powered
+default. Keep it **off** for normal battery operation so the device can return
+to deep sleep between polls. Enable it only when the panel is continuously
+powered, such as during USB bench testing or when it is permanently docked.
+
+The firmware still advertises whether the hardware can stay awake through
+`can_stay_awake` and retracts that capability when a measurable battery reaches
+the critical threshold. Boards with no battery-sense hardware cannot protect a
+cell this way, so their `always_on` setting requires extra care. Changing the
+setting takes effect on the next `/status` poll; no reflash is needed.
+
+For USB-only testing with a removable battery, disconnect the cell physically
+and use `always_on` temporarily. Before reconnecting the battery, disable
+`always_on` and verify the device is using the normal battery-aware firmware
+build; do not use a bench image that disables battery sensing.
+
 Geometry comes from the contract's shared `primitives.json`, which the server's
 canvas preview draws from too — that shared source of truth is what makes the
 device output match the preview, and geometry drift is the main fidelity risk.
