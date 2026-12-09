@@ -56,6 +56,11 @@
 /* Its pixel accelerator scales a camera's frame to its place and turns it
  * onto the panel in one pass, when nothing lies over it (lit_glass_scaled). */
 #define LIT_GLASS_SCALED 1
+/* The panel reads its frame from two frames end to end in PSRAM, from
+ * anywhere along them: a page slides by the panel reading from further
+ * along, not by the page being written onto the glass at each step
+ * (lit_glass_slide_begin; the esp_lcd patch). 2 MB more than one frame. */
+#define LIT_GLASS_SLIDE 1
 
 /* The panel as it is made: 800 across and 1280 down, upright. */
 #define LCD_PANEL_W        800

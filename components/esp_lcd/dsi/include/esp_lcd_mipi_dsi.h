@@ -127,6 +127,27 @@ esp_err_t esp_lcd_new_panel_dpi(esp_lcd_dsi_bus_handle_t bus, const esp_lcd_dpi_
 esp_err_t esp_lcd_dpi_panel_get_frame_buffer(esp_lcd_panel_handle_t dpi_panel, uint32_t fb_num, void **fb0, ...);
 
 /**
+ * TESSERAE patch. With one frame buffer: use `frame`, `span` bytes long (at least a frame, 8-byte aligned,
+ * from PSRAM the DMA can read), in its place, and free the one the driver allocated. Call it after
+ * esp_lcd_new_panel_dpi() and before esp_lcd_panel_init(), while nothing reads the frame. `frame` is the
+ * frame buffer from then on (esp_lcd_dpi_panel_get_frame_buffer) and where frames start.
+ */
+esp_err_t esp_lcd_dpi_panel_adopt_frame(esp_lcd_panel_handle_t dpi_panel, void *frame, size_t span);
+
+/**
+ * TESSERAE patch. With one frame buffer: the next frame is read from `from`, a whole frame inside it
+ * (8-byte aligned), and every frame after it until asked again. It takes effect when the frame being read
+ * is over, so no frame is half from one place and half from another. Callable from any task.
+ */
+esp_err_t esp_lcd_dpi_panel_set_scanout(esp_lcd_panel_handle_t dpi_panel, const void *from);
+
+/**
+ * TESSERAE patch. True while a place asked with esp_lcd_dpi_panel_set_scanout() has not been taken yet:
+ * the frame being read is still read from where it was.
+ */
+bool esp_lcd_dpi_panel_scanout_pending(esp_lcd_panel_handle_t dpi_panel);
+
+/**
  * @brief Set pre-defined pattern to the screen for testing or debugging purpose
  *
  * @param[in] dpi_panel MIPI DPI panel handle, returned from esp_lcd_new_panel_dpi()
