@@ -4230,6 +4230,13 @@ void app_main(void)
     if (c->device_token[0] == '\0') {
         char note[80] = {0};
         bootstrap_res_t br = rest_bootstrap(pw, ph, mac, &cfg_dirty, note, sizeof note);
+        /* A token from a code register is saved now, not at the end of the
+         * cycle: the code is spent on the server, so a reset or a dropped
+         * first frame before then would leave a panel that can never pair. */
+        if (br == BOOTSTRAP_OK && cfg_dirty) {
+            rest_config_save();
+            cfg_dirty = false;
+        }
         if (br != BOOTSTRAP_OK) {
             /* No token yet; rest_config sleep_s holds the backoff. The common
              * "waiting for admin" retry is not persisted (avoid flash wear);
