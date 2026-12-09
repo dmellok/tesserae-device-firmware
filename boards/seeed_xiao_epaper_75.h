@@ -33,12 +33,12 @@
 #define EPD_PIN_RST    38
 #define EPD_PIN_BUSY   4    /* active low: 0 = busy */
 
-/* TRMNL OG DIY front keys on the XIAO driver board.  They are active-low
- * and RTC-capable, so the native client can wake from deep sleep and report
- * them to Tesserae.  KEY3 is the stock firmware's refresh key. */
-#define BOARD_BTN_LEFT_PIN     2    /* KEY1 */
-#define BOARD_BTN_RIGHT_PIN    3    /* KEY2 */
-#define BOARD_BTN_REFRESH_PIN  5    /* KEY3 */
+/* TRMNL OG DIY front keys on the XIAO driver board. They follow the
+ * established XIAO driver-board convention: active-low, RTC-capable keys
+ * where KEY1 refreshes, KEY2 moves left, and KEY3 moves right. */
+#define BOARD_BTN_REFRESH_PIN  2    /* KEY1 */
+#define BOARD_BTN_LEFT_PIN     3    /* KEY2 */
+#define BOARD_BTN_RIGHT_PIN    5    /* KEY3 */
 
 #define EPD_SPI_HOST   SPI2_HOST
 #define EPD_SPI_HZ     (10 * 1000 * 1000)
