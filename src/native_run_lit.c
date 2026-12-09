@@ -25,6 +25,7 @@
 #include <time.h>
 
 #include "cJSON.h"
+#include "diag_run.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
@@ -969,17 +970,15 @@ static void boot_tick(void)
 /* The sheet's Restart key, tapped twice. The board starts again a moment
  * later, once the frame that says "Restarting" is on the glass. What memory
  * there was is said first: a board that is restarted because it has run
- * short leaves a line that says how short. */
+ * short leaves a line that says how short, and a note the server is sent on
+ * the first beat after (diag_run.h). */
 #define RESTART_AFTER_MS 400
 static int64_t s_restart_at_ms;
 
 static void on_restart(void *ctx)
 {
     (void)ctx;
-    ESP_LOGW(TAG, "restart asked from the sheet; heap free %u, least ever %u; the chip's own: %u free, largest block %u",
-             (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size(),
-             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    diag_run_note_restart();
     s_restart_at_ms = now_ms() + RESTART_AFTER_MS;
 }
 

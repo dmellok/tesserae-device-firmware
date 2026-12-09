@@ -631,6 +631,30 @@ static bool add_diag_report(cJSON *o, uint32_t *id_out)
     return true;
 }
 
+/* A restart someone asked for, and the memory there was just before it
+ * (diag_run.h), on every beat until one carrying it is accepted. Not a
+ * failure, so not "diag". */
+static bool add_restart_report(cJSON *o, uint32_t *id_out)
+{
+    diag_restart_t rep;
+    if (!diag_run_restart_report(&rep)) return false;
+    cJSON *d = cJSON_AddObjectToObject(o, "restart");
+    if (!d) return false;
+    cJSON_AddNumberToObject(d, "id", (double)rep.id);
+    cJSON_AddStringToObject(d, "asked", "sheet");
+    cJSON_AddNumberToObject(d, "at", (double)rep.at);
+    cJSON_AddNumberToObject(d, "free", (double)rep.memory.free);
+    cJSON_AddNumberToObject(d, "least", (double)rep.memory.least);
+    cJSON_AddNumberToObject(d, "internal_free", (double)rep.memory.internal_free);
+    cJSON_AddNumberToObject(d, "internal_largest", (double)rep.memory.internal_largest);
+    if (rep.has_psram) {
+        cJSON_AddNumberToObject(d, "psram_free", (double)rep.memory.psram_free);
+        cJSON_AddNumberToObject(d, "psram_largest", (double)rep.memory.psram_largest);
+    }
+    *id_out = rep.id;
+    return true;
+}
+
 /* Identity body shared by /discover and /register. Caller frees. */
 /* can_stay_awake: may this device be offered always-on mode?
  *
@@ -1299,8 +1323,9 @@ rest_status_t rest_post_status(int rssi, const char *ip,
     }
     add_collection_report(o);
     add_logs_capability(o);
-    uint32_t diag_id = 0;
+    uint32_t diag_id = 0, restart_id = 0;
     bool diag_sent = add_diag_report(o, &diag_id);
+    bool restart_sent = add_restart_report(o, &restart_id);
     char *body = cJSON_PrintUnformatted(o);
     cJSON_Delete(o);
     if (!body) return REST_NET_ERR;
@@ -1314,6 +1339,7 @@ rest_status_t rest_post_status(int rssi, const char *ip,
     free(body);
     /* Delivered: the server has the report, so stop sending it. */
     if (diag_sent && last_was_2xx()) diag_run_clear(diag_id);
+    if (restart_sent && last_was_2xx()) diag_run_restart_clear(restart_id);
     if (st == REST_RATELIMIT && s_retry_after > 0) out->retry_after_s = s_retry_after;
     if (st != REST_OK) return st;
 
