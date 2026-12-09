@@ -23,6 +23,12 @@ void lit_glass_blit(int x1, int y1, int x2, int y2, const uint8_t *px);
  * from one row's first pixel to the next's is `stride` pixels. One pass, and
  * `px` is left as it was. A camera's frames come this way. */
 void lit_glass_rows(int x, int y, int w, int rows, const uint16_t *px, int stride);
+/* On a board that sets LIT_GLASS_SCALED (a chip with a pixel accelerator):
+ * rows `from` to `from + rows - 1` of a picture `w` pixels wide, scaled by
+ * sixteenths/16, straight into the frame the panel shows with their top left
+ * at x, y. False when it could not be. And a block of the glass made black. */
+bool lit_glass_scaled(int x, int y, const uint16_t *px, int w, int from, int rows, int sixteenths);
+bool lit_glass_black(int x, int y, int w, int h);
 /* The backlight, 0 to 100. */
 void lit_glass_brightness(int percent);
 /* Where a finger is, in the glass's pixels. False when there is none. */
