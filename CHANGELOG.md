@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- A rolling title whose words come from a value goes round at its reading pace again. The renderer set a title's pace after its words, and LVGL keeps the pace a roll started with, so each title went round in the time worked out for the one before; after a restart the first title, which replaced an empty line, went round in 2 seconds. Seen on the D1001 after its update to 1.72.0. Renderer at tesserae-native 5df3815 (#36).
+
 ## [1.72.0] - 2026-12-10
 
 ### Added
