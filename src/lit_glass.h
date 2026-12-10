@@ -38,4 +38,17 @@ bool lit_glass_touch(int *x, int *y);
  * reading, and the glass never shows half of it (a board that defines
  * LIT_TEAR_FREE has it). */
 void lit_glass_wait_frame(int max_ms);
+/* On a board that sets LIT_GLASS_SLIDE: a page's slide moved by the panel
+ * itself (the renderer's host.slide_begin and the rest, which these are).
+ * begin: `coming`, RGB565 the size of the glass, `stride` pixels a row, is
+ * the page that slides in, from the right when `forward`; the glass shows
+ * the page that leaves. False when it cannot. step: the glass shows columns
+ * `at` to `at` + width - 1 of the two side by side, left then right. end:
+ * the glass keeps the page that came, and what is drawn after goes onto it. */
+bool lit_glass_slide_begin(const uint16_t *coming, int stride, bool forward);
+void lit_glass_slide_step(int at);
+void lit_glass_slide_end(void);
+/* Called from the loop: once the glass has been quiet a while after a slide,
+ * the page is moved to where the next slide the same way wants it. */
+void lit_glass_tidy(void);
 #endif

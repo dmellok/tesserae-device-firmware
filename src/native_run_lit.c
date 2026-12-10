@@ -344,6 +344,16 @@ static void own_memory_by_task(void) {}
 #define OWN_MEMORY_SAID_EARLY_MS 0
 #endif
 
+#ifdef LIT_GLASS_SLIDE
+static bool slide_begin(const uint16_t *coming, int32_t stride, bool forward, void *ctx)
+{
+    (void)ctx;
+    return lit_glass_slide_begin(coming, (int)stride, forward);
+}
+static void slide_step(int32_t at, void *ctx) { (void)ctx; lit_glass_slide_step((int)at); }
+static void slide_end(void *ctx) { (void)ctx; lit_glass_slide_end(); }
+#endif
+
 #if defined(LIT_GLASS_ROWS) && CONFIG_SPIRAM
 #define LIT_JPEG_BANDS 1
 #include "esp_jpeg_dec.h"
@@ -1548,6 +1558,9 @@ void native_run(int woke_key)
 #ifdef LIT_JPEG_BANDS
                       .glass_frame = glass_frame,
 #endif
+#ifdef LIT_GLASS_SLIDE
+                      .slide_begin = slide_begin, .slide_step = slide_step, .slide_end = slide_end,
+#endif
     };
     s_tn = tn_create(display, TN_GLASS_LCD, &host);
     if (!s_tn) stop("no memory for the renderer");
@@ -1625,6 +1638,9 @@ void native_run(int woke_key)
         boot_tick();
         light_cap_tick();
         restart_tick();
+#ifdef LIT_GLASS_SLIDE
+        lit_glass_tidy();
+#endif
         static int64_t cost_said_ms;
         if (now_ms() - cost_said_ms >= 10000) {
             if (s_cost.pictures >= 5) {

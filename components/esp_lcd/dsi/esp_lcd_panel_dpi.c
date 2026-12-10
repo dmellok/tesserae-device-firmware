@@ -14,6 +14,7 @@
 #include "esp_memory_utils.h"
 #include "esp_private/dw_gdma.h"
 #include "hal/color_hal.h"
+#include "hal/dw_gdma_ll.h"   // TESSERAE: the link item's source address, set from the ISR
 
 typedef struct esp_lcd_dpi_panel_t esp_lcd_dpi_panel_t;
 
@@ -43,6 +44,10 @@ struct esp_lcd_dpi_panel_t {
     esp_lcd_dpi_panel_color_trans_done_cb_t on_color_trans_done; // Callback invoked when color data transfer has finished
     esp_lcd_dpi_panel_refresh_done_cb_t on_refresh_done; // Callback invoked when one refresh operation finished (kinda like a vsync end)
     void *user_ctx; // User context for the callback
+    // TESSERAE: frame buffer 0 may be a longer span the user gave (esp_lcd_dpi_panel_adopt_frame), and a
+    // frame may be read from anywhere along it (esp_lcd_dpi_panel_set_scanout): taken at the next restart.
+    size_t fb0_span;                       // bytes of frame buffer 0
+    volatile uint32_t scanout_pending;     // where the next frame starts, 0 when nothing is asked
 };
 
 IRAM_ATTR
@@ -79,7 +84,14 @@ bool mipi_dsi_dma_trans_done_cb(dw_gdma_channel_handle_t chan, const dw_gdma_tra
         .is_valid = true,
         .is_last = true,
     };
-    dw_gdma_lli_set_block_markers(dw_gdma_link_list_get_item(link_list, 0), markers);
+    dw_gdma_lli_handle_t item = dw_gdma_link_list_get_item(link_list, 0);
+    // TESSERAE: a frame asked to start elsewhere does so from here; the frame just read was whole
+    uint32_t from = dpi_panel->scanout_pending;
+    if (from) {
+        dw_gdma_ll_lli_set_src_addr(item, from);
+        dpi_panel->scanout_pending = 0;
+    }
+    dw_gdma_lli_set_block_markers(item, markers);
     dw_gdma_channel_use_link_list(chan, link_list);
     dw_gdma_channel_enable_ctrl(chan, true);
 
@@ -240,6 +252,7 @@ esp_err_t esp_lcd_new_panel_dpi(esp_lcd_dsi_bus_handle_t bus, const esp_lcd_dpi_
                           err, TAG, "cache write back failed");
     }
     dpi_panel->fb_size = fb_size;
+    dpi_panel->fb0_span = fb_size;
     dpi_panel->bits_per_pixel = bits_per_pixel;
     dpi_panel->h_pixels = panel_config->video_timing.h_size;
     dpi_panel->v_pixels = panel_config->video_timing.v_size;
@@ -418,6 +431,38 @@ esp_err_t esp_lcd_dpi_panel_get_frame_buffer(esp_lcd_panel_handle_t panel, uint3
     }
     va_end(args);
     return ESP_OK;
+}
+
+// TESSERAE: see esp_lcd_mipi_dsi.h
+esp_err_t esp_lcd_dpi_panel_adopt_frame(esp_lcd_panel_handle_t panel, void *frame, size_t span)
+{
+    ESP_RETURN_ON_FALSE(panel && frame, ESP_ERR_INVALID_ARG, TAG, "invalid argument");
+    esp_lcd_dpi_panel_t *dpi_panel = __containerof(panel, esp_lcd_dpi_panel_t, base);
+    ESP_RETURN_ON_FALSE(dpi_panel->num_fbs == 1 && span >= dpi_panel->fb_size && ((uintptr_t)frame & 7) == 0,
+                        ESP_ERR_INVALID_ARG, TAG, "one frame buffer, a span at least that long, 8-byte aligned");
+    free(dpi_panel->fbs[0]);
+    dpi_panel->fbs[0] = frame;
+    dpi_panel->fb0_span = span;
+    return ESP_OK;
+}
+
+esp_err_t esp_lcd_dpi_panel_set_scanout(esp_lcd_panel_handle_t panel, const void *from)
+{
+    ESP_RETURN_ON_FALSE(panel, ESP_ERR_INVALID_ARG, TAG, "invalid argument");
+    esp_lcd_dpi_panel_t *dpi_panel = __containerof(panel, esp_lcd_dpi_panel_t, base);
+    const uintptr_t at = (uintptr_t)from, fb0 = (uintptr_t)dpi_panel->fbs[0];
+    ESP_RETURN_ON_FALSE(dpi_panel->num_fbs == 1 && (at & 7) == 0 && at >= fb0 &&
+                        at + dpi_panel->fb_size <= fb0 + dpi_panel->fb0_span,
+                        ESP_ERR_INVALID_ARG, TAG, "a whole frame inside frame buffer 0, 8-byte aligned");
+    dpi_panel->scanout_pending = (uint32_t)at;
+    return ESP_OK;
+}
+
+bool esp_lcd_dpi_panel_scanout_pending(esp_lcd_panel_handle_t panel)
+{
+    if (!panel) return false;
+    esp_lcd_dpi_panel_t *dpi_panel = __containerof(panel, esp_lcd_dpi_panel_t, base);
+    return dpi_panel->scanout_pending != 0;
 }
 
 static esp_err_t dpi_panel_init(esp_lcd_panel_t *panel)
