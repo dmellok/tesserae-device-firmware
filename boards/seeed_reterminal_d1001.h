@@ -53,6 +53,9 @@
 /* A playing camera is fetched by a task of its own, so the next frame is on
  * its way while the last is shown (native_net.c). */
 #define LIT_CAMERA_TASK 1
+/* Its pixel accelerator scales a camera's frame to its place and turns it
+ * onto the panel in one pass, when nothing lies over it (lit_glass_scaled). */
+#define LIT_GLASS_SCALED 1
 
 /* The panel as it is made: 800 across and 1280 down, upright. */
 #define LCD_PANEL_W        800

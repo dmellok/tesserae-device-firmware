@@ -234,6 +234,59 @@ static bool turn_by_chip(int x, int y, int w, int rows, const uint16_t *px, int 
     return ppa_do_scale_rotate_mirror(chip, &job) == ESP_OK;
 }
 
+/* A block of the page made black in the frame, by the accelerator. */
+bool lit_glass_black(int x, int y, int w, int h)
+{
+    static ppa_client_handle_t chip;
+    if (w < 1 || h < 1) return true;
+    if (!s_up || x < 0 || y < 0 || x + w > EPD_WIDTH || y + h > EPD_HEIGHT) return false;
+    if (!chip) {
+        const ppa_client_config_t config = {.oper_type = PPA_OPERATION_FILL, .data_burst_length = PPA_DATA_BURST_LENGTH_64};
+        if (ppa_register_client(&config, &chip) != ESP_OK) { chip = NULL; return false; }
+    }
+    const ppa_fill_oper_config_t job = {
+        .out = {.buffer = s_frame, .buffer_size = (uint32_t)PW * PH * 2, .pic_w = PW, .pic_h = PH,
+                .block_offset_x = (uint32_t)y, .block_offset_y = (uint32_t)(PH - x - w),
+                .fill_cm = PPA_FILL_COLOR_MODE_RGB565},
+        .fill_block_w = (uint32_t)h,
+        .fill_block_h = (uint32_t)w,
+        .fill_color_val = 0,
+        .mode = PPA_TRANS_MODE_BLOCKING,
+    };
+    return ppa_do_fill(chip, &job) == ESP_OK;
+}
+
+/* Rows of a camera's frame scaled and turned in one pass of the accelerator,
+ * straight into the frame the panel shows: it reads the small picture the
+ * chip decoded and writes each pixel of the panel once. Scaling the frame to
+ * its place first and then turning that read and wrote the whole place twice
+ * more: 68 ms a frame for a 1280 x 720 camera, where this takes 19. */
+bool lit_glass_scaled(int x, int y, const uint16_t *px, int w, int from, int rows, int sixteenths)
+{
+    static ppa_client_handle_t chip;
+    static bool none;
+    const int ow = w * sixteenths / 16, oh = rows * sixteenths / 16;
+    if (none || !s_up || sixteenths < 16 || w < 1 || rows < 1 || from < 0 || x < 0 || y < 0 ||
+        x + ow > EPD_WIDTH || y + oh > EPD_HEIGHT)
+        return false;
+    if (!chip) {
+        const ppa_client_config_t config = {.oper_type = PPA_OPERATION_SRM, .data_burst_length = PPA_DATA_BURST_LENGTH_64};
+        if (ppa_register_client(&config, &chip) != ESP_OK) { chip = NULL; none = true; return false; }
+    }
+    const ppa_srm_oper_config_t job = {
+        .in = {.buffer = px, .pic_w = (uint32_t)w, .pic_h = (uint32_t)(from + rows), .block_w = (uint32_t)w,
+               .block_h = (uint32_t)rows, .block_offset_y = (uint32_t)from, .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
+        .out = {.buffer = s_frame, .buffer_size = (uint32_t)PW * PH * 2, .pic_w = PW, .pic_h = PH,
+                .block_offset_x = (uint32_t)y, .block_offset_y = (uint32_t)(PH - x - ow),
+                .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
+        .rotation_angle = PPA_SRM_ROTATION_ANGLE_90,
+        .scale_x = sixteenths / 16.0f,
+        .scale_y = sixteenths / 16.0f,
+        .mode = PPA_TRANS_MODE_BLOCKING,
+    };
+    return ppa_do_scale_rotate_mirror(chip, &job) == ESP_OK;
+}
+
 static void turn(int x, int y, int w, int rows, const uint16_t *px, int stride)
 {
     if (!s_up || x < 0 || y < 0 || w < 1 || rows < 1 || x + w > EPD_WIDTH || y + rows > EPD_HEIGHT) return;
@@ -264,6 +317,12 @@ void lit_glass_blit(int x1, int y1, int x2, int y2, const uint8_t *px)
 
 void lit_glass_rows(int x, int y, int w, int rows, const uint16_t *px, int stride)
 {
+    /* A camera's rows: a band as wide as the camera and a few dozen rows
+     * high is a column of the panel 1280 rows long, which by hand is a cache
+     * flush of 2 MB besides the turn. */
+    if (s_up && x >= 0 && y >= 0 && x + w <= EPD_WIDTH && y + rows <= EPD_HEIGHT && w >= TURN_BY_CHIP_SIDE && rows >= 8 &&
+        turn_by_chip(x, y, w, rows, px, stride))
+        return;
     turn(x, y, w, rows, px, stride);
 }
 

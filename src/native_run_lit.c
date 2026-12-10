@@ -19,6 +19,7 @@
 #ifdef BOARD_LIT_GLASS
 
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,6 +65,7 @@ static tn_t *s_tn;
  * still on its way while this one is put on the glass. */
 static int64_t s_ask_after_ms, s_asked_ms;
 static struct { char key[40]; int w, h; bool waiting; } s_held_ask;
+static char s_paced_key[40];   /* the camera whose asks wait on s_ask_after_ms */
 static bool s_scene_stands;   /* a scene of the server's is on the glass */
 #if CONFIG_SPIRAM
 static int64_t s_dark_since_ms;   /* the light was put out for a write, and the renderer has not yet set it */
@@ -72,12 +74,49 @@ static int32_t s_clock_offset_s;
 static int s_let_go;   /* camera frames let go unseen during gestures, counted up for ever */
 
 static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
+
+/* The most light the glass is given, in percent of what the page asks for,
+ * set over the serial line ({"tesserae":"setup","cmd":"light","level":20}):
+ * for measuring a glass with a camera, which a bright glass blinds. Kept in
+ * memory only: a restart gives the glass its full light again. */
+static atomic_int s_light_cap = 100;
+static int s_light_wanted = 100, s_light_capped = -1;
+
+static void glass_light(int percent)
+{
+    s_light_wanted = percent;
+    s_light_capped = atomic_load(&s_light_cap);
+    lit_glass_brightness(percent * s_light_capped / 100);
+}
+
+void serial_light_cap(int percent)
+{
+    atomic_store(&s_light_cap, percent < 1 ? 1 : percent > 100 ? 100 : percent);
+}
+
+/* A cap that changed since the light was last set, applied (the main loop). */
+static void light_cap_tick(void)
+{
+    if (atomic_load(&s_light_cap) != s_light_capped) glass_light(s_light_wanted);
+}
 static uint32_t tick(void) { return (uint32_t)now_ms(); }
 
 /* What the glass has cost lately, for the line the loop says every ten
  * seconds while pictures are coming: repaints, the time they took, and how
  * much of it was putting the pixels on the panel. */
 static struct { int repaints, pictures; int64_t repaint_ms, flush_ms, worst_ms, picture_us, rows_us, decode_us; } s_cost;
+/* Pictures taken, by key: with several cameras on a page, what each got. */
+static struct { char key[24]; int n; } s_cost_keys[6];
+
+static void cost_key(const char *key)
+{
+    for (int i = 0; i < 6; i++)
+        if (!s_cost_keys[i].key[0] || strncmp(s_cost_keys[i].key, key, sizeof s_cost_keys[i].key - 1) == 0) {
+            snprintf(s_cost_keys[i].key, sizeof s_cost_keys[i].key, "%s", key);
+            s_cost_keys[i].n++;
+            return;
+        }
+}
 
 /* Which way the glass is mounted. The scene a screen is handed says
  * ("_turn": 0, 90, 180 or 270, a quarter turn clockwise each; the server
@@ -320,8 +359,30 @@ static void own_memory_by_task(void) {}
 static struct { char key[40]; uint8_t *jpeg; size_t len; } s_last_frame;   /* the camera's last frame, as it came */
 
 /* True when the frame went to the glass a strip at a time. */
+/* A JPEG's sides, from its frame header; false when there is none. */
+static bool jpeg_sides(const uint8_t *jpeg, size_t len, int *w, int *h)
+{
+    for (size_t i = 2; i + 9 < len;) {
+        if (jpeg[i] != 0xFF) return false;
+        const uint8_t m = jpeg[i + 1];
+        if (m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC) {
+            *h = jpeg[i + 5] << 8 | jpeg[i + 6];
+            *w = jpeg[i + 7] << 8 | jpeg[i + 8];
+            return true;
+        }
+        i += 2 + (size_t)(jpeg[i + 2] << 8 | jpeg[i + 3]);
+    }
+    return false;
+}
+
 static bool jpeg_bands(const char *key, uint8_t *jpeg, size_t len)
 {
+    /* Only the camera that has the glass is put there, and only a frame
+     * whose sides divide by eight is decoded in strips: the decoder turns
+     * any other down, and says so, every frame. */
+    const char *glass = tn_glass_key(s_tn);
+    int sw = 0, sh = 0;
+    if (!glass || strcmp(glass, key) != 0 || !jpeg_sides(jpeg, len, &sw, &sh) || sw % 8 || sh % 8) return false;
     static jpeg_dec_handle_t dec;
     static uint8_t *out;
     static int out_len;
@@ -453,63 +514,265 @@ static void asked_note(const char *key, int w, int h)
 #include "driver/ppa.h"
 #include "esp_cache.h"
 
-/* A picture that came smaller than its place, made the size of its place by
- * the chip's pixel accelerator, which scales in sixteenths: the result can
- * fall a few pixels short, and is set in the middle of its place. Takes
- * `px` and gives back the picture to use, which may be the same one. */
-static uint8_t *fit_to_place(const char *key, uint8_t *px, int *w, int *h)
+/* A picture that came smaller than its place is made the size of its place
+ * by the chip's pixel accelerator, which scales in sixteenths: the result can
+ * fall a few pixels short, and is set in the middle of its place. The place's
+ * size and the sixteenths, or false when the picture is its place's size
+ * already, or larger. */
+static bool place_of(const char *key, int w, int h, int *aw_out, int *ah_out, int *sixteenths_out)
 {
-    static ppa_client_handle_t chip;
-    static bool none;
     int aw = 0, ah = 0;
     for (int i = 0; i < 8; i++)
         if (strcmp(s_asked[i].key, key) == 0) { aw = s_asked[i].w; ah = s_asked[i].h; }
-    if (none || aw < 1 || ah < 1 || *w < 1 || *h < 1) return px;
-    if (*w > aw || *h > ah || (*w == aw && *h == ah)) return px;   /* its size already, or larger */
-    int sixteenths = aw * 16 / *w;
-    if (ah * 16 / *h < sixteenths) sixteenths = ah * 16 / *h;
+    if (aw < 1 || ah < 1 || w < 1 || h < 1 || w > aw || h > ah || (w == aw && h == ah)) return false;
+    int sixteenths = aw * 16 / w;
+    if (ah * 16 / h < sixteenths) sixteenths = ah * 16 / h;
     if (sixteenths < 16) sixteenths = 16;
-    const int ow = *w * sixteenths / 16, oh = *h * sixteenths / 16;
+    *aw_out = aw;
+    *ah_out = ah;
+    *sixteenths_out = sixteenths;
+    return true;
+}
+
+/* Rows `from` to `from + rows - 1` of `px` (w pixels wide) scaled into
+ * `out`, a picture of out_w x out_h, with their top left at ox, oy. */
+static bool scale_block(const uint8_t *px, int w, int from, int rows, uint8_t *out, size_t got, int out_w, int out_h,
+                        int ox, int oy, int sixteenths)
+{
+    static ppa_client_handle_t chip;
+    static bool none;
+    if (none) return false;
     if (!chip) {
         const ppa_client_config_t config = {.oper_type = PPA_OPERATION_SRM, .data_burst_length = PPA_DATA_BURST_LENGTH_64};
-        if (ppa_register_client(&config, &chip) != ESP_OK) { chip = NULL; none = true; return px; }
+        if (ppa_register_client(&config, &chip) != ESP_OK) { chip = NULL; none = true; return false; }
     }
-    /* The picture given back is the place's size to the pixel, with the
-     * scaled one in its middle and black in what is left over (the memory
-     * comes zeroed). A picture a few pixels short of its place was taken for
-     * another picture: the camera lost the glass, an exact one was fetched
-     * the slow way, the camera had the glass again, and so on round. */
-    const jpeg_decode_memory_alloc_cfg_t mem = {.buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER};
-    size_t got = 0;
-    uint8_t *out = jpeg_alloc_decoder_mem((size_t)aw * ah * 2, &mem, &got);
-    if (!out) return px;
-    /* The zeros are written out to the memory before the accelerator has it:
-     * it drops what the cache holds of the rows it writes, and the zeros of
-     * the margins beside the picture went with them, leaving whatever was in
-     * that memory before as coloured lines. */
-    esp_cache_msync(out, got, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
     const ppa_srm_oper_config_t job = {
-        .in = {.buffer = px, .pic_w = (uint32_t)*w, .pic_h = (uint32_t)*h, .block_w = (uint32_t)*w,
-               .block_h = (uint32_t)*h, .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
-        .out = {.buffer = out, .buffer_size = (uint32_t)got, .pic_w = (uint32_t)aw, .pic_h = (uint32_t)ah,
-                .block_offset_x = (uint32_t)((aw - ow) / 2), .block_offset_y = (uint32_t)((ah - oh) / 2),
-                .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
+        .in = {.buffer = px, .pic_w = (uint32_t)w, .pic_h = (uint32_t)(from + rows), .block_w = (uint32_t)w,
+               .block_h = (uint32_t)rows, .block_offset_y = (uint32_t)from, .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
+        .out = {.buffer = out, .buffer_size = (uint32_t)got, .pic_w = (uint32_t)out_w, .pic_h = (uint32_t)out_h,
+                .block_offset_x = (uint32_t)ox, .block_offset_y = (uint32_t)oy, .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
         .rotation_angle = PPA_SRM_ROTATION_ANGLE_0,
         .scale_x = sixteenths / 16.0f,
         .scale_y = sixteenths / 16.0f,
         .mode = PPA_TRANS_MODE_BLOCKING,
     };
-    if (ppa_do_scale_rotate_mirror(chip, &job) != ESP_OK) { free(out); return px; }
+    return ppa_do_scale_rotate_mirror(chip, &job) == ESP_OK;
+}
+
+/* `px` scaled into the middle of `out`, a picture of aw x ah. */
+static bool scale_into(const uint8_t *px, int w, int h, uint8_t *out, size_t got, int aw, int ah, int sixteenths)
+{
+    const int ow = w * sixteenths / 16, oh = h * sixteenths / 16;
+    return scale_block(px, w, 0, h, out, got, aw, ah, (aw - ow) / 2, (ah - oh) / 2, sixteenths);
+}
+
+/* A picture the place's size, zeroed and written out to the memory before the
+ * accelerator has it: it drops what the cache holds of the rows it writes,
+ * and the zeros of the margins beside the picture went with them, leaving
+ * whatever was in that memory before as coloured lines. */
+static uint8_t *place_made(int aw, int ah, size_t *got)
+{
+    const jpeg_decode_memory_alloc_cfg_t mem = {.buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER};
+    uint8_t *out = jpeg_alloc_decoder_mem((size_t)aw * ah * 2, &mem, got);
+    if (out) esp_cache_msync(out, *got, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+    return out;
+}
+
+/* A picture made the size of its place, for the renderer to draw as any
+ * picture: takes `px` and gives back the picture to use, which may be the
+ * same one. A picture a few pixels short of its place was taken for another
+ * picture: the camera lost the glass, an exact one was fetched the slow way,
+ * the camera had the glass again, and so on round. */
+static uint8_t *fit_to_place(const char *key, uint8_t *px, int *w, int *h)
+{
+    int aw, ah, sixteenths;
+    if (!place_of(key, *w, *h, &aw, &ah, &sixteenths)) return px;
+    size_t got = 0;
+    uint8_t *out = place_made(aw, ah, &got);
+    if (!out) return px;
+    if (!scale_into(px, *w, *h, out, got, aw, ah, sixteenths)) { free(out); return px; }
     free(px);
     *w = aw;
     *h = ah;
     return out;
+}
+
+/* For frames that go to the glass a band at a time, one picture the place's
+ * size is kept from frame to frame: made afresh for each (1.8 MB for a camera
+ * 1280 x 720 on the D1001) it was 21 ms of a 99 ms frame. Let go when no
+ * frame has wanted it for a few seconds (fit_kept_idle). */
+static struct { uint8_t *px; size_t got; int w, h; int64_t used_ms; } s_fit;
+
+static uint8_t *kept_place(int aw, int ah)
+{
+    if (!s_fit.px || s_fit.w != aw || s_fit.h != ah) {
+        free(s_fit.px);
+        memset(&s_fit, 0, sizeof s_fit);
+        if (!(s_fit.px = place_made(aw, ah, &s_fit.got))) return NULL;
+        s_fit.w = aw;
+        s_fit.h = ah;
+    }
+    s_fit.used_ms = now_ms();
+    return s_fit.px;
+}
+
+static const uint8_t *fit_kept(const uint8_t *px, int w, int h, int aw, int ah, int sixteenths)
+{
+    uint8_t *kept = kept_place(aw, ah);
+    return kept && scale_into(px, w, h, kept, s_fit.got, aw, ah, sixteenths) ? kept : NULL;
+}
+
+static void fit_kept_idle(void)
+{
+    if (s_fit.px && now_ms() - s_fit.used_ms > 5000) {
+        free(s_fit.px);
+        memset(&s_fit, 0, sizeof s_fit);
+    }
+}
+
+#ifdef LIT_GLASS_SCALED
+/* A block of `buf` (a picture pic_w x pic_h) made black, by the accelerator. */
+static bool black_block(uint8_t *buf, size_t got, int pic_w, int pic_h, int x, int y, int w, int h)
+{
+    static ppa_client_handle_t chip;
+    if (w < 1 || h < 1) return true;
+    if (!chip) {
+        const ppa_client_config_t config = {.oper_type = PPA_OPERATION_FILL, .data_burst_length = PPA_DATA_BURST_LENGTH_64};
+        if (ppa_register_client(&config, &chip) != ESP_OK) { chip = NULL; return false; }
+    }
+    const ppa_fill_oper_config_t job = {
+        .out = {.buffer = buf, .buffer_size = (uint32_t)got, .pic_w = (uint32_t)pic_w, .pic_h = (uint32_t)pic_h,
+                .block_offset_x = (uint32_t)x, .block_offset_y = (uint32_t)y, .fill_cm = PPA_FILL_COLOR_MODE_RGB565},
+        .fill_block_w = (uint32_t)w,
+        .fill_block_h = (uint32_t)h,
+        .fill_color_val = 0,
+        .mode = PPA_TRANS_MODE_BLOCKING,
+    };
+    return ppa_do_fill(chip, &job) == ESP_OK;
+}
+
+/* The bands that went straight in with the frame before, and the place
+ * they are in: none when the frame before went another way. */
+static uint64_t s_straight;
+static int32_t s_straight_of[4];
+
+/* A frame put on the glass band by band, a band being 16 rows of the frame
+ * as it came and `sixteenths` rows on the glass. Bands with nothing over them
+ * go straight into the panel's frame, scaled and turned in one pass of the
+ * pixel accelerator, as many together as lie together: scaling the whole
+ * frame to its place and turning that read and wrote the place twice more,
+ * 68 ms a frame for a 1280 x 720 camera on the D1001, where one pass takes 19.
+ * Bands with something over them are scaled into the picture kept for the
+ * place, have what lies over them laid on there, and go on from there
+ * (tn_glass_lay). The edges of the place beside the picture are black: made
+ * so where bands go straight in that did not go so the frame before. */
+static bool frame_in_bands(const int32_t cam[4], const uint8_t *px, int w, int h, int aw, int ah, int s)
+{
+    const int n = (h + 15) / 16;
+    if (n > 64) return false;
+    const int ow = w * s / 16, oh = h * s / 16, left = (aw - ow) / 2, top = (ah - oh) / 2;
+    if (memcmp(cam, s_straight_of, sizeof s_straight_of) != 0) {
+        s_straight = 0;
+        memcpy(s_straight_of, cam, sizeof s_straight_of);
+    }
+    /* Band k: rows 16k on of the frame as it came; rows g0 to g1 - 1 of the
+     * place, the first band taking the edge above the picture and the last
+     * the edge below. */
+#define BAND_TOP(k) ((k) == 0 ? 0 : top + (k) * s)
+#define BAND_END(k) ((k) >= n - 1 ? ah : top + ((k) + 1) * s)
+    uint64_t bare = 0, straight = 0;
+    for (int k = 0; k < n; k++)
+        if (tn_glass_bare(s_tn, BAND_TOP(k), BAND_END(k) - BAND_TOP(k))) bare |= 1ull << k;
+    for (int k = 0; k < n;) {
+        int e = k;
+        while (e < n && (bare >> e & 1)) e++;
+        if (e > k) {
+            const int sy = k * 16, rows = (e * 16 < h ? e * 16 : h) - sy, y = cam[1] + top + k * s;
+            const uint64_t run = (e >= 64 ? ~0ull : (1ull << e) - 1) & ~((1ull << k) - 1);
+            if (lit_glass_scaled(cam[0] + left, y, (const uint16_t *)px, w, sy, rows, s)) {
+                if ((s_straight & run) != run) {
+                    if (k == 0) lit_glass_black(cam[0], cam[1], aw, top);
+                    if (e == n) lit_glass_black(cam[0], cam[1] + top + oh, aw, ah - top - oh);
+                    lit_glass_black(cam[0], y, left, rows * s / 16);
+                    lit_glass_black(cam[0] + left + ow, y, aw - left - ow, rows * s / 16);
+                }
+                straight |= run;
+                k = e;
+                continue;
+            }
+            bare &= ~run;   /* could not: these go the other way */
+        }
+        /* Bands with something over them, as many together as lie together,
+         * scaled into the picture kept for the place (from its top, as a
+         * picture of their own). Their edges are made black before what lies
+         * over them is laid on: what was laid there last time would be laid
+         * on again. */
+        e = k + 1;
+        while (e < n && !(bare >> e & 1)) e++;
+        const int g0 = BAND_TOP(k), g1 = BAND_END(e - 1), sy = k * 16, rows = (e * 16 < h ? e * 16 : h) - sy;
+        const int py = k == 0 ? top : 0, ph = rows * s / 16;
+        uint8_t *band = kept_place(aw, ah);
+        if (band && scale_block(px, w, sy, rows, band, s_fit.got, aw, g1 - g0, left, py, s)) {
+            black_block(band, s_fit.got, aw, g1 - g0, 0, 0, aw, py);
+            black_block(band, s_fit.got, aw, g1 - g0, 0, py + ph, aw, g1 - g0 - py - ph);
+            black_block(band, s_fit.got, aw, g1 - g0, 0, py, left, ph);
+            black_block(band, s_fit.got, aw, g1 - g0, left + ow, py, aw - left - ow, ph);
+            tn_glass_lay(s_tn, g0, g1 - g0, (uint16_t *)band);
+        }
+        k = e;
+    }
+#undef BAND_TOP
+#undef BAND_END
+    s_straight = straight;
+    return true;
+}
+#endif
+
+/* A frame the chip decoded, onto the glass when its camera has the glass,
+ * made the size of its place on the way. True when it went, and `px` has
+ * been freed; false when the camera has not the glass, and `px` is as it was. */
+static bool frame_to_glass(const char *key, uint8_t *px, int w, int h)
+{
+    int aw = w, ah = h, sixteenths = 16;
+    const bool fit = place_of(key, w, h, &aw, &ah, &sixteenths);
+#ifdef LIT_GLASS_SCALED
+    if (!tn_glass_frame(s_tn, key, aw, ah)) {
+        s_straight = 0;
+        return false;
+    }
+    int32_t cam[4];
+    if (fit && lv_display_get_rotation(s_display) == LV_DISPLAY_ROTATION_0 && tn_glass_rect(s_tn, cam) &&
+        cam[2] == aw && cam[3] == ah) {
+        const int64_t t0 = esp_timer_get_time();
+        const int64_t rows_before = s_cost.rows_us;
+        if (frame_in_bands(cam, px, w, h, aw, ah, sixteenths)) {
+            s_cost.rows_us = rows_before + (esp_timer_get_time() - t0);
+            free(px);
+            return true;
+        }
+    }
+    s_straight = 0;
+#else
+    if (!tn_glass_frame(s_tn, key, aw, ah)) return false;
+#endif
+    const uint8_t *rows = fit ? fit_kept(px, w, h, aw, ah, sixteenths) : px;
+    if (rows) tn_glass_lay(s_tn, 0, ah, (uint16_t *)(uintptr_t)rows);
+    free(px);
+    return true;
 }
 #else
 static uint8_t *fit_to_place(const char *key, uint8_t *px, int *w, int *h)
 {
     (void)key; (void)w; (void)h;
     return px;
+}
+static void fit_kept_idle(void) {}
+static bool frame_to_glass(const char *key, uint8_t *px, int w, int h)
+{
+    if (!tn_glass_frame(s_tn, key, w, h)) return false;
+    tn_glass_lay(s_tn, 0, h, (uint16_t *)px);
+    free(px);
+    return true;
 }
 #endif
 
@@ -530,18 +793,18 @@ static void take_jpeg(const char *key, uint8_t *jpeg, size_t len)
     int w = 0, h = 0;
     uint8_t *px = jpeg_chip(jpeg, len, &w, &h);
     if (px) {
-        px = fit_to_place(key, px, &w, &h);
         s_cost.decode_us += esp_timer_get_time() - t0;
-        if (tn_glass_frame(s_tn, key, w, h)) {
-            tn_glass_lay(s_tn, 0, h, (uint16_t *)px);
-            free(px);
-        } else if (!tn_take_image(s_tn, key, w, h, px)) {
-            ESP_LOGW(TAG, "picture %s was not taken", key);
-            return;
+        if (!frame_to_glass(key, px, w, h)) {
+            px = fit_to_place(key, px, &w, &h);
+            if (!tn_take_image(s_tn, key, w, h, px)) {
+                ESP_LOGW(TAG, "picture %s was not taken", key);
+                return;
+            }
         }
     } else if (jpeg_bands(key, jpeg, len)) {
         /* Put on the glass a strip at a time by this core: the next is
          * asked for no sooner than this one's cost and a third. */
+        snprintf(s_paced_key, sizeof s_paced_key, "%s", key);
         s_ask_after_ms = s_asked_ms + (esp_timer_get_time() - t0) * 4 / 3000;
     } else {
         px = jpeg_whole(jpeg, len, &w, &h);
@@ -549,6 +812,7 @@ static void take_jpeg(const char *key, uint8_t *jpeg, size_t len)
     }
     s_cost.pictures++;
     s_cost.picture_us += esp_timer_get_time() - t0;
+    cost_key(key);
 }
 
 /* The renderer is about to draw the camera like everything else, and wants
@@ -956,7 +1220,7 @@ static void boot_end(void)
     if (!s_boot) return;
     lv_obj_delete(s_boot);
     s_boot = s_boot_lines = NULL;
-    if (s_tn) lit_glass_brightness(tn_brightness(s_tn));
+    if (s_tn) glass_light(tn_brightness(s_tn));
 }
 
 static void boot_tick(void)
@@ -1013,17 +1277,23 @@ static void on_image_wanted(const char *key, int32_t w, int32_t h, void *ctx)
 #ifdef LIT_JPEG_BANDS
     asked_note(key, (int)w, (int)h);
 #endif
-    /* A camera that has the glass is asked for its next frame no sooner
-     * than the board has room for it (take_jpeg, below, says when). */
-    if (now_ms() < s_ask_after_ms) {
+    /* The camera that is put on the glass a strip at a time is asked for its
+     * next frame no sooner than the board has room for it (take_jpeg, below,
+     * says when). Every other picture is asked for as it comes: held with it,
+     * a second camera on the page waited on the first, and lost its turn when
+     * the first asked again. */
+    const bool paced = strcmp(key, s_paced_key) == 0;
+    if (paced && now_ms() < s_ask_after_ms) {
         snprintf(s_held_ask.key, sizeof s_held_ask.key, "%s", key);
         s_held_ask.w = (int)w;
         s_held_ask.h = (int)h;
         s_held_ask.waiting = true;
         return;
     }
-    s_held_ask.waiting = false;
-    s_asked_ms = now_ms();
+    if (paced || !s_paced_key[0]) {
+        s_held_ask.waiting = false;
+        s_asked_ms = now_ms();
+    }
     if (!native_net_image(key, (int)w, (int)h, 0)) ESP_LOGW(TAG, "picture %s could not be asked for", key);
 }
 
@@ -1045,7 +1315,7 @@ static void on_brightness(int percent, void *ctx)
 #if CONFIG_SPIRAM
     s_dark_since_ms = 0;
 #endif
-    lit_glass_brightness(percent);
+    glass_light(percent);
 }
 
 /* Local time for the clock on the glass: the chip's clock, which the server
@@ -1108,7 +1378,7 @@ static void keep_scene(const char *scene_json)
     char panel[sizeof s_panel_up];
     panel_of(scene_json, panel, sizeof panel);
     const bool another = s_scene_stands && s_panel_up[0] && panel[0] && strcmp(panel, s_panel_up) != 0;
-    if (another && !s_boot) { lit_glass_brightness(0); s_dark_since_ms = now_ms(); }
+    if (another && !s_boot) { glass_light(0); s_dark_since_ms = now_ms(); }
     const int64_t t0 = now_ms();
     native_store_save(scene_json, strlen(scene_json));
     ESP_LOGI(TAG, "scene kept in flash in %lld ms%s", now_ms() - t0, another ? ", in the dark" : "");
@@ -1121,7 +1391,7 @@ static void light_back(void)
 {
     if (!s_dark_since_ms || now_ms() - s_dark_since_ms < 3000) return;
     s_dark_since_ms = 0;
-    if (s_tn) lit_glass_brightness(tn_brightness(s_tn));
+    if (s_tn) glass_light(tn_brightness(s_tn));
 }
 #endif
 
@@ -1152,7 +1422,7 @@ static void take_messages(QueueHandle_t queue)
             const int64_t t0 = esp_timer_get_time();
             if (msg.b && !tn_take_image(s_tn, msg.a, w, h, (uint8_t *)msg.b))
                 ESP_LOGW(TAG, "picture %s %dx%d was not taken", msg.a, w, h);
-            else if (msg.b) { s_cost.pictures++; s_cost.picture_us += esp_timer_get_time() - t0; }
+            else if (msg.b) { s_cost.pictures++; s_cost.picture_us += esp_timer_get_time() - t0; cost_key(msg.a); }
             msg.b = NULL;
         } else if (msg.kind == NATIVE_MSG_TOUCH) {
             if (msg.a) demo_take(msg.a);
@@ -1161,6 +1431,12 @@ static void take_messages(QueueHandle_t queue)
             if (msg.b) take_jpeg(msg.a, (uint8_t *)msg.b, (size_t)msg.n);
             native_net_frame_shown(msg.a);
             msg.b = NULL;
+            /* One frame a round: a camera whose frames come quicker than they
+             * are put on the glass otherwise kept this loop going for ever, and
+             * nothing else (a touch, a timer) had a turn. Seen on the D1001
+             * with cards over a camera: 81 s without one. */
+            free(msg.a);
+            return;
 #endif
         } else if (msg.kind == NATIVE_MSG_SCENE) {
             char err[96];
@@ -1262,7 +1538,7 @@ void native_run(int woke_key)
     boot_line("%s", TESSERAE_DEVICE_KIND);
     boot_line("glass: %dx%d, lit", UI_W, UI_H);
     lv_timer_handler();
-    lit_glass_brightness(100);
+    glass_light(100);
 
     tn_host_t host = {.action = on_action, .local_time = local_time, .brightness = on_brightness,
                       .image_wanted = on_image_wanted, .restart = on_restart,
@@ -1334,25 +1610,35 @@ void native_run(int woke_key)
         if (from_net) take_messages(from_net);
 #ifdef LIT_JPEG_BANDS
         /* While a camera has the glass its frames are wanted as they came. */
-        static bool as_it_came;
-        int32_t cam[4];
-        const bool has = s_tn && tn_glass_rect(s_tn, cam);
-        if (has != as_it_came) native_net_jpeg_as_it_came(as_it_came = has);
+        static char as_it_came[40];
+        const char *glass = s_tn ? tn_glass_key(s_tn) : NULL;
+        if (strcmp(glass ? glass : "", as_it_came) != 0) {
+            snprintf(as_it_came, sizeof as_it_came, "%s", glass ? glass : "");
+            native_net_jpeg_as_it_came(as_it_came);
+        }
         ask_held();
+        fit_kept_idle();
 #endif
 #if CONFIG_SPIRAM
         light_back();
 #endif
         boot_tick();
+        light_cap_tick();
         restart_tick();
         static int64_t cost_said_ms;
         if (now_ms() - cost_said_ms >= 10000) {
-            if (s_cost.pictures >= 5)
-                ESP_LOGI(TAG, "glass: %d pictures and %d repaints in %lld s; a repaint %lld ms (%lld of it to the panel), worst %lld; a picture taken in %lld ms; %lld ms writing rows, %lld decoding",
+            if (s_cost.pictures >= 5) {
+                char by[160] = "";
+                int at = 0;
+                for (int i = 0; i < 6 && s_cost_keys[i].key[0] && s_cost_keys[1].key[0] && at < (int)sizeof by - 32; i++)
+                    at += snprintf(by + at, sizeof by - at, "%s%s %d", i ? ", " : "; by key: ", s_cost_keys[i].key, s_cost_keys[i].n);
+                ESP_LOGI(TAG, "glass: %d pictures and %d repaints in %lld s; a repaint %lld ms (%lld of it to the panel), worst %lld; a picture taken in %lld ms; %lld ms writing rows, %lld decoding%s",
                          s_cost.pictures, s_cost.repaints, (now_ms() - cost_said_ms) / 1000,
                          s_cost.repaint_ms / (s_cost.repaints ? s_cost.repaints : 1), s_cost.flush_ms / (s_cost.repaints ? s_cost.repaints : 1), s_cost.worst_ms,
-                         s_cost.picture_us / s_cost.pictures / 1000, s_cost.rows_us / 1000, s_cost.decode_us / 1000);
+                         s_cost.picture_us / s_cost.pictures / 1000, s_cost.rows_us / 1000, s_cost.decode_us / 1000, by);
+            }
             memset(&s_cost, 0, sizeof s_cost);
+            memset(s_cost_keys, 0, sizeof s_cost_keys);
             cost_said_ms = now_ms();
         }
         static int64_t turned_us;
