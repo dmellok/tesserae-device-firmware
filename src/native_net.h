@@ -90,6 +90,13 @@ void native_net_action(const char *id, const char *value_json);
  * comes back as a NATIVE_MSG_IMAGE, with no pixels when there is none. False
  * when it could not even be asked for. Safe from the UI task. */
 bool native_net_image(const char *key, int w, int h, int inks);
+/* Each live picture's pace, read from a scene the UI has just loaded: the
+ * next picture fetched is the one most behind its own pace. */
+void native_net_paces(const char *scene_json);
+/* Pictures handed to the UI since the last call, and on average how long each
+ * waited for its turn, took to fetch, and took from its ask to the UI in all
+ * (a decode on the network's core included). False when there were none. */
+bool native_net_road(int *n, int *wait_ms, int *fetch_ms, int *road_ms);
 /* The UI has shown a JPEG it was handed for `key`. A board whose playing
  * camera has a task of its own (LIT_CAMERA_TASK) fetches the next frame
  * while one is being shown, and goes by this to stay no further ahead. */

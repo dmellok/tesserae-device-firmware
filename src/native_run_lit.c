@@ -1477,6 +1477,7 @@ static void take_messages(QueueHandle_t queue)
             lighten(msg.a);
             take_turn(msg.a);
             boot_fit();
+            native_net_paces(msg.a);   /* before the build, which asks for the pictures */
             if (tn_load(s_tn, msg.a, err, sizeof err))
             {
                 s_scene_stands = true;
@@ -1595,6 +1596,7 @@ void native_run(int woke_key)
     if (kept) panel_of(kept, s_panel_up, sizeof s_panel_up);
     native_net_scene_kept_by_ui(true);
 #endif
+    if (kept) native_net_paces(kept);
     bool loaded = kept && tn_load(s_tn, kept, err, sizeof err);
     if (kept && !loaded) ESP_LOGW(TAG, "the kept scene was refused: %s", err);
     free(kept);
@@ -1658,10 +1660,17 @@ void native_run(int woke_key)
                 int at = 0;
                 for (int i = 0; i < 6 && s_cost_keys[i].key[0] && s_cost_keys[1].key[0] && at < (int)sizeof by - 32; i++)
                     at += snprintf(by + at, sizeof by - at, "%s%s %d", i ? ", " : "; by key: ", s_cost_keys[i].key, s_cost_keys[i].n);
-                ESP_LOGI(TAG, "glass: %d pictures and %d repaints in %lld s; a repaint %lld ms (%lld of it to the panel), worst %lld; a picture taken in %lld ms; %lld ms writing rows, %lld decoding%s",
+                /* "Into the page" is the UI's part alone (a frame handed over,
+                 * or decoded onto the glass); the road before it, from the
+                 * renderer's ask to the UI, is the network task's. */
+                char road[112] = "";
+                int fetched = 0, wait = 0, fetch = 0, all = 0;
+                if (native_net_road(&fetched, &wait, &fetch, &all))
+                    snprintf(road, sizeof road, "; asked to handed over %d ms (%d waiting its turn, %d fetching)", all, wait, fetch);
+                ESP_LOGI(TAG, "glass: %d pictures and %d repaints in %lld s; a repaint %lld ms (%lld of it to the panel), worst %lld; a picture into the page in %lld ms%s; %lld ms writing rows, %lld decoding%s",
                          s_cost.pictures, s_cost.repaints, (now_ms() - cost_said_ms) / 1000,
                          s_cost.repaint_ms / (s_cost.repaints ? s_cost.repaints : 1), s_cost.flush_ms / (s_cost.repaints ? s_cost.repaints : 1), s_cost.worst_ms,
-                         s_cost.picture_us / s_cost.pictures / 1000, s_cost.rows_us / 1000, s_cost.decode_us / 1000, by);
+                         s_cost.picture_us / s_cost.pictures / 1000, road, s_cost.rows_us / 1000, s_cost.decode_us / 1000, by);
             }
             memset(&s_cost, 0, sizeof s_cost);
             memset(s_cost_keys, 0, sizeof s_cost_keys);
