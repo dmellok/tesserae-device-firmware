@@ -8,9 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 - A rolling title whose words come from a value goes round at its reading pace again. The renderer set a title's pace after its words, and LVGL keeps the pace a roll started with, so each title went round in the time worked out for the one before; after a restart the first title, which replaced an empty line, went round in 2 seconds. Seen on the D1001 after its update to 1.72.0. Renderer at tesserae-native 5df3815 (#36).
+- A wake by a key on a board with touch and keys (reTerminal Sticky and E1003, M5Paper, M5Paper Mono) takes taps again. Only a touch wake started the touch controller, so after a key press no tap registered until the next timed wake. The device also stayed awake for the touch linger and then the button window, one after the other, and turned Wi-Fi off between them, so a second key press in the window could not fetch its page. Now a key wake keeps one window, the button window, in which taps and key presses both work with Wi-Fi up, and a tap starts the countdown again like a press (#138).
 
 ### Changed
-- XIAO ePaper 7.5" (the TRMNL 7.5 OG DIY kit), black and white and three-colour: the three keys follow the EE02, EE04 and EE05, KEY1 refresh, KEY2 left and KEY3 right, where they were left, right and refresh (#140, from #102). A board updated from 1.69.0 to 1.72.0 finds its keys doing different things, and the three-second hold for maintenance or factory reset moves from KEY3 to KEY1. Actions set in the server's button map stay with the names left, right and refresh, so they move to the new keys.
+- XIAO ePaper 7.5" (the TRMNL 7.5 OG DIY kit), black and white and three-colour: the three keys follow the EE02, EE04 and EE05, KEY1 refresh, KEY2 left and KEY3 right, where they were left, right and refresh (#140, from #102). A board on 1.69.0 to 1.72.0 finds its keys doing different things after the update, and the three-second hold for maintenance or factory reset moves from KEY3 to KEY1. Actions set in the server's button map stay with the names left, right and refresh, so they move to the new keys.
 
 ## [1.72.0] - 2026-12-10
 
