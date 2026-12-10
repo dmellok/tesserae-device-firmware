@@ -852,6 +852,12 @@ static struct { int32_t at, ms; int16_t x, y, x2, y2; } s_demo[DEMO_TOUCHES];
 static int s_demo_n;
 static int64_t s_demo_began_ms;
 
+/* Where the last played touch was, on the panel. A played touch is let go
+ * there: let go where a finger last was, a slider took that finger's place as
+ * its value and a key was let go off itself (9 Dec 2026). */
+static int s_let_go_x, s_let_go_y;
+static bool s_played_last;
+
 static bool demo_touch(int *x, int *y)
 {
     if (!s_demo_n) return false;
@@ -947,9 +953,10 @@ static void pointer(lv_indev_t *indev, lv_indev_data_t *data)
     int played_x, played_y;
     if (demo_touch(&played_x, &played_y)) {
         page_to_panel(&played_x, &played_y);
-        data->point.x = played_x;
-        data->point.y = played_y;
+        data->point.x = s_let_go_x = played_x;
+        data->point.y = s_let_go_y = played_y;
         data->state = LV_INDEV_STATE_PRESSED;
+        s_played_last = true;
         return;
     }
     bool down = now_ms() - s_touch_seen_ms < TOUCH_HOLD_MS;
@@ -958,8 +965,9 @@ static void pointer(lv_indev_t *indev, lv_indev_data_t *data)
         s_touch_unread = false;
         down = true;
     }
-    data->point.x = s_touch_x;
-    data->point.y = s_touch_y;
+    if (down) s_played_last = false;
+    data->point.x = s_played_last ? s_let_go_x : s_touch_x;
+    data->point.y = s_played_last ? s_let_go_y : s_touch_y;
     data->state = down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 }
 #else
@@ -969,9 +977,10 @@ static void pointer(lv_indev_t *indev, lv_indev_data_t *data)
     int played_x, played_y;
     if (demo_touch(&played_x, &played_y)) {
         page_to_panel(&played_x, &played_y);
-        data->point.x = played_x;
-        data->point.y = played_y;
+        data->point.x = s_let_go_x = played_x;
+        data->point.y = s_let_go_y = played_y;
         data->state = LV_INDEV_STATE_PRESSED;
+        s_played_last = true;
         return;
     }
     /* A resistive layer lets go for a reading or two under a steady finger;
@@ -980,8 +989,9 @@ static void pointer(lv_indev_t *indev, lv_indev_data_t *data)
     static int64_t seen_ms = -1000;
     if (lit_glass_touch(&x, &y)) seen_ms = now_ms();
     const bool down = now_ms() - seen_ms < TOUCH_HOLD_MS;
-    data->point.x = x;
-    data->point.y = y;
+    if (down) s_played_last = false;
+    data->point.x = s_played_last ? s_let_go_x : x;
+    data->point.y = s_played_last ? s_let_go_y : y;
     data->state = down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 }
 #endif
