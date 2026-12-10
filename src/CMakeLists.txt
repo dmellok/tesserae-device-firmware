@@ -17,7 +17,7 @@ endif()
 set(TESSERAE_NATIVE_SRCS "")
 set(TESSERAE_NATIVE_REQUIRES "")
 if(TESSERAE_NATIVE)
-    list(APPEND TESSERAE_NATIVE_SRCS "native_run.c" "native_run_lit.c" "scene_trim.c" "native_net.c" "native_store.c")
+    list(APPEND TESSERAE_NATIVE_SRCS "native_run.c" "native_run_lit.c" "native_it8951_ink.c" "scene_trim.c" "native_net.c" "native_store.c")
     list(APPEND TESSERAE_NATIVE_REQUIRES tesserae_native)
 endif()
 
