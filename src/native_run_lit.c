@@ -312,6 +312,38 @@ static void glass_rows(int32_t x, int32_t y, int32_t w, int32_t rows, const uint
 }
 #endif
 
+#if CONFIG_HEAP_TASK_TRACKING
+#include "esp_heap_task_info.h"
+/* Who holds the chip's own memory, by task: a build with heap task tracking
+ * on says it beside the heap line. */
+static void own_memory_by_task(void)
+{
+    heap_all_tasks_stat_t all = {0};
+    if (heap_caps_alloc_all_task_stat_arrays(&all) != ESP_OK) return;
+    if (heap_caps_get_all_task_stat(&all) == ESP_OK)
+        for (size_t t = 0; t < all.task_count; t++) {
+            const task_stat_t *task = &all.stat_arr[t];
+            size_t held = 0, blocks = 0, small = 0, small_blocks = 0;
+            for (size_t i = 0; i < task->heap_count; i++) {
+                const heap_stat_t *heap = &task->heap_stat[i];
+                if (!(heap->caps & MALLOC_CAP_INTERNAL)) continue;
+                held += heap->current_usage;
+                blocks += heap->alloc_count;
+                for (size_t b = 0; b < heap->alloc_count && heap->alloc_stat; b++)
+                    if (heap->alloc_stat[b].size <= 2048) { small += heap->alloc_stat[b].size; small_blocks++; }
+            }
+            if (held) ESP_LOGI(TAG, "the chip's own, %s%s: %u bytes in %u blocks; %u of them in %u blocks of 2 KB or less",
+                               task->name, task->is_alive ? "" : " (gone)", (unsigned)held, (unsigned)blocks,
+                               (unsigned)small, (unsigned)small_blocks);
+        }
+    heap_caps_free_all_task_stat_arrays(&all);
+}
+#define OWN_MEMORY_SAID_EARLY_MS 40000   /* a tracking build says it 20 s in */
+#else
+static void own_memory_by_task(void) {}
+#define OWN_MEMORY_SAID_EARLY_MS 0
+#endif
+
 #ifdef LIT_GLASS_SLIDE
 static bool slide_begin(const uint16_t *coming, int32_t stride, bool forward, void *ctx)
 {
@@ -468,38 +500,6 @@ static uint8_t *jpeg_chip(const uint8_t *jpeg, size_t len, int *w, int *h)
     (void)jpeg; (void)len; (void)w; (void)h;
     return NULL;
 }
-#endif
-
-#if CONFIG_HEAP_TASK_TRACKING
-#include "esp_heap_task_info.h"
-/* Who holds the chip's own memory, by task: a build with heap task tracking
- * on says it beside the heap line. */
-static void own_memory_by_task(void)
-{
-    heap_all_tasks_stat_t all = {0};
-    if (heap_caps_alloc_all_task_stat_arrays(&all) != ESP_OK) return;
-    if (heap_caps_get_all_task_stat(&all) == ESP_OK)
-        for (size_t t = 0; t < all.task_count; t++) {
-            const task_stat_t *task = &all.stat_arr[t];
-            size_t held = 0, blocks = 0, small = 0, small_blocks = 0;
-            for (size_t i = 0; i < task->heap_count; i++) {
-                const heap_stat_t *heap = &task->heap_stat[i];
-                if (!(heap->caps & MALLOC_CAP_INTERNAL)) continue;
-                held += heap->current_usage;
-                blocks += heap->alloc_count;
-                for (size_t b = 0; b < heap->alloc_count && heap->alloc_stat; b++)
-                    if (heap->alloc_stat[b].size <= 2048) { small += heap->alloc_stat[b].size; small_blocks++; }
-            }
-            if (held) ESP_LOGI(TAG, "the chip's own, %s%s: %u bytes in %u blocks; %u of them in %u blocks of 2 KB or less",
-                               task->name, task->is_alive ? "" : " (gone)", (unsigned)held, (unsigned)blocks,
-                               (unsigned)small, (unsigned)small_blocks);
-        }
-    heap_caps_free_all_task_stat_arrays(&all);
-}
-#define OWN_MEMORY_SAID_EARLY_MS 40000   /* a tracking build says it 20 s in */
-#else
-static void own_memory_by_task(void) {}
-#define OWN_MEMORY_SAID_EARLY_MS 0
 #endif
 
 /* The size each picture was last asked for, by its key: a chip that can
