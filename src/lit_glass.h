@@ -23,6 +23,12 @@ void lit_glass_blit(int x1, int y1, int x2, int y2, const uint8_t *px);
  * from one row's first pixel to the next's is `stride` pixels. One pass, and
  * `px` is left as it was. A camera's frames come this way. */
 void lit_glass_rows(int x, int y, int w, int rows, const uint16_t *px, int stride);
+/* On a board that sets LIT_GLASS_SCALED (a chip with a pixel accelerator):
+ * rows `from` to `from + rows - 1` of a picture `w` pixels wide, scaled by
+ * sixteenths/16, straight into the frame the panel shows with their top left
+ * at x, y. False when it could not be. And a block of the glass made black. */
+bool lit_glass_scaled(int x, int y, const uint16_t *px, int w, int from, int rows, int sixteenths);
+bool lit_glass_black(int x, int y, int w, int h);
 /* The backlight, 0 to 100. */
 void lit_glass_brightness(int percent);
 /* Where a finger is, in the glass's pixels. False when there is none. */
@@ -32,4 +38,17 @@ bool lit_glass_touch(int *x, int *y);
  * reading, and the glass never shows half of it (a board that defines
  * LIT_TEAR_FREE has it). */
 void lit_glass_wait_frame(int max_ms);
+/* On a board that sets LIT_GLASS_SLIDE: a page's slide moved by the panel
+ * itself (the renderer's host.slide_begin and the rest, which these are).
+ * begin: `coming`, RGB565 the size of the glass, `stride` pixels a row, is
+ * the page that slides in, from the right when `forward`; the glass shows
+ * the page that leaves. False when it cannot. step: the glass shows columns
+ * `at` to `at` + width - 1 of the two side by side, left then right. end:
+ * the glass keeps the page that came, and what is drawn after goes onto it. */
+bool lit_glass_slide_begin(const uint16_t *coming, int stride, bool forward);
+void lit_glass_slide_step(int at);
+void lit_glass_slide_end(void);
+/* Called from the loop: once the glass has been quiet a while after a slide,
+ * the page is moved to where the next slide the same way wants it. */
+void lit_glass_tidy(void);
 #endif

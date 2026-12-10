@@ -68,6 +68,15 @@ static IRAM_ATTR bool frame_read(esp_lcd_panel_handle_t panel, esp_lcd_dpi_panel
 static uint16_t *s_frame;   /* the frame the chip shows, PW x PH */
 static bool s_port, s_up;
 
+/* Two frames end to end, which the panel can read a frame from anywhere along
+ * (the esp_lcd patch, TESSERAE_PATCH.md): a page's slide is the panel reading
+ * from further along at each step, so a step costs nothing and no frame is
+ * half of one step and half of the next (lit_glass_slide_begin). s_frame is
+ * one of the two, the one the panel shows when nothing slides. NULL when
+ * there was no room: a frame of the driver's own, and slides go as before. */
+#define FRAME_PX ((size_t)PW * PH)
+static uint16_t *s_strip;
+
 /* ---------- the expander ---------- */
 
 static i2c_master_dev_handle_t s_expander;
@@ -160,6 +169,13 @@ static esp_err_t jd9365_port_init(void)
         .flags.use_dma2d = true,
     };
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_dpi(bus, &dpi, &s_panel), TAG, "the picture channel");
+    s_strip = heap_caps_aligned_calloc(128, 2, FRAME_PX * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT | MALLOC_CAP_DMA);
+    if (s_strip && esp_lcd_dpi_panel_adopt_frame(s_panel, s_strip, 2 * FRAME_PX * 2) != ESP_OK) {
+        free(s_strip);
+        s_strip = NULL;
+    }
+    if (s_strip) esp_cache_msync(s_strip, 2 * FRAME_PX * 2, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+    else ESP_LOGW(TAG, "no room for two frames: a page slides a step at a time");
     s_read_out = xSemaphoreCreateBinary();
     const esp_lcd_dpi_panel_event_callbacks_t told = {.on_refresh_done = frame_read};
     if (s_read_out) esp_lcd_dpi_panel_register_event_callbacks(s_panel, &told, NULL);
@@ -208,7 +224,7 @@ static void shown(int row_from, int row_to)
  * small block is quicker by hand, and the loop is still the way when the
  * chip will not have one. */
 #define TURN_BY_CHIP_SIDE 64   /* thinner than this either way and the loop has it: quick by hand, and no shape for the accelerator */
-static bool turn_by_chip(int x, int y, int w, int rows, const uint16_t *px, int stride)
+static bool turn_by_chip_into(uint16_t *out, int x, int y, int w, int rows, const uint16_t *px, int stride)
 {
     static ppa_client_handle_t chip;
     static bool none;
@@ -223,12 +239,69 @@ static bool turn_by_chip(int x, int y, int w, int rows, const uint16_t *px, int 
     const ppa_srm_oper_config_t job = {
         .in = {.buffer = px, .pic_w = (uint32_t)stride, .pic_h = (uint32_t)rows, .block_w = (uint32_t)w,
                .block_h = (uint32_t)rows, .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
-        .out = {.buffer = s_frame, .buffer_size = (uint32_t)PW * PH * 2, .pic_w = PW, .pic_h = PH,
+        .out = {.buffer = out, .buffer_size = (uint32_t)PW * PH * 2, .pic_w = PW, .pic_h = PH,
                 .block_offset_x = (uint32_t)y, .block_offset_y = (uint32_t)(PH - x - w),
                 .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
         .rotation_angle = PPA_SRM_ROTATION_ANGLE_90,
         .scale_x = 1.0f,
         .scale_y = 1.0f,
+        .mode = PPA_TRANS_MODE_BLOCKING,
+    };
+    return ppa_do_scale_rotate_mirror(chip, &job) == ESP_OK;
+}
+static bool turn_by_chip(int x, int y, int w, int rows, const uint16_t *px, int stride)
+{
+    return turn_by_chip_into(s_frame, x, y, w, rows, px, stride);
+}
+
+/* A block of the page made black in the frame, by the accelerator. */
+bool lit_glass_black(int x, int y, int w, int h)
+{
+    static ppa_client_handle_t chip;
+    if (w < 1 || h < 1) return true;
+    if (!s_up || x < 0 || y < 0 || x + w > EPD_WIDTH || y + h > EPD_HEIGHT) return false;
+    if (!chip) {
+        const ppa_client_config_t config = {.oper_type = PPA_OPERATION_FILL, .data_burst_length = PPA_DATA_BURST_LENGTH_64};
+        if (ppa_register_client(&config, &chip) != ESP_OK) { chip = NULL; return false; }
+    }
+    const ppa_fill_oper_config_t job = {
+        .out = {.buffer = s_frame, .buffer_size = (uint32_t)PW * PH * 2, .pic_w = PW, .pic_h = PH,
+                .block_offset_x = (uint32_t)y, .block_offset_y = (uint32_t)(PH - x - w),
+                .fill_cm = PPA_FILL_COLOR_MODE_RGB565},
+        .fill_block_w = (uint32_t)h,
+        .fill_block_h = (uint32_t)w,
+        .fill_color_val = 0,
+        .mode = PPA_TRANS_MODE_BLOCKING,
+    };
+    return ppa_do_fill(chip, &job) == ESP_OK;
+}
+
+/* Rows of a camera's frame scaled and turned in one pass of the accelerator,
+ * straight into the frame the panel shows: it reads the small picture the
+ * chip decoded and writes each pixel of the panel once. Scaling the frame to
+ * its place first and then turning that read and wrote the whole place twice
+ * more: 68 ms a frame for a 1280 x 720 camera, where this takes 19. */
+bool lit_glass_scaled(int x, int y, const uint16_t *px, int w, int from, int rows, int sixteenths)
+{
+    static ppa_client_handle_t chip;
+    static bool none;
+    const int ow = w * sixteenths / 16, oh = rows * sixteenths / 16;
+    if (none || !s_up || sixteenths < 16 || w < 1 || rows < 1 || from < 0 || x < 0 || y < 0 ||
+        x + ow > EPD_WIDTH || y + oh > EPD_HEIGHT)
+        return false;
+    if (!chip) {
+        const ppa_client_config_t config = {.oper_type = PPA_OPERATION_SRM, .data_burst_length = PPA_DATA_BURST_LENGTH_64};
+        if (ppa_register_client(&config, &chip) != ESP_OK) { chip = NULL; none = true; return false; }
+    }
+    const ppa_srm_oper_config_t job = {
+        .in = {.buffer = px, .pic_w = (uint32_t)w, .pic_h = (uint32_t)(from + rows), .block_w = (uint32_t)w,
+               .block_h = (uint32_t)rows, .block_offset_y = (uint32_t)from, .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
+        .out = {.buffer = s_frame, .buffer_size = (uint32_t)PW * PH * 2, .pic_w = PW, .pic_h = PH,
+                .block_offset_x = (uint32_t)y, .block_offset_y = (uint32_t)(PH - x - ow),
+                .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
+        .rotation_angle = PPA_SRM_ROTATION_ANGLE_90,
+        .scale_x = sixteenths / 16.0f,
+        .scale_y = sixteenths / 16.0f,
         .mode = PPA_TRANS_MODE_BLOCKING,
     };
     return ppa_do_scale_rotate_mirror(chip, &job) == ESP_OK;
@@ -250,6 +323,124 @@ static void turn(int x, int y, int w, int rows, const uint16_t *px, int stride)
     shown(PH - x - w, PH - 1 - x);
 }
 
+/* ---------- a page's slide, moved by the panel ---------- */
+
+/* In the strip a page's x is the panel's row PH - 1 - x, so the page on the
+ * right of the two lies first: [right | left]. The glass showing columns
+ * `at` to `at` + 1279 of the two side by side is the panel reading from row
+ * PH - at of the strip. The left page is the second frame of the strip and
+ * the right the first, so the page on the glass has to be in the right one
+ * before a slide begins: where it is not, it is moved across first. */
+static int s_slide_at = -1;          /* the step asked last, or -1: no slide */
+static uint16_t *s_slide_coming;     /* the frame of the two the coming page is in */
+static int s_slide_steps;
+static int64_t s_slide_t0;
+/* After a slide the page is in the frame the next slide the same way needs
+ * the coming page in: it is moved across once the glass is quiet
+ * (lit_glass_tidy), so that slide has only the coming page to turn. */
+#define TIDY_AFTER_SLIDE_US 400000
+#define TIDY_AFTER_TOUCH_MS 300
+static uint16_t *s_tidy_to;
+static int64_t s_tidy_after_us;
+static volatile uint32_t s_touched_ms;
+
+static uint16_t *strip_frame(int which) { return s_strip + (size_t)which * FRAME_PX; }
+
+/* The frame `to` made what the frame `from` holds, by the accelerator, which
+ * writes past the cache and reads what was written back to PSRAM. */
+static bool copy_by_chip(uint16_t *to, const uint16_t *from)
+{
+    static ppa_client_handle_t chip;
+    if (!chip) {
+        const ppa_client_config_t config = {.oper_type = PPA_OPERATION_SRM, .data_burst_length = PPA_DATA_BURST_LENGTH_64};
+        if (ppa_register_client(&config, &chip) != ESP_OK) { chip = NULL; return false; }
+    }
+    const ppa_srm_oper_config_t job = {
+        .in = {.buffer = from, .pic_w = PW, .pic_h = PH, .block_w = PW, .block_h = PH, .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
+        .out = {.buffer = to, .buffer_size = (uint32_t)FRAME_PX * 2, .pic_w = PW, .pic_h = PH,
+                .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
+        .rotation_angle = PPA_SRM_ROTATION_ANGLE_0,
+        .scale_x = 1.0f,
+        .scale_y = 1.0f,
+        .mode = PPA_TRANS_MODE_BLOCKING,
+    };
+    return ppa_do_scale_rotate_mirror(chip, &job) == ESP_OK;
+}
+
+/* Where the panel reads from now: wait until the place asked last is taken. */
+static void scanout_settle(void)
+{
+    for (int i = 0; i < 4 && esp_lcd_dpi_panel_scanout_pending(s_panel); i++) lit_glass_wait_frame(25);
+}
+
+static void show_frame(uint16_t *frame)
+{
+    s_frame = frame;
+    esp_lcd_dpi_panel_set_scanout(s_panel, frame);
+    scanout_settle();
+}
+
+bool lit_glass_slide_begin(const uint16_t *coming, int stride, bool forward)
+{
+    if (!s_up || !s_strip || !coming || stride < EPD_WIDTH) return false;
+    const int64_t t0 = esp_timer_get_time();
+    s_tidy_to = NULL;
+    /* Forward the page on the glass is the left one, the second frame; back,
+     * the right one, the first. */
+    uint16_t *here = strip_frame(forward ? 1 : 0), *there = strip_frame(forward ? 0 : 1);
+    bool moved = false;
+    if (s_frame != here) {
+        if (!copy_by_chip(here, s_frame)) return false;
+        show_frame(here);
+        moved = true;
+    }
+    const int64_t t1 = esp_timer_get_time();
+    if (!turn_by_chip_into(there, 0, 0, EPD_WIDTH, EPD_HEIGHT, coming, stride)) return false;
+    s_slide_at = forward ? 0 : EPD_WIDTH;
+    s_slide_coming = there;
+    s_slide_steps = 0;
+    s_slide_t0 = esp_timer_get_time();
+    ESP_LOGI(TAG, "slide: ready in %lld ms (%s%lld ms turning the coming page)", (s_slide_t0 - t0) / 1000,
+             moved ? "the page moved across first; " : "", (s_slide_t0 - t1) / 1000);
+    return true;
+}
+
+void lit_glass_slide_step(int at)
+{
+    if (s_slide_at < 0) return;
+    if (at < 0) at = 0;
+    if (at > EPD_WIDTH) at = EPD_WIDTH;
+    s_slide_at = at;
+    s_slide_steps++;
+    esp_lcd_dpi_panel_set_scanout(s_panel, s_strip + (size_t)(PH - at) * PW);
+}
+
+void lit_glass_slide_end(void)
+{
+    if (s_slide_at < 0) return;
+    /* The page that came is whole in its frame of the two, also when the
+     * slide went before it was over: that is the frame from now on, and
+     * LVGL draws onto it. */
+    const int64_t took = (esp_timer_get_time() - s_slide_t0) / 1000;
+    show_frame(s_slide_coming);
+    ESP_LOGI(TAG, "slide: %d steps in %lld ms", s_slide_steps, took);
+    s_slide_at = -1;
+    s_tidy_to = strip_frame(s_slide_coming == strip_frame(0) ? 1 : 0);
+    s_tidy_after_us = esp_timer_get_time() + TIDY_AFTER_SLIDE_US;
+}
+
+void lit_glass_tidy(void)
+{
+    if (!s_tidy_to || s_slide_at >= 0) return;
+    const int64_t now = esp_timer_get_time();
+    if (now < s_tidy_after_us || (uint32_t)(now / 1000) - s_touched_ms < TIDY_AFTER_TOUCH_MS) return;
+    uint16_t *to = s_tidy_to;
+    s_tidy_to = NULL;
+    if (to == s_frame || !copy_by_chip(to, s_frame)) return;
+    show_frame(to);
+    ESP_LOGI(TAG, "slide: the page moved across for the next slide in %lld ms", (esp_timer_get_time() - now) / 1000);
+}
+
 void lit_glass_wait_frame(int max_ms)
 {
     if (!s_up || !s_read_out) return;
@@ -264,6 +455,12 @@ void lit_glass_blit(int x1, int y1, int x2, int y2, const uint8_t *px)
 
 void lit_glass_rows(int x, int y, int w, int rows, const uint16_t *px, int stride)
 {
+    /* A camera's rows: a band as wide as the camera and a few dozen rows
+     * high is a column of the panel 1280 rows long, which by hand is a cache
+     * flush of 2 MB besides the turn. */
+    if (s_up && x >= 0 && y >= 0 && x + w <= EPD_WIDTH && y + rows <= EPD_HEIGHT && w >= TURN_BY_CHIP_SIDE && rows >= 8 &&
+        turn_by_chip(x, y, w, rows, px, stride))
+        return;
     turn(x, y, w, rows, px, stride);
 }
 
@@ -320,6 +517,7 @@ bool lit_glass_touch(int *x, int *y)
     uint8_t count = 0;
     if (!esp_lcd_touch_get_coordinates(s_touch, px, py, strength, &count, 1) || !count) return false;
     if (px[0] >= PW || py[0] >= PH) return false;
+    s_touched_ms = (uint32_t)(esp_timer_get_time() / 1000);
     *x = PH - 1 - py[0];
     *y = px[0];
     return true;

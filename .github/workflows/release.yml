@@ -67,6 +67,10 @@ jobs:
           # A lit colour LCD that draws its own screen (the native UI), not
           # e-paper. Seen on one revision 4 unit; experimental.
           - { env: waveshare-esp32s3-touch-lcd-4, kind: waveshare_esp32s3_touch_lcd_4, chip: esp32s3 }
+          # The same kind of lit glass on an ESP32-P4, 8" 1280x800, with an
+          # ESP32-C6 for Wi-Fi (ESP-Hosted). Seen on one sample; experimental.
+          # The P4's bootloader sits at 0x2000 (see Merge + hash).
+          - { env: seeed-reterminal-d1001,    kind: seeed_reterminal_d1001, chip: esp32p4 }
           - { env: xiao-epaper-75,            kind: xiao_epaper_75, chip: esp32s3 }
           - { env: xiao-epaper-75-bwr,        kind: xiao_epaper_75_bwr, chip: esp32s3 }
           - { env: xiao-epaper-75-c3,         kind: xiao_epaper_panel_75_c3, chip: esp32c3 }
@@ -108,9 +112,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # The renderer and its LVGL, for the two envs that build them: the
-          # Sticky's and the E1003's firmware carry the native UI.
-          submodules: ${{ (matrix.env == 'seeed-reterminal-sticky' || matrix.env == 'seeed-reterminal-e1003' || matrix.env == 'waveshare-esp32s3-touch-lcd-4') && 'recursive' || 'false' }}
+          # The renderer and its LVGL, for the envs that build them: the
+          # Sticky's and the E1003's firmware carry the native UI, and the two
+          # lit glasses draw nothing else.
+          submodules: ${{ (matrix.env == 'seeed-reterminal-sticky' || matrix.env == 'seeed-reterminal-e1003' || matrix.env == 'waveshare-esp32s3-touch-lcd-4' || matrix.env == 'seeed-reterminal-d1001') && 'recursive' || 'false' }}
 
       - uses: actions/setup-python@v5
         with:
@@ -180,9 +185,12 @@ jobs:
           # "invalid header" forever if the image was merged at 0x0 (v1.32.0
           # shipped the first classic-ESP32 target that way). Match what the
           # IDF build's flasher_args.json uses for the chip.
+          # The ESP32-P4 keeps its first two sectors for flash encryption and
+          # reads its bootloader at 0x2000; merged at 0x0 it would not start.
           case '${{ matrix.chip }}' in
-            esp32) boot_off='0x1000' ;;
-            *)     boot_off='0x0' ;;
+            esp32)   boot_off='0x1000' ;;
+            esp32p4) boot_off='0x2000' ;;
+            *)       boot_off='0x0' ;;
           esac
           if [ -f "$b/ota_data_initial.bin" ]; then
             python -m esptool --chip "${{ matrix.chip }}" merge_bin -o "$bin" \
@@ -208,6 +216,7 @@ jobs:
             esp32s3) family='ESP32-S3' ;;
             esp32c3) family='ESP32-C3' ;;
             esp32c6) family='ESP32-C6' ;;
+            esp32p4) family='ESP32-P4' ;;
             esp32) family='ESP32' ;;
             *) echo "no chipFamily mapping for '${{ matrix.chip }}'" >&2; exit 1 ;;
           esac
@@ -245,6 +254,7 @@ jobs:
             esp32s3) family='ESP32-S3' ;;
             esp32c3) family='ESP32-C3' ;;
             esp32c6) family='ESP32-C6' ;;
+            esp32p4) family='ESP32-P4' ;;
             esp32) family='ESP32' ;;
             *) echo "no chipFamily mapping for '${{ matrix.chip }}'" >&2; exit 1 ;;
           esac

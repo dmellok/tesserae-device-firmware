@@ -137,8 +137,30 @@ static atomic_bool s_notes;
 
 void native_net_notes(bool on) { atomic_store(&s_notes, on); }
 
+/* The camera that has the glass: its frames go to the UI as they came. Only
+ * its: with one camera on the glass and three more on the page, every frame
+ * of all four went over undecoded, and the UI's core decoded them all, each
+ * first tried a strip at a time and turned down (an S3, 10 Dec 2026). */
 static atomic_bool s_jpeg_as_it_came;
-void native_net_jpeg_as_it_came(bool on) { atomic_store(&s_jpeg_as_it_came, on); }
+static portMUX_TYPE s_glass_key_lock = portMUX_INITIALIZER_UNLOCKED;
+static char s_glass_key[40];
+
+void native_net_jpeg_as_it_came(const char *key)
+{
+    taskENTER_CRITICAL(&s_glass_key_lock);
+    snprintf(s_glass_key, sizeof s_glass_key, "%s", key ? key : "");
+    taskEXIT_CRITICAL(&s_glass_key_lock);
+    atomic_store(&s_jpeg_as_it_came, key && key[0]);
+}
+
+static bool jpeg_as_it_came(const char *key)
+{
+    if (!atomic_load(&s_jpeg_as_it_came)) return false;
+    taskENTER_CRITICAL(&s_glass_key_lock);
+    const bool it = strcmp(s_glass_key, key) == 0;
+    taskEXIT_CRITICAL(&s_glass_key_lock);
+    return it;
+}
 
 static atomic_bool s_kept_by_ui;
 void native_net_scene_kept_by_ui(bool on) { atomic_store(&s_kept_by_ui, on); }
@@ -473,7 +495,7 @@ static void fetch_image(const image_ask_t *ask)
      * page is decoded here to the size it was asked at, and one of any other
      * size is no use to it. So the word is said only while a camera has the
      * glass. */
-    const bool fit = ask_jpeg && NATIVE_FIT && atomic_load(&s_jpeg_as_it_came);
+    const bool fit = ask_jpeg && NATIVE_FIT;
     snprintf(what, sizeof what, "image/%s?w=%d&h=%d&inks=%d%s%s", ask->key, ask->w, ask->h, ask->inks,
              ask_jpeg ? "&fmt=jpeg" : "", fit ? "&fit=1" : "");
     const size_t want = (size_t)ask->w * ask->h * (ask->inks == 0 ? 2 : 1);
@@ -484,7 +506,7 @@ static void fetch_image(const image_ask_t *ask)
     int64_t t0 = now_ms();
     const int status = image_get(what, &body, &len, &jpeg);
     const int64_t fetched_ms = now_ms() - t0;
-    if (body && jpeg && len != want && atomic_load(&s_jpeg_as_it_came)) {
+    if (body && jpeg && len != want && (NATIVE_FIT || jpeg_as_it_came(ask->key))) {
         /* The UI decodes this one itself, onto the glass. */
         ESP_LOGD(TAG, "picture %s: %u bytes of JPEG, fetched in %lld ms", ask->key, (unsigned)len, fetched_ms);
         s_last_image_ms = now_ms();
@@ -511,63 +533,106 @@ static void fetch_image(const image_ask_t *ask)
 }
 
 #if defined(LIT_CAMERA_TASK) && NATIVE_JPEG
-/* ---------- a playing camera's own road ----------
+/* ---------- playing cameras' own roads ----------
  *
- * A camera that has the glass is fetched by a task of its own, on a
- * connection of its own. The renderer asks for the next frame when it has
- * shown the last, so on the one connection a frame was fetched, then shown,
- * then asked for again, each waiting on the one before; and a tap waited
- * behind whichever picture was on its way. Here the next frame is on the
- * road while the last is being shown.
+ * A playing camera is fetched by a task of its own, on a connection of its
+ * own, up to CAMERA_SLOTS of them at once. The renderer asks for the next
+ * frame when it has shown the last, so on the one connection a frame was
+ * fetched, then shown, then asked for again, each waiting on the one before;
+ * a tap waited behind whichever picture was on its way; and with several
+ * cameras on a page each waited behind the others. Here each camera's next
+ * frame is on the road while the last is being shown.
  *
- * The renderer's asks are still what keeps it going: a key asked for twice
- * within a second is a camera playing, and it is fetched for as long as the
- * asks keep coming. No more than one frame is ever waiting for the UI, so
- * what is shown is never more than a frame behind what was fetched. */
+ * The renderer's asks are still what keeps a camera going: a key asked for
+ * twice within a second is a camera playing, and it is fetched for as long as
+ * the asks keep coming. A camera playing alone is fetched as fast as its
+ * frames come. With others playing beside it, each is fetched once for each
+ * time the renderer asks, so they share the glass's time between them and
+ * none takes it all. No more than one frame of a camera is ever waiting for
+ * the UI, so what is shown is never more than a frame behind what was fetched.
+ * A chip that scales pictures itself decodes every frame on the UI's side, so
+ * a camera need not have the glass to have a road; another waits for the
+ * glass. */
 #define CAMERA_ASKS_WITHIN_MS 1000
-static struct {
-    SemaphoreHandle_t lock;
+#define CAMERA_SLOTS 4
+typedef struct {
     TaskHandle_t task;
-    image_ask_t ask;          /* the camera being played */
+    image_ask_t ask;               /* the camera being played */
     int64_t asked_ms, before_ms;   /* its last ask, and the one before */
-} s_camera;
-static atomic_int s_camera_ahead;   /* frames handed to the UI and not yet shown */
+    atomic_int ahead;              /* frames handed to the UI and not yet shown */
+    atomic_int asks;               /* asks not yet answered with a frame */
+    int n;
+} camera_slot_t;
+static SemaphoreHandle_t s_camera_lock;
+static camera_slot_t s_cameras[CAMERA_SLOTS];
 
-/* An ask the camera's task answers: true, and the connection's own task has
+static bool camera_may_play(void)
+{
+    return NATIVE_FIT || atomic_load(&s_jpeg_as_it_came);
+}
+
+static bool slot_plays(const camera_slot_t *c, int64_t now)
+{
+    return c->ask.key[0] && now - c->asked_ms < CAMERA_ASKS_WITHIN_MS;
+}
+
+static void camera_task(void *arg);
+
+/* An ask a camera's task answers: true, and the connection's own task has
  * nothing to do. */
 static bool camera_takes(const image_ask_t *ask)
 {
-    if (!s_camera.task || ask->inks != 0 || !atomic_load(&s_jpeg_as_it_came)) return false;
-    bool ours = false;
-    xSemaphoreTake(s_camera.lock, portMAX_DELAY);
+    if (!s_camera_lock || ask->inks != 0 || !camera_may_play()) return false;
+    xSemaphoreTake(s_camera_lock, portMAX_DELAY);
     const int64_t now = now_ms();
-    const bool playing = now - s_camera.asked_ms < CAMERA_ASKS_WITHIN_MS;
-    const bool same = strcmp(s_camera.ask.key, ask->key) == 0;
-    if (same || !playing) {
-        s_camera.before_ms = same ? s_camera.asked_ms : -100000;
-        s_camera.asked_ms = now;
-        s_camera.ask = *ask;
+    camera_slot_t *c = NULL;
+    for (int i = 0; i < CAMERA_SLOTS && !c; i++)
+        if (strcmp(s_cameras[i].ask.key, ask->key) == 0) c = &s_cameras[i];
+    for (int i = 0; i < CAMERA_SLOTS && !c; i++)
+        if (!slot_plays(&s_cameras[i], now)) c = &s_cameras[i];
+    bool ours = false;
+    if (c) {
+        const bool same = strcmp(c->ask.key, ask->key) == 0;
+        if (!same) {
+            atomic_store(&c->ahead, 0);
+            atomic_store(&c->asks, 0);
+        }
+        c->before_ms = same ? c->asked_ms : -100000;
+        c->asked_ms = now;
+        c->ask = *ask;
         /* The first ask goes the ordinary way; the second says it plays. */
-        ours = same && now - s_camera.before_ms < CAMERA_ASKS_WITHIN_MS;
+        ours = same && now - c->before_ms < CAMERA_ASKS_WITHIN_MS;
+        if (ours && atomic_load(&c->asks) < 2) atomic_fetch_add(&c->asks, 1);
+        if (ours && !c->task) {
+            char name[16];
+            snprintf(name, sizeof name, "native_cam%d", c->n);
+            if (xTaskCreatePinnedToCore(camera_task, name, 8 * 1024, c, 4, &c->task, 0) != pdPASS) c->task = NULL;
+        }
+        ours = ours && c->task;
     }
-    xSemaphoreGive(s_camera.lock);
-    if (ours) xTaskNotifyGive(s_camera.task);
+    xSemaphoreGive(s_camera_lock);
+    if (ours) xTaskNotifyGive(c->task);
     return ours;
 }
 
 static void camera_task(void *arg)
 {
-    (void)arg;
+    camera_slot_t *c = arg;
     esp_http_client_handle_t cli = NULL;
     int frames = 0;
     int64_t fetch_ms = 0, bytes = 0, said_ms = now_ms();
     for (;;) {
-        xSemaphoreTake(s_camera.lock, portMAX_DELAY);
-        const image_ask_t ask = s_camera.ask;
-        const bool playing = now_ms() - s_camera.asked_ms < CAMERA_ASKS_WITHIN_MS;
-        xSemaphoreGive(s_camera.lock);
-        if (!playing || !atomic_load(&s_jpeg_as_it_came)) {
-            atomic_store(&s_camera_ahead, 0);
+        xSemaphoreTake(s_camera_lock, portMAX_DELAY);
+        const image_ask_t ask = c->ask;
+        const int64_t now = now_ms();
+        const bool playing = slot_plays(c, now);
+        int others = 0;
+        for (int i = 0; i < CAMERA_SLOTS; i++)
+            if (&s_cameras[i] != c && slot_plays(&s_cameras[i], now)) others++;
+        xSemaphoreGive(s_camera_lock);
+        if (!playing || !camera_may_play()) {
+            atomic_store(&c->ahead, 0);
+            atomic_store(&c->asks, 0);
             close_picture_client(&cli);
             frames = 0;
             fetch_ms = bytes = 0;
@@ -575,9 +640,16 @@ static void camera_task(void *arg)
             said_ms = now_ms();
             continue;
         }
-        if (atomic_load(&s_camera_ahead) >= 2) {   /* one being shown, one waiting */
+        if (atomic_load(&c->ahead) >= 2) {   /* one being shown, one waiting */
             vTaskDelay(pdMS_TO_TICKS(2));
             continue;
+        }
+        if (others) {
+            if (atomic_load(&c->asks) <= 0) {   /* not asked for yet */
+                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+                continue;
+            }
+            atomic_fetch_sub(&c->asks, 1);
         }
         char what[176];
         snprintf(what, sizeof what, "image/%s?w=%d&h=%d&inks=0&fmt=jpeg%s", ask.key, ask.w, ask.h,
@@ -595,11 +667,12 @@ static void camera_task(void *arg)
         fetch_ms += now_ms() - t0;
         bytes += (int64_t)len;
         frames++;
-        atomic_fetch_add(&s_camera_ahead, 1);
+        atomic_fetch_add(&c->ahead, 1);
+        s_last_image_ms = now_ms();
         to_ui_n(NATIVE_MSG_JPEG, strdup(ask.key), (char *)body, (int32_t)len);
         if (now_ms() - said_ms >= 10000) {
-            ESP_LOGI(TAG, "camera %s: %d frames in %lld s, %lld ms and %lld bytes each on the road", ask.key, frames,
-                     (now_ms() - said_ms) / 1000, fetch_ms / frames, bytes / frames);
+            ESP_LOGI(TAG, "camera %s: %d frames in %lld s, %lld ms and %lld bytes each on the road%s", ask.key, frames,
+                     (now_ms() - said_ms) / 1000, fetch_ms / frames, bytes / frames, others ? " (shared)" : "");
             frames = 0;
             fetch_ms = bytes = 0;
             said_ms = now_ms();
@@ -609,12 +682,12 @@ static void camera_task(void *arg)
 
 void native_net_frame_shown(const char *key)
 {
-    bool ours = false;
-    if (!s_camera.lock) return;
-    xSemaphoreTake(s_camera.lock, portMAX_DELAY);
-    ours = strcmp(s_camera.ask.key, key) == 0;
-    xSemaphoreGive(s_camera.lock);
-    if (ours && atomic_load(&s_camera_ahead) > 0) atomic_fetch_sub(&s_camera_ahead, 1);
+    if (!s_camera_lock) return;
+    xSemaphoreTake(s_camera_lock, portMAX_DELAY);
+    for (int i = 0; i < CAMERA_SLOTS; i++)
+        if (strcmp(s_cameras[i].ask.key, key) == 0 && atomic_load(&s_cameras[i].ahead) > 0)
+            atomic_fetch_sub(&s_cameras[i].ahead, 1);
+    xSemaphoreGive(s_camera_lock);
 }
 #else
 void native_net_frame_shown(const char *key) { (void)key; }
@@ -852,9 +925,11 @@ void native_net_start(QueueHandle_t to_ui_queue, uint32_t scene_crc)
     }
     s_data[0] = '\0';
 #if defined(LIT_CAMERA_TASK) && NATIVE_JPEG
-    s_camera.lock = xSemaphoreCreateMutex();
-    s_camera.asked_ms = s_camera.before_ms = -100000;
-    if (s_camera.lock) xTaskCreatePinnedToCore(camera_task, "native_cam", 8 * 1024, NULL, 4, &s_camera.task, 0);
+    s_camera_lock = xSemaphoreCreateMutex();
+    for (int i = 0; i < CAMERA_SLOTS; i++) {
+        s_cameras[i].n = i;
+        s_cameras[i].asked_ms = s_cameras[i].before_ms = -100000;
+    }
 #endif
 #if defined(LIT_GLASS_ROWS) && !CONFIG_FREERTOS_UNICORE
     /* On the first core, with Wi-Fi: the second is the renderer's, which

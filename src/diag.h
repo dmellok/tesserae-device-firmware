@@ -72,3 +72,49 @@ void diag_clear(diag_state_t *s, uint32_t id);
  * "brownout" / "panic" / "watchdog". NULL for NONE. */
 const char *diag_paint_name(diag_paint_t p);
 const char *diag_reset_name(diag_reset_t r);
+
+/* ---- a restart someone asked for ----
+ *
+ * Not a failure, so not the latch above: the sheet's Restart key. What memory
+ * there was just before is kept across the restart and sent on the next
+ * /status as "restart", once, the way the latch is: re-sent on every beat until
+ * one comes back 2xx, with an id so the server counts it once. A board that is
+ * restarted because it has run short says how short. Kept in RTC_NOINIT memory
+ * like the latch; a power-on, or anything that does not hold together, drops it. */
+
+#define DIAG_RESTART_MAGIC 0x52535452u   /* 'RSTR' */
+
+typedef struct {
+    uint32_t free;               /* the whole heap, bytes */
+    uint32_t least;              /* the whole heap's least free since boot */
+    uint32_t internal_free;      /* the chip's own RAM */
+    uint32_t internal_largest;   /* its largest free block */
+    uint32_t psram_free;         /* 0 on a board without PSRAM (has_psram says) */
+    uint32_t psram_largest;
+} diag_memory_t;
+
+typedef struct {
+    uint32_t      magic;
+    uint32_t      id;
+    uint32_t      at;          /* epoch it was noted, 0 if the clock was unknown */
+    uint8_t       pending;     /* 1 while a note waits for delivery */
+    uint8_t       has_psram;
+    uint8_t       pad[2];
+    diag_memory_t memory;
+    uint32_t      magic_inv;
+} diag_restart_t;
+
+/* Start of a boot: a power-on, or a note that does not hold together, leaves
+ * nothing waiting. Any other boot keeps a note not yet delivered. */
+void diag_restart_boot(diag_restart_t *r, bool power_on);
+
+/* Just before a restart that was asked for. A note still waiting is replaced:
+ * the newest restart is the one worth knowing about. */
+void diag_restart_note(diag_restart_t *r, uint32_t id, uint32_t at,
+                       const diag_memory_t *memory, bool has_psram);
+
+/* The note waiting for delivery, if any. */
+bool diag_restart_get(const diag_restart_t *r, diag_restart_t *out);
+
+/* A status carrying note `id` was accepted. */
+void diag_restart_clear(diag_restart_t *r, uint32_t id);

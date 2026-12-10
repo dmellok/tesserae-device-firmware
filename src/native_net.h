@@ -70,10 +70,11 @@ bool native_net_settled(void);
  * a lit glass shows them as it starts. */
 void native_net_notes(bool on);
 
-/* Hand a picture that came as a JPEG over as it came (NATIVE_MSG_JPEG), not
- * decoded: a lit glass with a camera playing decodes each frame itself, a
- * strip at a time, straight onto the panel. Safe from the UI task. */
-void native_net_jpeg_as_it_came(bool on);
+/* Hand the pictures of `key` over as they came (NATIVE_MSG_JPEG), not
+ * decoded: a lit glass with a camera playing decodes each of its frames
+ * itself, a strip at a time, straight onto the panel. Every other picture is
+ * decoded here as before. NULL or "" for none. Safe from the UI task. */
+void native_net_jpeg_as_it_came(const char *key);
 
 /* The one who takes a new scene keeps it in flash itself, at a moment of its
  * choosing: this task then hands the scene on unkept. A write to flash stops
