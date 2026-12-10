@@ -9,6 +9,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 - A rolling title whose words come from a value goes round at its reading pace again. The renderer set a title's pace after its words, and LVGL keeps the pace a roll started with, so each title went round in the time worked out for the one before; after a restart the first title, which replaced an empty line, went round in 2 seconds. Seen on the D1001 after its update to 1.72.0. Renderer at tesserae-native 5df3815 (#36).
 
+### Changed
+- XIAO ePaper 7.5" (the TRMNL 7.5 OG DIY kit), black and white and three-colour: the three keys follow the EE02, EE04 and EE05, KEY1 refresh, KEY2 left and KEY3 right, where they were left, right and refresh (#140, from #102). A board updated from 1.69.0 to 1.72.0 finds its keys doing different things, and the three-second hold for maintenance or factory reset moves from KEY3 to KEY1. Actions set in the server's button map stay with the names left, right and refresh, so they move to the new keys.
+
 ## [1.72.0] - 2026-12-10
 
 ### Added
