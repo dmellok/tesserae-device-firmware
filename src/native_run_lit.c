@@ -25,6 +25,7 @@
 #include <time.h>
 
 #include "cJSON.h"
+#include "diag_run.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
@@ -966,6 +967,26 @@ static void boot_tick(void)
         boot_end();
 }
 
+/* The sheet's Restart key, tapped twice. The board starts again a moment
+ * later, once the frame that says "Restarting" is on the glass. What memory
+ * there was is said first: a board that is restarted because it has run
+ * short leaves a line that says how short, and a note the server is sent on
+ * the first beat after (diag_run.h). */
+#define RESTART_AFTER_MS 400
+static int64_t s_restart_at_ms;
+
+static void on_restart(void *ctx)
+{
+    (void)ctx;
+    diag_run_note_restart();
+    s_restart_at_ms = now_ms() + RESTART_AFTER_MS;
+}
+
+static void restart_tick(void)
+{
+    if (s_restart_at_ms && now_ms() >= s_restart_at_ms) esp_restart();
+}
+
 static void on_action(const char *id, const char *value, void *ctx)
 {
     (void)ctx;
@@ -1244,7 +1265,7 @@ void native_run(int woke_key)
     lit_glass_brightness(100);
 
     tn_host_t host = {.action = on_action, .local_time = local_time, .brightness = on_brightness,
-                      .image_wanted = on_image_wanted,
+                      .image_wanted = on_image_wanted, .restart = on_restart,
 #ifdef LIT_GLASS_ROWS
                       .glass_rows = glass_rows,
 #endif
@@ -1323,6 +1344,7 @@ void native_run(int woke_key)
         light_back();
 #endif
         boot_tick();
+        restart_tick();
         static int64_t cost_said_ms;
         if (now_ms() - cost_said_ms >= 10000) {
             if (s_cost.pictures >= 5)

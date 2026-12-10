@@ -504,9 +504,26 @@ static esp_err_t connect_once(const char *ssid, const char *pass,
         wc.sta.channel   = chan;
     }
 
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wc));
-    ESP_ERROR_CHECK(esp_wifi_start());
+    /* The driver says it is stopping only while the board restarts:
+     * esp_restart() stops Wi-Fi first, the disconnect that makes sends a task
+     * that keeps the board online back here, and the abort below turned the
+     * restart into a crash, with a core dump and a failure report sent as a
+     * panic (seen on a Waveshare ESP32-S3-Touch-LCD-4, 10 Dec 2026). There is
+     * nothing to connect then. Anything else still aborts, as before: a board
+     * that cannot start its Wi-Fi comes right by starting again. */
+#define WIFI_STEP(call) do { \
+        esp_err_t step_ = (call); \
+        if (step_ == ESP_ERR_WIFI_STOP_STATE) { \
+            s_autoconnect = false; \
+            ESP_LOGW(TAG, "Wi-Fi is stopping: not connecting"); \
+            return step_; \
+        } \
+        ESP_ERROR_CHECK(step_); \
+    } while (0)
+    WIFI_STEP(esp_wifi_set_mode(WIFI_MODE_STA));
+    WIFI_STEP(esp_wifi_set_config(WIFI_IF_STA, &wc));
+    WIFI_STEP(esp_wifi_start());
+#undef WIFI_STEP
     epd_light_sleep_set_wifi(true);
 
     ESP_LOGI(TAG, "connecting to '%s'%s", ssid, bssid ? " (fast)" : "");
