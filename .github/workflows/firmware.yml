@@ -90,6 +90,12 @@ jobs:
       - name: Touch v3 logic tests
         run: sh tools/test_touch3.sh
 
+      - name: E1003 Native Screen refresh bounds
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -I src \
+            test/test_native_it8951_ink.c src/native_it8951_ink.c -o /tmp/test-native-it8951-ink
+          /tmp/test-native-it8951-ink
+
       # Catches a codepoint map regenerated from a different Phosphor release
       # than the bundled font -- otherwise only visible as wrong icons on glass.
       - name: Touch v3 icon chain (map + font + rasterizer)
