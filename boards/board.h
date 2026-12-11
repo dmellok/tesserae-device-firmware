@@ -88,6 +88,8 @@
 #  include "waveshare_esp32s3_touch_lcd_4.h"
 #elif defined(TESSERAE_BOARD_SEEED_RETERMINAL_D1001)
 #  include "seeed_reterminal_d1001.h"
+#elif defined(TESSERAE_BOARD_GUITION_JC8012P4A1)
+#  include "guition_jc8012p4a1.h"
 #else
 #  error "No TESSERAE_BOARD_* selected. Set one in platformio.ini build_flags."
 #endif

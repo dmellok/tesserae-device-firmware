@@ -221,6 +221,7 @@ static struct { bool direct, wait, move; } s_lab = {
     .move = true,
 };
 static int64_t s_flush_us, s_wait_us;   /* counted up for ever: the gesture line takes differences */
+static int64_t s_moved_us;   /* ...and of the flushing, scroll steps moved in the band (glass_moved) */
 static int64_t s_changed_px;            /* the same, of pixels changed (direct mode) */
 
 /* The page is drawn whole into a picture of its own (LVGL's direct mode:
@@ -361,7 +362,9 @@ static bool glass_moved(int32_t x, int32_t y, int32_t w, int32_t h, int32_t dx, 
         s_moves[s_moves_n].dy = dy;
         s_moves_n++;
     } else changed_add(&moved);
-    s_flush_us += esp_timer_get_time() - t0;
+    const int64_t took = esp_timer_get_time() - t0;
+    s_flush_us += took;
+    s_moved_us += took;
     return true;
 }
 #endif
@@ -555,9 +558,16 @@ static uint8_t *jpeg_chip(const uint8_t *jpeg, size_t len, int *w, int *h)
     if (jpeg_decoder_get_info(jpeg, (uint32_t)len, &info) != ESP_OK || !info.width || !info.height) return NULL;
     const bool wide = info.sample_method == JPEG_DOWN_SAMPLING_YUV422 || info.sample_method == JPEG_DOWN_SAMPLING_YUV420;
     const uint32_t stride = wide ? (info.width + 15) & ~15u : (info.width + 7) & ~7u;
-    const jpeg_decode_memory_alloc_cfg_t mem = {.buffer_direction = JPEG_DEC_ALLOC_OUTPUT_BUFFER};
-    size_t got = 0;
-    uint8_t *px = jpeg_alloc_decoder_mem((size_t)((info.width + 15) & ~15u) * ((info.height + 15) & ~15u) * 2, &mem, &got);
+    /* As jpeg_alloc_decoder_mem has it (its start and its size on the cache's
+     * lines), but not cleared first: the decoder writes all of it, and
+     * clearing a megabyte of PSRAM a frame cost milliseconds. */
+#ifdef CONFIG_CACHE_L2_CACHE_LINE_SIZE
+    const size_t line = CONFIG_CACHE_L2_CACHE_LINE_SIZE;
+#else
+    const size_t line = 128;
+#endif
+    const size_t got = ((size_t)((info.width + 15) & ~15u) * ((info.height + 15) & ~15u) * 2 + line - 1) / line * line;
+    uint8_t *px = heap_caps_aligned_alloc(line, got, MALLOC_CAP_SPIRAM);
     if (!px) return NULL;
     const jpeg_decode_cfg_t cfg = {.output_format = JPEG_DECODE_OUT_FORMAT_RGB565,
                                    .rgb_order = JPEG_DEC_RGB_ELEMENT_ORDER_BGR,
@@ -1225,7 +1235,7 @@ static bool lab_value(const char *key, const char *json)
 __attribute__((weak)) uint32_t lit_glass_refreshes(void) { return 0; }
 static struct {
     int n, lost;
-    int64_t first_us, last_us, draw_us, worst_draw_us, wait_us, copy_us, px, worst_px;
+    int64_t first_us, last_us, draw_us, worst_draw_us, wait_us, copy_us, moved_us, px, worst_px;
     int64_t wait_was, copy_was, px_was;
     uint32_t first_ref, last_ref, shown;
     bool finger;
@@ -1247,12 +1257,13 @@ static void motion_say(void)
         const uint32_t readings = s_motion.last_ref - s_motion.first_ref;
         ESP_LOGI(TAG, "motion%s: %d pictures in %lld ms (%.1f a second); the panel read %u frames, %u of them new%s, %d pictures never shown; "
                       "between pictures %u ms middle, %u at 95%%, %u worst, %d over 20 ms, %d over 34; drawing %lld ms, worst %lld; "
-                      "of it waiting %lld, copying %lld; changed %lld px a picture, most %lld",
+                      "of it waiting %lld, copying %lld; changed %lld px a picture, most %lld; of the copying, moving in the band %lld",
                  s_motion.finger ? " (finger)" : "", s_motion.n, span_us / 1000, gaps * 1e6 / (span_us ? span_us : 1),
                  (unsigned)readings, (unsigned)s_motion.shown, readings ? "" : " (no count on this board)", s_motion.lost,
                  s_motion.gap_ms[gaps / 2], s_motion.gap_ms[gaps * 95 / 100], s_motion.gap_ms[gaps - 1], over20, over34,
                  s_motion.draw_us / s_motion.n / 1000, s_motion.worst_draw_us / 1000,
-                 s_motion.wait_us / s_motion.n / 1000, s_motion.copy_us / s_motion.n / 1000, s_motion.px / s_motion.n, s_motion.worst_px);
+                 s_motion.wait_us / s_motion.n / 1000, s_motion.copy_us / s_motion.n / 1000, s_motion.px / s_motion.n, s_motion.worst_px,
+                 s_motion.moved_us / s_motion.n / 1000);
     }
     memset(&s_motion, 0, sizeof s_motion);
 }
@@ -1262,6 +1273,11 @@ static void motion_frame(int64_t began_us)
     const int64_t now = esp_timer_get_time();
     const uint32_t ref = lit_glass_refreshes();
     const int64_t px = s_changed_px - s_motion.px_was, waited = s_wait_us - s_motion.wait_was, copied = s_flush_us - s_motion.copy_was;
+    /* A scroll step is moved as LVGL scrolls, before its repaint starts: it
+     * is counted from the last picture. */
+    static int64_t moved_seen;
+    const int64_t moved = s_moved_us - moved_seen;
+    moved_seen = s_moved_us;
     if (s_motion.n && now - s_motion.last_us > MOTION_GAP_MS * 1000) motion_say();
     if (!s_motion.n) { s_motion.first_us = now; s_motion.first_ref = ref; }
     else {
@@ -1278,6 +1294,7 @@ static void motion_frame(int64_t began_us)
     if (px > s_motion.worst_px) s_motion.worst_px = px;
     s_motion.wait_us += waited;
     s_motion.copy_us += copied;
+    s_motion.moved_us += moved;
     const int64_t drew = now - began_us;
     s_motion.draw_us += drew;
     if (drew > s_motion.worst_draw_us) s_motion.worst_draw_us = drew;
