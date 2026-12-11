@@ -577,15 +577,23 @@ static uint8_t *jpeg_chip(const uint8_t *jpeg, size_t len, int *w, int *h)
  * scale a picture says so when it asks (native_net.c, "fit=1"), and the
  * server may then send a smaller one, which is a fraction of the bytes and
  * comes that much sooner. It is brought up to its place here. */
-static struct { char key[40]; int w, h; } s_asked[8];
+/* The sizes each key was asked for, every one: a key shown at two sizes (a
+ * cover in a tile and on a larger card) has two places, and a picture is
+ * fitted to its own (place_of). One size a key kept the last asked, and the
+ * small picture, arriving after the large was asked, was scaled up and taken
+ * as the large one (the reTerminal D1001, 11 Dec 2026). */
+#define ASKED_MAX 12
+static struct { char key[40]; int w, h; } s_asked[ASKED_MAX];
 
 static void asked_note(const char *key, int w, int h)
 {
     static int next;
     int at = -1;
-    for (int i = 0; i < 8 && at < 0; i++)
-        if (strcmp(s_asked[i].key, key) == 0 || !s_asked[i].key[0]) at = i;
-    if (at < 0) at = next++ % 8;
+    for (int i = 0; i < ASKED_MAX && at < 0; i++)
+        if (strcmp(s_asked[i].key, key) == 0 && s_asked[i].w == w && s_asked[i].h == h) return;
+    for (int i = 0; i < ASKED_MAX && at < 0; i++)
+        if (!s_asked[i].key[0]) at = i;
+    if (at < 0) at = next++ % ASKED_MAX;
     snprintf(s_asked[at].key, sizeof s_asked[at].key, "%s", key);
     s_asked[at].w = w;
     s_asked[at].h = h;
@@ -595,17 +603,26 @@ static void asked_note(const char *key, int w, int h)
 #include "driver/ppa.h"
 #include "esp_cache.h"
 
-/* A picture that came smaller than its place is made the size of its place
- * by the chip's pixel accelerator, which scales in sixteenths: the result can
- * fall a few pixels short, and is set in the middle of its place. The place's
- * size and the sixteenths, or false when the picture is its place's size
- * already, or larger. */
+/* A picture that came smaller than its place (a camera's frame, sent at a
+ * share of the size asked) is made the size of its place by the chip's pixel
+ * accelerator, which scales in sixteenths: the result can fall a few pixels
+ * short, and is set in the middle of its place. Its place is the smallest the
+ * key was asked at that it fits in. The place's size and the sixteenths, or
+ * false when the picture is the size of a place of its key already, or larger
+ * than any. */
 static bool place_of(const char *key, int w, int h, int *aw_out, int *ah_out, int *sixteenths_out)
 {
     int aw = 0, ah = 0;
-    for (int i = 0; i < 8; i++)
-        if (strcmp(s_asked[i].key, key) == 0) { aw = s_asked[i].w; ah = s_asked[i].h; }
-    if (aw < 1 || ah < 1 || w < 1 || h < 1 || w > aw || h > ah || (w == aw && h == ah)) return false;
+    if (w < 1 || h < 1) return false;
+    for (int i = 0; i < ASKED_MAX; i++) {
+        if (strcmp(s_asked[i].key, key) != 0) continue;
+        if (s_asked[i].w == w && s_asked[i].h == h) return false;   /* its own size */
+        if (s_asked[i].w >= w && s_asked[i].h >= h && (!aw || (int64_t)s_asked[i].w * s_asked[i].h < (int64_t)aw * ah)) {
+            aw = s_asked[i].w;
+            ah = s_asked[i].h;
+        }
+    }
+    if (aw < 1 || ah < 1) return false;
     int sixteenths = aw * 16 / w;
     if (ah * 16 / h < sixteenths) sixteenths = ah * 16 / h;
     if (sixteenths < 16) sixteenths = 16;
