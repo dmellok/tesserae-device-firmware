@@ -352,7 +352,11 @@ static bool ask_keep(const image_ask_t *ask)
     ask_slot_t *slot = NULL, *spare = NULL, *idle = NULL;
     for (int i = 0; i < ASK_SLOTS; i++) {
         ask_slot_t *a = &s_asks[i];
-        if (a->ask.key[0] && a->ask.inks == ask->inks && strcmp(a->ask.key, ask->key) == 0) { slot = a; break; }
+        /* One ask a picture, and a key at two sizes is two pictures: a cover
+         * in a tile and on the page it opens, asked for together, were one
+         * ask, and one of the two places never had its own (11 Dec 2026). */
+        if (a->ask.key[0] && a->ask.inks == ask->inks && a->ask.w == ask->w && a->ask.h == ask->h &&
+            strcmp(a->ask.key, ask->key) == 0) { slot = a; break; }
         if (!a->ask.key[0] && !spare) spare = a;
         if (a->ask.key[0] && !a->pending && (!idle || a->served_ms < idle->served_ms)) idle = a;
     }
