@@ -63,6 +63,9 @@
 #include "touch_gt911.h"    /* GT911 touch wake (guarded by BOARD_HAS_TOUCH) */
 #include "m5pm1.h"          /* PaperMono frontlight (BOARD_FRONTLIGHT_M5PM1) */
 #include "panel/epd_panel.h" /* epd_active_driver()->info.bpp (selftests) */
+#if defined(BOARD_LIT_GLASS)
+#include "lit_glass.h"       /* the selftest's light and touch on a lit glass */
+#endif
 #include "touch_queue.h"    /* RTC replay queue for unsent touches (guarded) */
 #include "touch_wakestub.h" /* RTC wake-stub early touch capture (guarded) */
 #include "battery.h"
@@ -2932,6 +2935,19 @@ void app_main(void)
         }
     }
     ESP_LOGW(TAG, "EPD_SELFTEST: GT911 not found; halting. Press RESET to repeat.");
+#elif defined(BOARD_LIT_GLASS)
+    /* A lit glass: the bars, then four bands of ramps (red, green, blue, grey
+     * from the top, dark at the left), which say which way up the picture
+     * is, and every touch as the driver reads it. */
+    lit_glass_brightness(100);
+    vTaskDelay(pdMS_TO_TICKS(5000));
+    epd_show_palette_sweep();
+    ESP_LOGW(TAG, "EPD_SELFTEST: lit glass; touch it (driver reading -> page point)");
+    while (1) {
+        int x = 0, y = 0;
+        if (lit_glass_touch(&x, &y)) ESP_LOGI(TAG, "touch page=(%d,%d)", x, y);
+        vTaskDelay(pdMS_TO_TICKS(30));
+    }
 #else
     ESP_LOGW(TAG, "EPD_SELFTEST: done; halting. Press RESET to repeat.");
 #endif

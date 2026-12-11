@@ -1,18 +1,21 @@
 /*
  * JD9365 colour LCD on MIPI-DSI: the panel of a lit glass (lit_glass.h), as
- * on the Seeed reTerminal D1001 (an ESP32-P4).
+ * on the Seeed reTerminal D1001 and the Guition JC8012P4A1 (both ESP32-P4).
  *
- * Four things live here because on this board they come up together:
+ * Four things live here because on these boards they come up together:
  *
- *   - the PCA9535 on the I2C bus that holds the board's power latch, the
- *     panel's power and reset, the backlight's power and the touch reset;
+ *   - on the D1001, the PCA9535 on the I2C bus that holds the board's power
+ *     latch, the panel's power and reset, the backlight's power and the touch
+ *     reset (a board without one, EXPANDER_ADDR unset, has its resets on the
+ *     chip's own pins: LCD_PIN_RESET, TOUCH_PIN_RESET);
  *   - the panel: the DSI PHY's supply, the bus, the controller's short
  *     set-up, and the frame the chip then clocks out of PSRAM for as long as
  *     the board has power;
  *   - the turn: the panel is made upright, 800 across, and the board lies
  *     down, so every pixel that comes here goes a quarter turn round;
- *   - the touch layer, a GSL3670 on a bus of its own, driven with Seeed's
- *     component, which carries the firmware the chip is given at every start.
+ *   - the touch layer, a GSL3670 (a GSL3680 on the Guition) on a bus of its
+ *     own, driven with Seeed's component, which carries the firmware the chip
+ *     is given at every start. ESPHome gives both boards that same firmware.
  *
  * Like the other lit drivers it has two faces: a rectangle of RGB565 and a
  * backlight to the native UI, and to the rest of the firmware a panel that
@@ -61,6 +64,7 @@ static SemaphoreHandle_t s_read_out;   /* given each time the panel has read a w
 /* When the panel last finished reading a frame, and how long a frame takes,
  * measured: where its reading is at any moment follows from the two. */
 static volatile int64_t s_read_out_us;
+static volatile uint32_t s_refreshes;   /* frames read out since start: the motion lines count new pictures by it */
 static volatile int32_t s_frame_us = (int32_t)((int64_t)(LCD_PANEL_H + LCD_VSYNC_PULSE + LCD_VSYNC_BACK + LCD_VSYNC_FRONT) *
                                                (LCD_PANEL_W + LCD_HSYNC_PULSE + LCD_HSYNC_BACK + LCD_HSYNC_FRONT) / LCD_DPI_MHZ);
 static IRAM_ATTR bool frame_read(esp_lcd_panel_handle_t panel, esp_lcd_dpi_panel_event_data_t *e, void *ctx)
@@ -70,10 +74,13 @@ static IRAM_ATTR bool frame_read(esp_lcd_panel_handle_t panel, esp_lcd_dpi_panel
     const int64_t since = now - s_read_out_us;
     if (s_read_out_us && since > s_frame_us / 2 && since < s_frame_us * 3 / 2) s_frame_us = (int32_t)((s_frame_us * 15 + since) / 16);
     s_read_out_us = now;
+    s_refreshes++;
     BaseType_t woke = pdFALSE;
     xSemaphoreGiveFromISR(s_read_out, &woke);
     return woke == pdTRUE;
 }
+
+uint32_t lit_glass_refreshes(void) { return s_refreshes; }
 static uint16_t *s_frame;   /* the frame the chip shows, PW x PH */
 static bool s_port, s_up;
 
@@ -86,8 +93,33 @@ static bool s_port, s_up;
 #define FRAME_PX ((size_t)PW * PH)
 static uint16_t *s_strip;
 
+/* Which way round the page goes onto the panel. On the D1001 the panel's
+ * first corner is the glass's top right: the page's x, y is the panel's
+ * column y in row PH - 1 - x. A board that sets LCD_TURN_CCW has it at the
+ * bottom left, the other way round: the page's x, y is the panel's column
+ * PW - 1 - y in row x (the Guition JC8012P4A1, seen 2026-12-11). Everything
+ * below that places a block of the page on the panel goes through these. */
+#if defined(LCD_TURN_CCW)
+#define TURN_ANGLE PPA_SRM_ROTATION_ANGLE_270
+/* The panel's first row under the page's columns x to x + w - 1, and its
+ * first column under the page's rows y to y + h - 1. */
+static inline int prow0(int x, int w) { (void)w; return x; }
+static inline int pcol0(int y, int h) { return PW - y - h; }
+/* Two frames end to end hold the page on the left first: the page's column
+ * c of the two side by side is the strip's row c. */
+#define STRIP_LEFT 0
+#define SCAN_ROW(at) (at)
+#else
+#define TURN_ANGLE PPA_SRM_ROTATION_ANGLE_90
+static inline int prow0(int x, int w) { return PH - x - w; }
+static inline int pcol0(int y, int h) { (void)h; return y; }
+#define STRIP_LEFT 1
+#define SCAN_ROW(at) (PH - (at))
+#endif
+
 /* ---------- the expander ---------- */
 
+#if defined(EXPANDER_ADDR)
 static i2c_master_dev_handle_t s_expander;
 static uint16_t s_pins;
 
@@ -119,6 +151,21 @@ static esp_err_t expander_open(void)
     ESP_RETURN_ON_ERROR(expander_write(0x02, s_pins), TAG, "the expander did not answer");
     return expander_write(0x06, (uint16_t)~ours);
 }
+#endif /* EXPANDER_ADDR */
+
+/* The panel's reset line, high to run. */
+static void panel_reset_line(bool high)
+{
+#if defined(LCD_PIN_RESET)
+    gpio_set_level(LCD_PIN_RESET, high);
+#else
+    expander_set(EXPANDER_LCD_RESET, high);
+#endif
+}
+
+#ifndef LCD_BACKLIGHT_HZ
+#define LCD_BACKLIGHT_HZ 1000   /* as Seeed's code has it for the D1001 */
+#endif
 
 /* ---------- the backlight ---------- */
 
@@ -136,20 +183,72 @@ void lit_glass_brightness(int percent)
 
 /* ---------- the panel ---------- */
 
+#if defined(JD9365_SETUP_GUITION_V3)
+/* The JD9365's set-up as Guition's own firmware sends it to the later panel
+ * of the JC8012P4A1, read out of a unit's factory flash (2026-12-11): the
+ * page of commands unlocked, two lanes, then the panel's power, gamma and
+ * gate timing, page by page, then out of sleep and the picture on. The same
+ * table, command for command, as espcontrol's "V3" definition of the board. */
+static const struct { uint8_t cmd, arg; uint16_t wait_ms; } SETUP[] = {
+    {0xE0, 0x00, 0}, {0xE1, 0x93, 0}, {0xE2, 0x65, 0}, {0xE3, 0xF8, 0}, {0x80, 0x01, 0}, {0xE0, 0x01, 0},
+    {0x00, 0x00, 0}, {0x01, 0x44, 0}, {0x03, 0x10, 0}, {0x04, 0x38, 0}, {0x0C, 0x74, 0}, {0x17, 0x00, 0},
+    {0x18, 0xAF, 0}, {0x19, 0x00, 0}, {0x1A, 0x00, 0}, {0x1B, 0xAF, 0}, {0x1C, 0x00, 0}, {0x35, 0x26, 0},
+    {0x37, 0x09, 0}, {0x38, 0x04, 0}, {0x39, 0x00, 0}, {0x3A, 0x01, 0}, {0x3C, 0x78, 0}, {0x3D, 0xFF, 0},
+    {0x3E, 0xFF, 0}, {0x3F, 0x7F, 0}, {0x40, 0x06, 0}, {0x41, 0xA0, 0}, {0x42, 0x81, 0}, {0x43, 0x1E, 0},
+    {0x44, 0x0D, 0}, {0x45, 0x28, 0}, {0x55, 0x02, 0}, {0x57, 0x69, 0}, {0x59, 0x0A, 0}, {0x5A, 0x2A, 0},
+    {0x5B, 0x17, 0}, {0x5D, 0x7F, 0}, {0x5E, 0x6B, 0}, {0x5F, 0x5C, 0}, {0x60, 0x50, 0}, {0x61, 0x4C, 0},
+    {0x62, 0x3E, 0}, {0x63, 0x41, 0}, {0x64, 0x2B, 0}, {0x65, 0x43, 0}, {0x66, 0x42, 0}, {0x67, 0x43, 0},
+    {0x68, 0x62, 0}, {0x69, 0x52, 0}, {0x6A, 0x5A, 0}, {0x6B, 0x4C, 0}, {0x6C, 0x48, 0}, {0x6D, 0x3A, 0},
+    {0x6E, 0x28, 0}, {0x6F, 0x10, 0}, {0x70, 0x7F, 0}, {0x71, 0x6B, 0}, {0x72, 0x5C, 0}, {0x73, 0x50, 0},
+    {0x74, 0x4C, 0}, {0x75, 0x3E, 0}, {0x76, 0x41, 0}, {0x77, 0x2B, 0}, {0x78, 0x43, 0}, {0x79, 0x42, 0},
+    {0x7A, 0x43, 0}, {0x7B, 0x62, 0}, {0x7C, 0x52, 0}, {0x7D, 0x5A, 0}, {0x7E, 0x4C, 0}, {0x7F, 0x48, 0},
+    {0x80, 0x3A, 0}, {0x81, 0x28, 0}, {0x82, 0x10, 0}, {0xE0, 0x02, 0}, {0x00, 0x42, 0}, {0x01, 0x42, 0},
+    {0x02, 0x40, 0}, {0x03, 0x40, 0}, {0x04, 0x5E, 0}, {0x05, 0x5E, 0}, {0x06, 0x5F, 0}, {0x07, 0x5F, 0},
+    {0x08, 0x5F, 0}, {0x09, 0x57, 0}, {0x0A, 0x57, 0}, {0x0B, 0x77, 0}, {0x0C, 0x77, 0}, {0x0D, 0x47, 0},
+    {0x0E, 0x47, 0}, {0x0F, 0x45, 0}, {0x10, 0x45, 0}, {0x11, 0x4B, 0}, {0x12, 0x4B, 0}, {0x13, 0x49, 0},
+    {0x14, 0x49, 0}, {0x15, 0x5F, 0}, {0x16, 0x41, 0}, {0x17, 0x41, 0}, {0x18, 0x40, 0}, {0x19, 0x40, 0},
+    {0x1A, 0x5E, 0}, {0x1B, 0x5E, 0}, {0x1C, 0x5F, 0}, {0x1D, 0x5F, 0}, {0x1E, 0x5F, 0}, {0x1F, 0x57, 0},
+    {0x20, 0x57, 0}, {0x21, 0x77, 0}, {0x22, 0x77, 0}, {0x23, 0x46, 0}, {0x24, 0x46, 0}, {0x25, 0x44, 0},
+    {0x26, 0x44, 0}, {0x27, 0x4A, 0}, {0x28, 0x4A, 0}, {0x29, 0x48, 0}, {0x2A, 0x48, 0}, {0x2B, 0x5F, 0},
+    {0x2C, 0x01, 0}, {0x2D, 0x01, 0}, {0x2E, 0x00, 0}, {0x2F, 0x00, 0}, {0x30, 0x1F, 0}, {0x31, 0x1F, 0},
+    {0x32, 0x1E, 0}, {0x33, 0x1E, 0}, {0x34, 0x1F, 0}, {0x35, 0x17, 0}, {0x36, 0x17, 0}, {0x37, 0x37, 0},
+    {0x38, 0x37, 0}, {0x39, 0x08, 0}, {0x3A, 0x08, 0}, {0x3B, 0x0A, 0}, {0x3C, 0x0A, 0}, {0x3D, 0x04, 0},
+    {0x3E, 0x04, 0}, {0x3F, 0x06, 0}, {0x40, 0x06, 0}, {0x41, 0x1F, 0}, {0x42, 0x02, 0}, {0x43, 0x02, 0},
+    {0x44, 0x00, 0}, {0x45, 0x00, 0}, {0x46, 0x1F, 0}, {0x47, 0x1F, 0}, {0x48, 0x1E, 0}, {0x49, 0x1E, 0},
+    {0x4A, 0x1F, 0}, {0x4B, 0x17, 0}, {0x4C, 0x17, 0}, {0x4D, 0x37, 0}, {0x4E, 0x37, 0}, {0x4F, 0x09, 0},
+    {0x50, 0x09, 0}, {0x51, 0x0B, 0}, {0x52, 0x0B, 0}, {0x53, 0x05, 0}, {0x54, 0x05, 0}, {0x55, 0x07, 0},
+    {0x56, 0x07, 0}, {0x57, 0x1F, 0}, {0x58, 0x40, 0}, {0x5B, 0x30, 0}, {0x5C, 0x00, 0}, {0x5D, 0x34, 0},
+    {0x5E, 0x05, 0}, {0x5F, 0x02, 0}, {0x63, 0x00, 0}, {0x64, 0x6A, 0}, {0x67, 0x73, 0}, {0x68, 0x07, 0},
+    {0x69, 0x08, 0}, {0x6A, 0x6A, 0}, {0x6B, 0x08, 0}, {0x6C, 0x00, 0}, {0x6D, 0x00, 0}, {0x6E, 0x00, 0},
+    {0x6F, 0x88, 0}, {0x75, 0xFF, 0}, {0x77, 0xDD, 0}, {0x78, 0x2C, 0}, {0x79, 0x15, 0}, {0x7A, 0x17, 0},
+    {0x7D, 0x14, 0}, {0x7E, 0x82, 0}, {0xE0, 0x04, 0}, {0x00, 0x0E, 0}, {0x02, 0xB3, 0}, {0x09, 0x60, 0},
+    {0x0E, 0x48, 0}, {0x37, 0x58, 0}, {0x2B, 0x0F, 0}, {0xE0, 0x05, 0}, {0x15, 0x1D, 0}, {0xE0, 0x00, 0},
+    {0xE6, 0x02, 0}, {0xE7, 0x0C, 0},
+    {0x11, 0x00, 120}, {0x29, 0x00, 20},
+};
+#else
 /* The JD9365's set-up as Seeed sends it: out of sleep, the page of commands
  * unlocked, two lanes, the picture on. The panel's own defaults do the rest. */
 static const struct { uint8_t cmd, arg; uint16_t wait_ms; } SETUP[] = {
     {0x11, 0x00, 500}, {0xE0, 0x00, 0}, {0xE1, 0x93, 0}, {0xE2, 0x65, 0},
     {0xE3, 0xF8, 0},   {0x80, 0x01, 0}, {0xE0, 0x00, 0}, {0x29, 0x00, 50},
 };
+#endif
 
 static esp_err_t jd9365_port_init(void)
 {
     if (s_port) return ESP_OK;
+#if defined(EXPANDER_ADDR)
     ESP_RETURN_ON_ERROR(expander_open(), TAG, "expander");
+#endif
+#if defined(LCD_PIN_RESET)
+    gpio_set_level(LCD_PIN_RESET, 1);
+    const gpio_config_t reset_pin = {.pin_bit_mask = 1ULL << LCD_PIN_RESET, .mode = GPIO_MODE_OUTPUT};
+    ESP_RETURN_ON_ERROR(gpio_config(&reset_pin), TAG, "the panel's reset pin");
+#endif
 
     const ledc_timer_config_t timer = {.speed_mode = LEDC_LOW_SPEED_MODE, .duty_resolution = LEDC_TIMER_10_BIT,
-                                       .timer_num = LEDC_TIMER_0, .freq_hz = 1000, .clk_cfg = LEDC_AUTO_CLK};
+                                       .timer_num = LEDC_TIMER_0, .freq_hz = LCD_BACKLIGHT_HZ, .clk_cfg = LEDC_AUTO_CLK};
     ESP_RETURN_ON_ERROR(ledc_timer_config(&timer), TAG, "backlight timer");
     const ledc_channel_config_t channel = {.gpio_num = LCD_PIN_BACKLIGHT, .speed_mode = LEDC_LOW_SPEED_MODE,
                                            .channel = LEDC_CHANNEL_0, .timer_sel = LEDC_TIMER_0, .duty = 0};
@@ -159,8 +258,11 @@ static esp_err_t jd9365_port_init(void)
     const esp_ldo_channel_config_t ldo = {.chan_id = LCD_DSI_LDO_CHAN, .voltage_mv = LCD_DSI_LDO_MV};
     ESP_RETURN_ON_ERROR(esp_ldo_acquire_channel(&ldo, &phy), TAG, "the DSI PHY's supply");
     esp_lcd_dsi_bus_handle_t bus = NULL;
+    /* The PHY's reference clock is left to esp_lcd, which picks it by the
+     * silicon: PLL_F20M on revision 1 (the D1001), the crystal on revision 3
+     * (the Guition). Naming MIPI_DSI_PHY_CLK_SRC_DEFAULT, which is PLL_F20M,
+     * stopped a revision 3 chip with an assert. */
     const esp_lcd_dsi_bus_config_t bus_config = {.bus_id = 0, .num_data_lanes = LCD_DSI_LANES,
-                                                 .phy_clk_src = MIPI_DSI_PHY_CLK_SRC_DEFAULT,
                                                  .lane_bit_rate_mbps = LCD_DSI_LANE_MBPS};
     ESP_RETURN_ON_ERROR(esp_lcd_new_dsi_bus(&bus_config, &bus), TAG, "the DSI bus");
     esp_lcd_panel_io_handle_t io = NULL;
@@ -189,12 +291,12 @@ static esp_err_t jd9365_port_init(void)
     const esp_lcd_dpi_panel_event_callbacks_t told = {.on_refresh_done = frame_read};
     if (s_read_out) esp_lcd_dpi_panel_register_event_callbacks(s_panel, &told, NULL);
 
-    /* The panel's reset, on the expander: high 5 ms, low 10, high 120. */
-    expander_set(EXPANDER_LCD_RESET, true);
+    /* The panel's reset: high 5 ms, low 10, high 120. */
+    panel_reset_line(true);
     vTaskDelay(pdMS_TO_TICKS(5));
-    expander_set(EXPANDER_LCD_RESET, false);
+    panel_reset_line(false);
     vTaskDelay(pdMS_TO_TICKS(10));
-    expander_set(EXPANDER_LCD_RESET, true);
+    panel_reset_line(true);
     vTaskDelay(pdMS_TO_TICKS(120));
     for (size_t i = 0; i < sizeof SETUP / sizeof SETUP[0]; i++) {
         ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, SETUP[i].cmd, &SETUP[i].arg, 1), TAG, "set-up command");
@@ -251,9 +353,9 @@ static bool turn_by_chip_into(uint16_t *out, int x, int y, int w, int rows, cons
         .in = {.buffer = px, .pic_w = (uint32_t)stride, .pic_h = (uint32_t)rows, .block_w = (uint32_t)w,
                .block_h = (uint32_t)rows, .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
         .out = {.buffer = out, .buffer_size = (uint32_t)PW * PH * 2, .pic_w = PW, .pic_h = PH,
-                .block_offset_x = (uint32_t)y, .block_offset_y = (uint32_t)(PH - x - w),
+                .block_offset_x = (uint32_t)pcol0(y, rows), .block_offset_y = (uint32_t)prow0(x, w),
                 .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
-        .rotation_angle = PPA_SRM_ROTATION_ANGLE_90,
+        .rotation_angle = TURN_ANGLE,
         .scale_x = 1.0f,
         .scale_y = 1.0f,
         .mode = PPA_TRANS_MODE_BLOCKING,
@@ -277,7 +379,7 @@ bool lit_glass_black(int x, int y, int w, int h)
     }
     const ppa_fill_oper_config_t job = {
         .out = {.buffer = s_frame, .buffer_size = (uint32_t)PW * PH * 2, .pic_w = PW, .pic_h = PH,
-                .block_offset_x = (uint32_t)y, .block_offset_y = (uint32_t)(PH - x - w),
+                .block_offset_x = (uint32_t)pcol0(y, h), .block_offset_y = (uint32_t)prow0(x, w),
                 .fill_cm = PPA_FILL_COLOR_MODE_RGB565},
         .fill_block_w = (uint32_t)h,
         .fill_block_h = (uint32_t)w,
@@ -308,9 +410,9 @@ bool lit_glass_scaled(int x, int y, const uint16_t *px, int w, int from, int row
         .in = {.buffer = px, .pic_w = (uint32_t)w, .pic_h = (uint32_t)(from + rows), .block_w = (uint32_t)w,
                .block_h = (uint32_t)rows, .block_offset_y = (uint32_t)from, .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
         .out = {.buffer = s_frame, .buffer_size = (uint32_t)PW * PH * 2, .pic_w = PW, .pic_h = PH,
-                .block_offset_x = (uint32_t)y, .block_offset_y = (uint32_t)(PH - x - ow),
+                .block_offset_x = (uint32_t)pcol0(y, oh), .block_offset_y = (uint32_t)prow0(x, ow),
                 .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
-        .rotation_angle = PPA_SRM_ROTATION_ANGLE_90,
+        .rotation_angle = TURN_ANGLE,
         .scale_x = sixteenths / 16.0f,
         .scale_y = sixteenths / 16.0f,
         .mode = PPA_TRANS_MODE_BLOCKING,
@@ -323,11 +425,21 @@ static void turn_by_hand(int x, int y, int w, int rows, const uint16_t *px, int 
     for (int r0 = 0; r0 < rows; r0 += TURN_ROWS) {
         const int n = rows - r0 < TURN_ROWS ? rows - r0 : TURN_ROWS;
         const uint16_t *from = px + (size_t)r0 * stride;
+#if defined(LCD_TURN_CCW)
+        /* The page's column x + i is the panel's row x + i, and its row
+         * y + r the panel's column PW - 1 - y - r. */
+        uint16_t *to = s_frame + (size_t)x * PW + (PW - 1 - y - r0);
+        for (int i = 0; i < w; i++, to += PW) {
+            const uint16_t *p = from + i;
+            for (int r = 0; r < n; r++, p += stride) to[-r] = *p;
+        }
+#else
         uint16_t *to = s_frame + (size_t)(PH - 1 - x) * PW + y + r0;
         for (int i = 0; i < w; i++, to -= PW) {
             const uint16_t *p = from + i;
             for (int r = 0; r < n; r++, p += stride) to[r] = *p;
         }
+#endif
     }
 }
 
@@ -340,8 +452,13 @@ static void turn_by_hand(int x, int y, int w, int rows, const uint16_t *px, int 
 /* The accelerator's share of the columns. A list of 1226 x 659 turned in 46
  * ms by the accelerator alone and in about 28 shared 45 to 50 percent. A
  * third share for the other core made it no quicker: by then the copy and
- * the panel's own reading are about all the PSRAM carries (11 Dec 2026). */
-static int s_split_pct = 48;
+ * the panel's own reading are about all the PSRAM carries (11 Dec 2026).
+ * Where the two finish together depends on the PSRAM's speed and the board,
+ * so the share settles there by itself (turn_split): this is where it starts. */
+#define SPLIT_PCT_LEAST 20
+#define SPLIT_PCT_MOST 80
+#define SPLIT_WAIT_US 300   /* the core waiting longer than this for the accelerator: it had too much */
+static int s_split_pct = 48, s_split_said = 48;
 static ppa_client_handle_t s_chip_bg;
 static SemaphoreHandle_t s_chip_bg_done;
 static bool chip_bg_done(ppa_client_handle_t client, ppa_event_data_t *event, void *user)
@@ -375,27 +492,44 @@ static bool turn_split(int x, int y, int w, int rows, const uint16_t *px, int st
     /* The page's columns x .. x + a - 1 to the accelerator: the panel's rows
      * PH - x - a .. PH - 1 - x. The core has the rest. The edge row starts on
      * a whole cache line. */
+#if defined(LCD_TURN_CCW)
+    /* Here the accelerator's columns are the panel's rows x .. x + a - 1,
+     * and the edge row is x + a. */
+    const int edge = line_edge(x + w * s_split_pct / 100);
+    if (edge < 0) return false;
+    const int a = edge - x;
+#else
     const int edge = line_edge(PH - x - w * s_split_pct / 100);
     if (edge < 0) return false;
     const int a = PH - x - edge;
+#endif
     if (a < TURN_BY_CHIP_SIDE || w - a < 8) return false;
     xSemaphoreTake(s_chip_bg_done, 0);
     const ppa_srm_oper_config_t job = {
         .in = {.buffer = px, .pic_w = (uint32_t)stride, .pic_h = (uint32_t)rows, .block_w = (uint32_t)a,
                .block_h = (uint32_t)rows, .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
         .out = {.buffer = s_frame, .buffer_size = (uint32_t)PW * PH * 2, .pic_w = PW, .pic_h = PH,
-                .block_offset_x = (uint32_t)y, .block_offset_y = (uint32_t)edge,
+                .block_offset_x = (uint32_t)pcol0(y, rows), .block_offset_y = (uint32_t)prow0(x, a),
                 .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
-        .rotation_angle = PPA_SRM_ROTATION_ANGLE_90,
+        .rotation_angle = TURN_ANGLE,
         .scale_x = 1.0f,
         .scale_y = 1.0f,
         .mode = PPA_TRANS_MODE_NON_BLOCKING,
     };
     if (ppa_do_scale_rotate_mirror(s_chip_bg, &job) != ESP_OK) return false;
     turn_by_hand(x + a, y, w - a, rows, px + a, stride);
-    shown(PH - x - w, edge - 1);
-    /* Its share is done by now or nearly: the two were tuned to finish together. */
-    if (xSemaphoreTake(s_chip_bg_done, pdMS_TO_TICKS(500)) != pdTRUE) ESP_LOGW(TAG, "the accelerator did not finish a turn");
+    shown(prow0(x + a, w - a), prow0(x + a, w - a) + w - a - 1);
+    /* The accelerator done first: it takes a little more next time. The core
+     * kept waiting for it: a little less. So the two come to finish together. */
+    const int64_t mine_done = esp_timer_get_time();
+    const bool chip_first = xSemaphoreTake(s_chip_bg_done, 0) == pdTRUE;
+    if (!chip_first && xSemaphoreTake(s_chip_bg_done, pdMS_TO_TICKS(500)) != pdTRUE) ESP_LOGW(TAG, "the accelerator did not finish a turn");
+    if (chip_first) { if (s_split_pct < SPLIT_PCT_MOST) s_split_pct++; }
+    else if (esp_timer_get_time() - mine_done > SPLIT_WAIT_US && s_split_pct > SPLIT_PCT_LEAST) s_split_pct--;
+    if (s_split_pct - s_split_said >= 4 || s_split_said - s_split_pct >= 4) {
+        s_split_said = s_split_pct;
+        ESP_LOGI(TAG, "turn: the accelerator's share is now %d%%", s_split_pct);
+    }
     return true;
 }
 
@@ -405,7 +539,7 @@ static void turn(int x, int y, int w, int rows, const uint16_t *px, int stride)
     if (w >= TURN_BY_CHIP_SIDE && rows >= TURN_BY_CHIP_SIDE && turn_split(x, y, w, rows, px, stride)) return;
     if (w >= TURN_BY_CHIP_SIDE && rows >= TURN_BY_CHIP_SIDE && turn_by_chip(x, y, w, rows, px, stride)) return;
     turn_by_hand(x, y, w, rows, px, stride);
-    shown(PH - x - w, PH - 1 - x);
+    shown(prow0(x, w), prow0(x, w) + w - 1);
 }
 
 /* ---------- a page's slide, moved by the panel ---------- */
@@ -415,7 +549,9 @@ static void turn(int x, int y, int w, int rows, const uint16_t *px, int stride)
  * `at` to `at` + 1279 of the two side by side is the panel reading from row
  * PH - at of the strip. The left page is the second frame of the strip and
  * the right the first, so the page on the glass has to be in the right one
- * before a slide begins: where it is not, it is moved across first. */
+ * before a slide begins: where it is not, it is moved across first. Turned
+ * the other way (LCD_TURN_CCW) all of it is mirrored: the left page first,
+ * the panel reading from row `at` (STRIP_LEFT, SCAN_ROW). */
 static int s_slide_at = -1;          /* the step asked last, or -1: no slide */
 static uint16_t *s_slide_coming;     /* the frame of the two the coming page is in */
 static int s_slide_steps;
@@ -472,7 +608,7 @@ bool lit_glass_slide_begin(const uint16_t *coming, int stride, bool forward)
     s_tidy_to = NULL;
     /* Forward the page on the glass is the left one, the second frame; back,
      * the right one, the first. */
-    uint16_t *here = strip_frame(forward ? 1 : 0), *there = strip_frame(forward ? 0 : 1);
+    uint16_t *here = strip_frame(forward ? STRIP_LEFT : 1 - STRIP_LEFT), *there = strip_frame(forward ? 1 - STRIP_LEFT : STRIP_LEFT);
     bool moved = false;
     if (s_frame != here) {
         if (!copy_by_chip(here, s_frame)) return false;
@@ -497,7 +633,7 @@ void lit_glass_slide_step(int at)
     if (at > EPD_WIDTH) at = EPD_WIDTH;
     s_slide_at = at;
     s_slide_steps++;
-    esp_lcd_dpi_panel_set_scanout(s_panel, s_strip + (size_t)(PH - at) * PW);
+    esp_lcd_dpi_panel_set_scanout(s_panel, s_strip + (size_t)SCAN_ROW(at) * PW);
 }
 
 void lit_glass_slide_end(void)
@@ -531,7 +667,8 @@ void lit_glass_tidy(void)
  * time (on average half a frame, 10 ms, a copy), the copy waits only until
  * the reading is clear of its rows for as long as it takes: a small change
  * covers a few hundred of the 1280 rows, so mostly it goes at once. The page's
- * columns x1 to x2 are the panel's rows PH - 1 - x2 to PH - 1 - x1. */
+ * columns x1 to x2 are the panel's rows PH - 1 - x2 to PH - 1 - x1 (x1 to x2
+ * turned the other way: prow0). */
 #define CLEAR_MARGIN_ROWS 32   /* the reading's lead (the DMA reads ahead) and the timing's slack */
 static bool rows_crossed(int64_t at, int64_t copy_us, const int *x1, const int *x2, int n)
 {
@@ -543,7 +680,8 @@ static bool rows_crossed(int64_t at, int64_t copy_us, const int *x1, const int *
     const int r0 = (int)(since * lines / frame) - blank;
     const int r1 = r0 + (int)((copy_us * lines + frame - 1) / frame);
     for (int i = 0; i < n; i++) {
-        const int a = PH - 1 - x2[i] - CLEAR_MARGIN_ROWS, b = PH - 1 - x1[i] + CLEAR_MARGIN_ROWS;
+        const int first = prow0(x1[i], x2[i] - x1[i] + 1);
+        const int a = first - CLEAR_MARGIN_ROWS, b = first + (x2[i] - x1[i]) + CLEAR_MARGIN_ROWS;
         /* The reading sweeps r0 to r1, which may run on into the next frame. */
         if (r0 <= b && r1 >= a) return true;
         if (r1 >= PH && r1 - lines >= a) return true;
@@ -603,7 +741,11 @@ static bool s_touch_asked;
 static esp_err_t touch_reset(void *ctx, bool asserted)
 {
     (void)ctx;
+#if defined(TOUCH_PIN_RESET)
+    return gpio_set_level(TOUCH_PIN_RESET, !asserted);
+#else
     return expander_set(EXPANDER_TOUCH_RESET, !asserted);
+#endif
 }
 
 /* Found once, on the first reading, which is on the touch task: the chip is
@@ -611,6 +753,11 @@ static esp_err_t touch_reset(void *ctx, bool asserted)
 static void touch_find(void)
 {
     s_touch_asked = true;
+#if defined(TOUCH_PIN_RESET)
+    gpio_set_level(TOUCH_PIN_RESET, 1);
+    const gpio_config_t reset_pin = {.pin_bit_mask = 1ULL << TOUCH_PIN_RESET, .mode = GPIO_MODE_OUTPUT};
+    if (gpio_config(&reset_pin) != ESP_OK) return;
+#endif
     i2c_master_bus_handle_t bus = NULL;
     if (i2c_bus_get(TOUCH_I2C_PORT, TOUCH_I2C_SDA, TOUCH_I2C_SCL, &bus) != ESP_OK) return;
     esp_lcd_panel_io_handle_t io = NULL;
@@ -618,10 +765,17 @@ static void touch_find(void)
     io_config.scl_speed_hz = 400000;
     if (esp_lcd_new_panel_io_i2c(bus, &io_config, &io) != ESP_OK) return;
     static gsl3670_io_config_t reset = {.set_reset = touch_reset};
+#if defined(TOUCH_RAW_X_MAX)
+    /* The chip's own answers, turned into the panel's pixels in
+     * lit_glass_touch from the board's calibration. */
+    const esp_lcd_touch_config_t config = {.x_max = TOUCH_RAW_X_MAX, .y_max = TOUCH_RAW_Y_MAX, .rst_gpio_num = GPIO_NUM_NC,
+                                           .int_gpio_num = GPIO_NUM_NC, .driver_data = &reset};
+#else
     /* The driver's own turns are Seeed's for this glass: its answers are
      * then the panel's pixels, seen under a finger on the sample. */
     const esp_lcd_touch_config_t config = {.x_max = PW, .y_max = PH, .rst_gpio_num = GPIO_NUM_NC, .int_gpio_num = GPIO_NUM_NC,
                                            .flags = {.swap_xy = 0, .mirror_x = 1, .mirror_y = 1}, .driver_data = &reset};
+#endif
     const int64_t t0 = esp_timer_get_time();
     const esp_err_t err = esp_lcd_touch_new_i2c_gsl3670(io, &config, &s_touch);
     if (err != ESP_OK) { s_touch = NULL; ESP_LOGW(TAG, "no touch layer: %s", esp_err_to_name(err)); return; }
@@ -637,10 +791,37 @@ bool lit_glass_touch(int *x, int *y)
     uint16_t px[1], py[1], strength[1];
     uint8_t count = 0;
     if (!esp_lcd_touch_get_coordinates(s_touch, px, py, strength, &count, 1) || !count) return false;
+#if defined(TOUCH_RAW_X_MAX)
+    {
+        /* The chip's reading to the panel's pixels: its edges are the board's
+         * calibration, and a reading past them is the glass's edge. */
+        const int rx = px[0], ry = py[0];
+        int cx = (rx - TOUCH_RAW_X_MIN) * PW / (TOUCH_RAW_X_MAX - TOUCH_RAW_X_MIN);
+        int cy = (ry - TOUCH_RAW_Y_MIN) * PH / (TOUCH_RAW_Y_MAX - TOUCH_RAW_Y_MIN);
+        cx = cx < 0 ? 0 : cx >= PW ? PW - 1 : cx;
+        cy = cy < 0 ? 0 : cy >= PH ? PH - 1 : cy;
+#if defined(TOUCH_MIRROR_X)
+        cx = PW - 1 - cx;
+#endif
+#if defined(TOUCH_MIRROR_Y)
+        cy = PH - 1 - cy;
+#endif
+#if defined(EPD_SELFTEST)
+        ESP_LOGI(TAG, "touch raw=(%d,%d) -> panel=(%d,%d)", rx, ry, cx, cy);
+#endif
+        px[0] = (uint16_t)cx;
+        py[0] = (uint16_t)cy;
+    }
+#endif
     if (px[0] >= PW || py[0] >= PH) return false;
     s_touched_ms = (uint32_t)(esp_timer_get_time() / 1000);
+#if defined(LCD_TURN_CCW)
+    *x = py[0];
+    *y = PW - 1 - px[0];
+#else
     *x = PH - 1 - py[0];
     *y = px[0];
+#endif
     return true;
 }
 

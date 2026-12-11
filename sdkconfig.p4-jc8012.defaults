@@ -1,0 +1,81 @@
+# The Guition JC8012P4A1: an ESP32-P4 with an ESP32-C6 beside it for Wi-Fi.
+# Read after sdkconfig.defaults, whose ESP32-S3 lines (octal PSRAM at 80 MHz,
+# 240 MHz) mean nothing to this chip and are passed over. The rest is the
+# D1001's (sdkconfig.p4-d1001.defaults) but for the silicon and the pins of
+# the link to the Wi-Fi chip; the reasons for each line are given there.
+
+# Revision 3 silicon (v3.2 on the first unit): the ESP-IDF default, revision
+# 3.1 and up. A build for the D1001's revision 1 does not start on it.
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n
+
+# Its flash is a Boya part; without this ESP-IDF uses its generic driver.
+CONFIG_SPI_FLASH_SUPPORT_BOYA_CHIP=y
+
+# 32 MB of PSRAM in the package. Revision 3 silicon runs it at 250 MHz
+# (ESP-IDF offers that speed only there); the D1001's revision 1 stops at 200.
+# Drawing on these boards is bound by moving pictures through PSRAM.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_SPEED_250M=y
+CONFIG_SPIRAM_USE_MALLOC=y
+
+# The renderer builds a page on the main task.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=24576
+
+# Wi-Fi is the ESP32-C6, on SDIO slot 1, through ESP-Hosted.
+CONFIG_SLAVE_IDF_TARGET_ESP32C6=y
+# The pins as the factory firmware reported them at start (2026-12-11).
+CONFIG_ESP_HOSTED_SDIO_GPIO_RESET_SLAVE=54
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_CLK_SLOT_1=18
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_CMD_SLOT_1=19
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D0_SLOT_1=14
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D1_4BIT_BUS_SLOT_1=15
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D2_4BIT_BUS_SLOT_1=16
+CONFIG_ESP_HOSTED_PRIV_SDIO_PIN_D3_4BIT_BUS_SLOT_1=17
+
+# The main task, which is the renderer, has the second core to itself; the
+# first has the link to the Wi-Fi chip and the connection (native_net.c pins
+# its task there on a board that writes a camera's rows itself).
+CONFIG_ESP_MAIN_TASK_AFFINITY_CPU1=y
+
+# The chip's second-level cache at its largest, in long lines: the renderer's
+# band and the panel's frame are megabytes of PSRAM walked end to end.
+CONFIG_CACHE_L2_CACHE_256KB=y
+CONFIG_CACHE_L2_CACHE_LINE_128B=y
+
+# Everything this board hears comes through the Wi-Fi chip over SDIO, a hop
+# that makes each round trip dear, and the stock 5.7 KB window made a
+# camera's frame many of them. The window is 16 KB and no more, because of
+# how the link reads: a whole burst into one block of the chip's own memory,
+# grown to the largest burst yet, and the board is stopped with an assert
+# when there is no block that large. This chip never has one over 27 KB. At
+# 32 KB a playing camera stopped the board inside two minutes. (The link's
+# other way of reading, a packet at a time, is not open to us: the Wi-Fi
+# chip's firmware reads the first way, and the two must agree.)
+CONFIG_LWIP_TCP_WND_DEFAULT=16384
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=11520
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=24
+CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=48
+
+# What the link has read waits for lwIP in the link's own buffers, which are
+# the chip's own memory too, and a window's worth of them waiting was enough
+# to leave it none. Each packet is copied to one of lwIP's (PSRAM, by
+# CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP) as it arrives, and the link has its
+# buffer back at once.
+CONFIG_LWIP_L2_TO_L3_COPY=y
+# The chip's own memory is kept for those who must have it (task stacks, the
+# Wi-Fi link, the picture decoder's and scaler's descriptors): everything an
+# ordinary malloc() asks for lives in PSRAM, however small, and 64 KB is held
+# back from ordinary use (a quarter of a megabyte stopped the board starting
+# at all). With small blocks kept on the chip (2 KB and under, as it was), a
+# large scene's objects took 190 KB of the 369 KB there is in 6,500 blocks,
+# and a page with a camera on it left under 1 KB: the Wi-Fi link's buffer
+# went outside and the chip's JPEG decoder could not be opened.
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=0
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536
+
+# TLS buffers in PSRAM, as on the Waveshare 4 inch. The 64 KB held back above
+# is for the Wi-Fi link and the decoders; a firmware download over HTTPS asks
+# mbedTLS for a 16 KB record buffer and more, which this board must not take
+# from the chip's own memory (on the Waveshare that failed with -0x7F00 and the
+# update never started). sdkconfig.defaults says the same for its boards.
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
