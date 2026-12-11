@@ -38,6 +38,14 @@ bool lit_glass_touch(int *x, int *y);
  * reading, and the glass never shows half of it (a board that defines
  * LIT_TEAR_FREE has it). */
 void lit_glass_wait_frame(int max_ms);
+/* How many frames the panel has read out since it started: two frames written
+ * between the same two readings were one picture on the glass. 0 on a board
+ * that cannot say. */
+uint32_t lit_glass_refreshes(void);
+/* The pixels of the rectangle at x, y, `w` by `h` (as the picture is drawn,
+ * before any turn of the glass) move `dx` across and `dy` down within it, in
+ * the frame the panel shows. False where the glass cannot. */
+bool lit_glass_move(int x, int y, int w, int h, int dx, int dy);
 /* On a board that sets LIT_GLASS_SLIDE: a page's slide moved by the panel
  * itself (the renderer's host.slide_begin and the rest, which these are).
  * begin: `coming`, RGB565 the size of the glass, `stride` pixels a row, is
