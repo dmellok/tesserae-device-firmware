@@ -34,6 +34,12 @@ CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 # Wi-Fi keeps 8 fixed receive buffers, not 16, which gives back 13 KB and is
 # plenty for a camera's half a megabyte a second.
 CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536
+# And every ordinary malloc() lives in PSRAM, however small, as on the D1001:
+# with blocks under 16 KB kept on the chip, a page's thousands of small
+# objects filled what the reserve leaves, and with four cameras playing the
+# chip's own memory held at about 5 KB free, its largest block 4 KB. The
+# reserve above still keeps room for what must be on the chip.
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=0
 CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8
 CONFIG_ESP_WIFI_RX_BA_WIN=8
 # The panel's interrupt, which copies each strip of the frame out of PSRAM

@@ -57,9 +57,9 @@ static const char *TAG = "native_net";
 #define RETRY_MAX_MS 30000
 
 typedef struct { char id[48]; char value[160]; } action_t;
-typedef struct { char key[64]; int w, h, inks; } image_ask_t;
+typedef struct { char key[64]; int w, h, inks; int64_t asked_ms; } image_ask_t;
 
-static QueueHandle_t s_to_ui, s_actions, s_images;
+static QueueHandle_t s_to_ui, s_actions;
 static uint32_t s_scene_crc;          /* of the scene the UI has */
 static volatile bool s_beat_done, s_ready, s_posting;
 static atomic_bool s_external_power;
@@ -277,6 +277,179 @@ static bool fetch_scene(void)
     return ok;
 }
 
+/* ---------- the pictures asked for, and which is fetched next ----------
+ *
+ * Pictures come one at a time down one road. Asked for in a queue, served in
+ * the order they came, every camera on a page got the same share of it
+ * whatever pace the page gave it: four cameras and a printer's on a page, at
+ * 30, 15 and 5 frames a second and a still, each had about three frames a
+ * second, the one at 5 as many as the one at 30. Now each picture has one
+ * ask kept (a newer one takes its place), and the next fetched is the one
+ * most overdue for its own pace: a camera at 30 a second that has waited
+ * 100 ms is three frames late, one at 5 that has waited as long is half of
+ * one. When the road can carry less than the page asks, each camera gets a
+ * share in proportion to its pace. A picture with no pace (a still, a cover)
+ * is asked for seldom and goes first. A full table of asks, which a queue
+ * reached when one fetch hung for its whole timeout, cannot happen: a second
+ * ask for a picture replaces the first. */
+#define ASK_SLOTS 12
+#define PACE_KEYS 16
+typedef struct { image_ask_t ask; bool pending; int64_t served_ms; } ask_slot_t;
+static ask_slot_t s_asks[ASK_SLOTS];
+static struct { char key[64]; int32_t every_ms; } s_paces[PACE_KEYS];
+static portMUX_TYPE s_asks_lock = portMUX_INITIALIZER_UNLOCKED;
+
+/* Time from asking to the page, for the UI's ten-second line. */
+static struct { int n; int64_t wait_ms, fetch_ms, road_ms; } s_road;
+static portMUX_TYPE s_road_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static void road_note(const image_ask_t *ask, int64_t began_ms, int64_t fetched_ms)
+{
+    const int64_t now = now_ms();
+    taskENTER_CRITICAL(&s_road_lock);
+    s_road.n++;
+    s_road.wait_ms += ask->asked_ms ? began_ms - ask->asked_ms : 0;
+    s_road.fetch_ms += fetched_ms;
+    s_road.road_ms += ask->asked_ms ? now - ask->asked_ms : now - began_ms;
+    taskEXIT_CRITICAL(&s_road_lock);
+}
+
+bool native_net_road(int *n, int *wait_ms, int *fetch_ms, int *road_ms)
+{
+    taskENTER_CRITICAL(&s_road_lock);
+    const int count = s_road.n;
+    if (count) {
+        *wait_ms = (int)(s_road.wait_ms / count);
+        *fetch_ms = (int)(s_road.fetch_ms / count);
+        *road_ms = (int)(s_road.road_ms / count);
+    }
+    memset(&s_road, 0, sizeof s_road);
+    taskEXIT_CRITICAL(&s_road_lock);
+    *n = count;
+    return count > 0;
+}
+
+static int32_t pace_of(const char *key)   /* under s_asks_lock */
+{
+    for (int i = 0; i < PACE_KEYS && s_paces[i].key[0]; i++)
+        if (strcmp(s_paces[i].key, key) == 0) return s_paces[i].every_ms;
+    return 0;
+}
+
+static bool asks_waiting(void)
+{
+    bool any = false;
+    taskENTER_CRITICAL(&s_asks_lock);
+    for (int i = 0; i < ASK_SLOTS && !any; i++) any = s_asks[i].pending;
+    taskEXIT_CRITICAL(&s_asks_lock);
+    return any;
+}
+
+static bool ask_keep(const image_ask_t *ask)
+{
+    bool kept = false;
+    taskENTER_CRITICAL(&s_asks_lock);
+    ask_slot_t *slot = NULL, *spare = NULL, *idle = NULL;
+    for (int i = 0; i < ASK_SLOTS; i++) {
+        ask_slot_t *a = &s_asks[i];
+        /* One ask a picture, and a key at two sizes is two pictures: a cover
+         * in a tile and on the page it opens, asked for together, were one
+         * ask, and one of the two places never had its own (11 Dec 2026). */
+        if (a->ask.key[0] && a->ask.inks == ask->inks && a->ask.w == ask->w && a->ask.h == ask->h &&
+            strcmp(a->ask.key, ask->key) == 0) { slot = a; break; }
+        if (!a->ask.key[0] && !spare) spare = a;
+        if (a->ask.key[0] && !a->pending && (!idle || a->served_ms < idle->served_ms)) idle = a;
+    }
+    if (!slot && spare) { slot = spare; slot->served_ms = 0; }
+    if (!slot && idle) { slot = idle; slot->served_ms = 0; }   /* the picture asked for longest ago gives way */
+    if (slot) {
+        const int64_t first = slot->pending ? slot->ask.asked_ms : ask->asked_ms;
+        slot->ask = *ask;
+        slot->ask.asked_ms = first;   /* waiting since the first ask that was not yet fetched */
+        slot->pending = true;
+        kept = true;
+    }
+    taskEXIT_CRITICAL(&s_asks_lock);
+    return kept;
+}
+
+/* The ask to fetch now: a still first, then the camera most behind its pace. */
+static bool ask_next(image_ask_t *out)
+{
+    const int64_t now = now_ms();
+    taskENTER_CRITICAL(&s_asks_lock);
+    ask_slot_t *best = NULL;
+    double best_late = -1;
+    for (int i = 0; i < ASK_SLOTS; i++) {
+        ask_slot_t *a = &s_asks[i];
+        if (!a->pending) continue;
+        const int32_t every = pace_of(a->ask.key);
+        const int64_t since = now - (a->served_ms ? a->served_ms : a->ask.asked_ms - 1000);
+        const double late = every > 0 ? (double)since / every : 1e9 + (double)(now - a->ask.asked_ms);
+        if (late > best_late) { best = a; best_late = late; }
+    }
+    if (best) {
+        *out = best->ask;
+        best->pending = false;
+        best->served_ms = now;
+    }
+    taskEXIT_CRITICAL(&s_asks_lock);
+    return best != NULL;
+}
+
+/* Each live picture's pace, from the scene: "live" (frames a second, or true
+ * for five; the renderer asks for 30 at most) on a node bound to a key. */
+static void paces_walk(const cJSON *node, char keys[][64], int32_t *every, int *n)
+{
+    if (cJSON_IsObject(node)) {
+        const cJSON *bind = cJSON_GetObjectItemCaseSensitive(node, "bind");
+        const cJSON *live = cJSON_GetObjectItemCaseSensitive(node, "live");
+        if (cJSON_IsString(bind) && bind->valuestring[0] && (cJSON_IsTrue(live) || (cJSON_IsNumber(live) && live->valuedouble > 0))) {
+            double fps = cJSON_IsNumber(live) ? live->valuedouble : 5;
+            if (fps > 30) fps = 30;
+            const int32_t ms = (int32_t)(1000 / fps);
+            int at = 0;
+            while (at < *n && strcmp(keys[at], bind->valuestring) != 0) at++;
+            if (at == *n && *n < PACE_KEYS) {
+                snprintf(keys[at], 64, "%s", bind->valuestring);
+                every[at] = ms;
+                (*n)++;
+            } else if (at < *n && ms < every[at]) {
+                every[at] = ms;   /* the same camera twice: the quicker */
+            }
+        }
+    }
+    if (cJSON_IsObject(node) || cJSON_IsArray(node)) {
+        const cJSON *child;
+        cJSON_ArrayForEach(child, node) paces_walk(child, keys, every, n);
+    }
+}
+
+void native_net_paces(const char *scene_json)
+{
+    static char keys[PACE_KEYS][64];
+    int32_t every[PACE_KEYS] = {0};
+    int n = 0;
+#if CONFIG_SPIRAM
+    cJSON *scene = scene_json ? cJSON_Parse(scene_json) : NULL;
+#else
+    /* A second copy of the scene in the chip's own memory, beside the one the
+     * renderer is about to make, is more than a board without PSRAM has to
+     * spare for a camera's pace: its pictures are served as they are asked. */
+    cJSON *scene = NULL;
+    (void)scene_json;
+#endif
+    if (scene) paces_walk(scene, keys, every, &n);
+    cJSON_Delete(scene);
+    taskENTER_CRITICAL(&s_asks_lock);
+    memset(s_paces, 0, sizeof s_paces);
+    for (int i = 0; i < n; i++) {
+        snprintf(s_paces[i].key, sizeof s_paces[i].key, "%s", keys[i]);
+        s_paces[i].every_ms = every[i];
+    }
+    taskEXIT_CRITICAL(&s_asks_lock);
+}
+
 static void close_action_client(void)
 {
     if (s_action_client) {
@@ -318,6 +491,20 @@ static void post_action(const action_t *a)
     if (err == ESP_OK) err = esp_http_client_set_header(s_action_client, "Content-Type", "application/json");
     if (err == ESP_OK) err = esp_http_client_set_post_field(s_action_client, body, len);
     if (err == ESP_OK) err = esp_http_client_perform(s_action_client);
+    if (err == ESP_ERR_HTTP_WRITE_DATA && !s_action_connected) {
+        /* The server had closed the kept connection (seen as "connection
+         * reset" on the write) and the request never left: nothing was done,
+         * so it is sent once more on a new connection. A failure after the
+         * request went out is not tried again: the server may have done it. */
+        ESP_LOGI(TAG, "action %s: the kept connection was closed, sending on a new one", a->id);
+        close_action_client();
+        s_action_connected = false;
+        err = prepare_action_client(url, HTTP_METHOD_POST, ACTION_TIMEOUT_MS);
+        if (err == ESP_OK) err = set_device_auth(s_action_client);
+        if (err == ESP_OK) err = esp_http_client_set_header(s_action_client, "Content-Type", "application/json");
+        if (err == ESP_OK) err = esp_http_client_set_post_field(s_action_client, body, len);
+        if (err == ESP_OK) err = esp_http_client_perform(s_action_client);
+    }
     s_last_action_ms = now_ms();
     s_next_action_probe_ms = s_last_action_ms + ACTION_KEEPALIVE_MS;
     /* Action values can contain sensitive data such as door codes. */
@@ -510,6 +697,7 @@ static void fetch_image(const image_ask_t *ask)
         /* The UI decodes this one itself, onto the glass. */
         ESP_LOGD(TAG, "picture %s: %u bytes of JPEG, fetched in %lld ms", ask->key, (unsigned)len, fetched_ms);
         s_last_image_ms = now_ms();
+        road_note(ask, t0, fetched_ms);
         to_ui_n(NATIVE_MSG_JPEG, strdup(ask->key), (char *)body, (int32_t)len);
         s_posting = false;
         return;
@@ -527,7 +715,10 @@ static void fetch_image(const image_ask_t *ask)
     ESP_LOGI(TAG, "picture %s %dx%d: http %d, %s in %lld ms (%u bytes%s, fetched in %lld ms)", ask->key, ask->w,
              ask->h, status, px ? "taken" : "none", now_ms() - t0, (unsigned)len, jpeg ? " of JPEG" : "",
              fetched_ms);
-    if (px) s_last_image_ms = now_ms();
+    if (px) {
+        s_last_image_ms = now_ms();
+        road_note(ask, t0, fetched_ms);
+    }
     to_ui_n(NATIVE_MSG_IMAGE, strdup(ask->key), (char *)px, (ask->w << 16) | ask->h);
     s_posting = false;
 }
@@ -788,7 +979,7 @@ static int stream_pump(void)
     /* How long a read waits for the stream to say something. While a camera
      * is playing the task has a picture to fetch every round, and 150 ms of
      * listening before each one was most of the time between two frames. */
-    const int want_ms = (s_images && uxQueueMessagesWaiting(s_images)) || now_ms() - s_last_image_ms < 1000 ? 10 : 150;
+    const int want_ms = asks_waiting() || now_ms() - s_last_image_ms < 1000 ? 10 : 150;
     if (want_ms != s_stream_waits_ms) {
         esp_http_client_set_timeout_ms(s_stream, want_ms);
         s_stream_waits_ms = want_ms;
@@ -870,7 +1061,7 @@ static void net_task(void *arg)
         while (xQueueReceive(s_actions, &action, 0) == pdTRUE) post_action(&action);
         /* One picture a round, so a tap is not kept waiting behind several. */
         image_ask_t ask;
-        if (xQueueReceive(s_images, &ask, 0) == pdTRUE) fetch_image(&ask);
+        if (ask_next(&ask)) fetch_image(&ask);
         if (s_ready && now_ms() >= s_next_action_probe_ms &&
             uxQueueMessagesWaiting(s_actions) == 0 && action_keepalive_enabled()) {
             probe_action_connection();
@@ -894,21 +1085,19 @@ void native_net_action(const char *id, const char *value_json)
 
 bool native_net_image(const char *key, int w, int h, int inks)
 {
-    /* The first page is built, and asks, before the task is started. */
-    if (!s_images) s_images = xQueueCreate(12, sizeof(image_ask_t));
-    if (!s_images || w <= 0 || h <= 0 || w > 0xFFFF || h > 0xFFFF) return false;
-    image_ask_t ask = {.w = w, .h = h, .inks = inks};
+    if (w <= 0 || h <= 0 || w > 0xFFFF || h > 0xFFFF) return false;
+    image_ask_t ask = {.w = w, .h = h, .inks = inks, .asked_ms = now_ms()};
     snprintf(ask.key, sizeof ask.key, "%s", key);
 #if defined(LIT_CAMERA_TASK) && NATIVE_JPEG
     if (camera_takes(&ask)) return true;
 #endif
-    return xQueueSend(s_images, &ask, 0) == pdTRUE;
+    return ask_keep(&ask);
 }
 
 bool native_net_settled(void)
 {
     return s_beat_done && s_ready && !s_posting && s_actions && uxQueueMessagesWaiting(s_actions) == 0 &&
-           s_images && uxQueueMessagesWaiting(s_images) == 0;
+           !asks_waiting();
 }
 
 void native_net_start(QueueHandle_t to_ui_queue, uint32_t scene_crc)
@@ -916,10 +1105,9 @@ void native_net_start(QueueHandle_t to_ui_queue, uint32_t scene_crc)
     s_to_ui = to_ui_queue;
     s_scene_crc = scene_crc;
     s_actions = xQueueCreate(8, sizeof(action_t));
-    if (!s_images) s_images = xQueueCreate(12, sizeof(image_ask_t));
     s_line = heap_caps_malloc(LINE_MAX_BYTES, TESSERAE_FB_CAPS);
     s_data = heap_caps_malloc(LINE_MAX_BYTES, TESSERAE_FB_CAPS);
-    if (!s_actions || !s_images || !s_line || !s_data) {
+    if (!s_actions || !s_line || !s_data) {
         ESP_LOGE(TAG, "no memory for the connection");
         return;
     }
