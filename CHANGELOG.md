@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- A bar on a control panel can have a thumb (`"thumb"` on a `bar`), lying or standing as a fader: the renderer is at tesserae-native 120a684. A scene without one is drawn as before.
 - Guition JC8012P4A1, a 10.1" 800 x 1280 lit touch glass on an ESP32-P4 (revision 3, 32 MB PSRAM, 16 MB flash) with an ESP32-C6 beside it for Wi-Fi, as the env `guition-jc8012p4a1` (and `guition-jc8012p4a1-selftest`). It draws its own page with the renderer, as the reTerminal D1001 does: the JD9365 panel on two MIPI-DSI lanes at 60 Hz, set up with the 200 commands the board ships with, laid on its side (its first corner is the glass's bottom left, so it turns the other way from the D1001's); GSL3680 touch at 0x40, given its firmware at each start; the backlight a PWM pin; Wi-Fi through ESP-Hosted over SDIO. The env must build for revision 3 (`esp32-p4_r3`, `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n`), and its PSRAM runs at 250 MHz, which only revision 3 takes; at 200 a list flung went at 14.8 pictures a second, at 250 at 16.6. Built by CI; not in a release, the browser flasher or over-the-air updates yet, and the server has no kind for it. Flashed by hand: esptool 5.7 works where PlatformIO's 5.1.2 stub fails on this chip, with the app at 0x20000. Brought up on one sample (V3, P4 v3.2) through its serial log and a webcam; the touch mapping is not yet confirmed by hand.
 
 ### Fixed
