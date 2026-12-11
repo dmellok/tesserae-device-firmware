@@ -48,6 +48,7 @@ static const char *TAG = "st7701";
 static esp_lcd_panel_handle_t s_panel;
 static bool s_port, s_up;
 static SemaphoreHandle_t s_read_out;   /* given each time the panel has read a whole frame out of PSRAM */
+static volatile uint32_t s_refreshes;
 
 /* With bounce buffers the driver says "vsync" when the last of the frame has
  * been copied out for the lines, which is the moment a change may begin. */
@@ -55,9 +56,12 @@ static IRAM_ATTR bool frame_read(esp_lcd_panel_handle_t panel, const esp_lcd_rgb
 {
     (void)panel; (void)e; (void)ctx;
     BaseType_t woke = pdFALSE;
+    s_refreshes++;
     xSemaphoreGiveFromISR(s_read_out, &woke);
     return woke == pdTRUE;
 }
+
+uint32_t lit_glass_refreshes(void) { return s_refreshes; }
 
 void lit_glass_wait_frame(int max_ms)
 {
@@ -314,6 +318,30 @@ void lit_glass_rows(int x, int y, int w, int rows, const uint16_t *px, int strid
         memcpy(frame + (size_t)(y + r) * EPD_WIDTH + x, px, (size_t)w * 2);
 #endif
     }
+}
+
+bool lit_glass_move(int x, int y, int w, int h, int dx, int dy)
+{
+    if (!s_up || x < 0 || y < 0 || w < 1 || h < 1 || x + w > EPD_WIDTH || y + h > EPD_HEIGHT) return false;
+    uint16_t *frame = NULL;
+    void *got = NULL;
+    if (esp_lcd_rgb_panel_get_frame_buffer(s_panel, 1, &got) != ESP_OK || !got) return false;
+    frame = got;
+#if LCD_ROTATE_180
+    /* End for end on the glass: rows run the other way, and so do columns. */
+    const int px0 = EPD_WIDTH - x - w;
+    dx = -dx; dy = -dy;
+    y = EPD_HEIGHT - y - h;
+#else
+    const int px0 = x;
+#endif
+    uint16_t *at = frame + (size_t)y * EPD_WIDTH + px0;
+    const size_t row = (size_t)w * 2;
+    if (dy > 0) for (int r = h - 1; r >= dy; r--) memcpy(at + (size_t)r * EPD_WIDTH, at + (size_t)(r - dy) * EPD_WIDTH, row);
+    else if (dy < 0) for (int r = 0; r < h + dy; r++) memcpy(at + (size_t)r * EPD_WIDTH, at + (size_t)(r - dy) * EPD_WIDTH, row);
+    else if (dx > 0) for (int r = 0; r < h; r++) memmove(at + (size_t)r * EPD_WIDTH + dx, at + (size_t)r * EPD_WIDTH, row - (size_t)dx * 2);
+    else for (int r = 0; r < h; r++) memmove(at + (size_t)r * EPD_WIDTH, at + (size_t)r * EPD_WIDTH - dx, row + (size_t)dx * 2);
+    return true;
 }
 
 static void fill_black(void)
