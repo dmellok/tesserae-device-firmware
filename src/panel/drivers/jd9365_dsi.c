@@ -230,10 +230,12 @@ static bool turn_by_chip_into(uint16_t *out, int x, int y, int w, int rows, cons
     static bool none;
     if (none) return false;
     if (!chip) {
-        /* Bursts of 64 bytes, not the 128 it would take: the panel reads its
-         * frame out of the same PSRAM sixty times a second, and the longer
-         * bursts could leave it short for a line (a frame of the wrong colour). */
-        const ppa_client_config_t config = {.oper_type = PPA_OPERATION_SRM, .data_burst_length = PPA_DATA_BURST_LENGTH_64};
+        /* Bursts of 128 bytes: a turn of 1226 x 659 took 41.5 ms where it
+         * took 46 in bursts of 64. The panel reads its frame out of the same
+         * PSRAM, and longer bursts could leave it short; the DSI bridge's
+         * underrun flag stayed clear through a whole bench run of scrolls,
+         * slides and cameras with them (11 Dec 2026). */
+        const ppa_client_config_t config = {.oper_type = PPA_OPERATION_SRM, .data_burst_length = PPA_DATA_BURST_LENGTH_128};
         if (ppa_register_client(&config, &chip) != ESP_OK) { chip = NULL; none = true; return false; }
     }
     const ppa_srm_oper_config_t job = {
@@ -307,10 +309,8 @@ bool lit_glass_scaled(int x, int y, const uint16_t *px, int w, int from, int row
     return ppa_do_scale_rotate_mirror(chip, &job) == ESP_OK;
 }
 
-static void turn(int x, int y, int w, int rows, const uint16_t *px, int stride)
+static void turn_by_hand(int x, int y, int w, int rows, const uint16_t *px, int stride)
 {
-    if (!s_up || x < 0 || y < 0 || w < 1 || rows < 1 || x + w > EPD_WIDTH || y + rows > EPD_HEIGHT) return;
-    if (w >= TURN_BY_CHIP_SIDE && rows >= TURN_BY_CHIP_SIDE && turn_by_chip(x, y, w, rows, px, stride)) return;
     for (int r0 = 0; r0 < rows; r0 += TURN_ROWS) {
         const int n = rows - r0 < TURN_ROWS ? rows - r0 : TURN_ROWS;
         const uint16_t *from = px + (size_t)r0 * stride;
@@ -320,6 +320,82 @@ static void turn(int x, int y, int w, int rows, const uint16_t *px, int stride)
             for (int r = 0; r < n; r++, p += stride) to[r] = *p;
         }
     }
+}
+
+/* A large block is turned by the accelerator and the core together, each a
+ * share of its columns: the accelerator's in the background while the core
+ * does its own. The two meet between two rows of the panel at a cache line's
+ * edge, so neither's lines hold the other's pixels. */
+#define SPLIT_LEAST_PX 150000
+#define SPLIT_LINE 128
+/* The accelerator's share of the columns. A list of 1226 x 659 turned in 46
+ * ms by the accelerator alone and in about 28 shared 45 to 50 percent. A
+ * third share for the other core made it no quicker: by then the copy and
+ * the panel's own reading are about all the PSRAM carries (11 Dec 2026). */
+static int s_split_pct = 48;
+static ppa_client_handle_t s_chip_bg;
+static SemaphoreHandle_t s_chip_bg_done;
+static bool chip_bg_done(ppa_client_handle_t client, ppa_event_data_t *event, void *user)
+{
+    (void)client; (void)event; (void)user;
+    BaseType_t woke = pdFALSE;
+    xSemaphoreGiveFromISR(s_chip_bg_done, &woke);
+    return woke == pdTRUE;
+}
+
+/* The edge row nearest `edge` at or above it that starts on a cache line. */
+static int line_edge(int edge)
+{
+    for (int i = 0; i < SPLIT_LINE / 32; i++, edge++)
+        if (((uintptr_t)(s_frame + (size_t)edge * PW)) % SPLIT_LINE == 0) return edge;
+    return -1;
+}
+
+static bool turn_split(int x, int y, int w, int rows, const uint16_t *px, int stride)
+{
+    if (s_split_pct <= 0 || s_split_pct >= 100 || (int64_t)w * rows < SPLIT_LEAST_PX) return false;
+    if (!s_chip_bg) {
+        static bool none;
+        if (none) return false;
+        s_chip_bg_done = xSemaphoreCreateBinary();
+        const ppa_client_config_t config = {.oper_type = PPA_OPERATION_SRM, .data_burst_length = PPA_DATA_BURST_LENGTH_128};
+        const ppa_event_callbacks_t cbs = {.on_trans_done = chip_bg_done};
+        if (!s_chip_bg_done || ppa_register_client(&config, &s_chip_bg) != ESP_OK ||
+            ppa_client_register_event_callbacks(s_chip_bg, &cbs) != ESP_OK) { none = true; s_chip_bg = NULL; return false; }
+    }
+    /* The page's columns x .. x + a - 1 to the accelerator: the panel's rows
+     * PH - x - a .. PH - 1 - x. The core has the rest. The edge row starts on
+     * a whole cache line. */
+    const int edge = line_edge(PH - x - w * s_split_pct / 100);
+    if (edge < 0) return false;
+    const int a = PH - x - edge;
+    if (a < TURN_BY_CHIP_SIDE || w - a < 8) return false;
+    xSemaphoreTake(s_chip_bg_done, 0);
+    const ppa_srm_oper_config_t job = {
+        .in = {.buffer = px, .pic_w = (uint32_t)stride, .pic_h = (uint32_t)rows, .block_w = (uint32_t)a,
+               .block_h = (uint32_t)rows, .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
+        .out = {.buffer = s_frame, .buffer_size = (uint32_t)PW * PH * 2, .pic_w = PW, .pic_h = PH,
+                .block_offset_x = (uint32_t)y, .block_offset_y = (uint32_t)edge,
+                .srm_cm = PPA_SRM_COLOR_MODE_RGB565},
+        .rotation_angle = PPA_SRM_ROTATION_ANGLE_90,
+        .scale_x = 1.0f,
+        .scale_y = 1.0f,
+        .mode = PPA_TRANS_MODE_NON_BLOCKING,
+    };
+    if (ppa_do_scale_rotate_mirror(s_chip_bg, &job) != ESP_OK) return false;
+    turn_by_hand(x + a, y, w - a, rows, px + a, stride);
+    shown(PH - x - w, edge - 1);
+    /* Its share is done by now or nearly: the two were tuned to finish together. */
+    if (xSemaphoreTake(s_chip_bg_done, pdMS_TO_TICKS(500)) != pdTRUE) ESP_LOGW(TAG, "the accelerator did not finish a turn");
+    return true;
+}
+
+static void turn(int x, int y, int w, int rows, const uint16_t *px, int stride)
+{
+    if (!s_up || x < 0 || y < 0 || w < 1 || rows < 1 || x + w > EPD_WIDTH || y + rows > EPD_HEIGHT) return;
+    if (w >= TURN_BY_CHIP_SIDE && rows >= TURN_BY_CHIP_SIDE && turn_split(x, y, w, rows, px, stride)) return;
+    if (w >= TURN_BY_CHIP_SIDE && rows >= TURN_BY_CHIP_SIDE && turn_by_chip(x, y, w, rows, px, stride)) return;
+    turn_by_hand(x, y, w, rows, px, stride);
     shown(PH - x - w, PH - 1 - x);
 }
 
@@ -459,7 +535,7 @@ void lit_glass_rows(int x, int y, int w, int rows, const uint16_t *px, int strid
      * high is a column of the panel 1280 rows long, which by hand is a cache
      * flush of 2 MB besides the turn. */
     if (s_up && x >= 0 && y >= 0 && x + w <= EPD_WIDTH && y + rows <= EPD_HEIGHT && w >= TURN_BY_CHIP_SIDE && rows >= 8 &&
-        turn_by_chip(x, y, w, rows, px, stride))
+        (turn_split(x, y, w, rows, px, stride) || turn_by_chip(x, y, w, rows, px, stride)))
         return;
     turn(x, y, w, rows, px, stride);
 }
