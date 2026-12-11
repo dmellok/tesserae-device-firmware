@@ -239,6 +239,14 @@ static int s_changed_n;
 #define MOVES_MAX 4
 static struct { lv_area_t a; int32_t dx, dy; } s_moves[MOVES_MAX];
 static int s_moves_n;
+/* Waits until the changed columns can go onto the glass without the panel
+ * reading them meanwhile. A glass that cannot tell where its reading is waits
+ * for the end of a frame. */
+__attribute__((weak)) void lit_glass_wait_clear(const int *x1, const int *x2, int n, int64_t copy_us)
+{
+    (void)x1; (void)x2; (void)n; (void)copy_us;
+    lit_glass_wait_frame(17);
+}
 __attribute__((weak)) bool lit_glass_move(int x, int y, int w, int h, int dx, int dy)
 {
     (void)x; (void)y; (void)w; (void)h; (void)dx; (void)dy;
@@ -302,7 +310,9 @@ static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *px)
 #ifdef LIT_TEAR_FREE
     if (s_lab.wait && changed_px * TEAR_FREE_SHARE <= (int64_t)stride * lv_display_get_vertical_resolution(display)) {
         const int64_t w0 = esp_timer_get_time();
-        lit_glass_wait_frame(17);
+        int x1[CHANGED_MAX], x2[CHANGED_MAX];
+        for (int i = 0; i < s_changed_n; i++) { x1[i] = s_changed[i].x1; x2[i] = s_changed[i].x2; }
+        lit_glass_wait_clear(x1, x2, s_changed_n, 400 + changed_px / 12);   /* about 12 pixels a microsecond onto the glass, and a little to start */
         s_wait_us += esp_timer_get_time() - w0;
     }
 #endif

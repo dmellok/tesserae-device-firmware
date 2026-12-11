@@ -38,6 +38,10 @@ bool lit_glass_touch(int *x, int *y);
  * reading, and the glass never shows half of it (a board that defines
  * LIT_TEAR_FREE has it). */
 void lit_glass_wait_frame(int max_ms);
+/* Waits until the page's columns x1[i] to x2[i] can be copied, in about
+ * copy_us, with the panel reading none of them meanwhile. A glass that does
+ * not know where its reading is waits for the end of a frame. */
+void lit_glass_wait_clear(const int *x1, const int *x2, int n, int64_t copy_us);
 /* How many frames the panel has read out since it started: two frames written
  * between the same two readings were one picture on the glass. 0 on a board
  * that cannot say. */

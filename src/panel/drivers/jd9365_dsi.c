@@ -58,9 +58,18 @@ static const char *TAG = "jd9365";
 static esp_lcd_panel_handle_t s_panel;
 static SemaphoreHandle_t s_read_out;   /* given each time the panel has read a whole frame out of PSRAM */
 
+/* When the panel last finished reading a frame, and how long a frame takes,
+ * measured: where its reading is at any moment follows from the two. */
+static volatile int64_t s_read_out_us;
+static volatile int32_t s_frame_us = (int32_t)((int64_t)(LCD_PANEL_H + LCD_VSYNC_PULSE + LCD_VSYNC_BACK + LCD_VSYNC_FRONT) *
+                                               (LCD_PANEL_W + LCD_HSYNC_PULSE + LCD_HSYNC_BACK + LCD_HSYNC_FRONT) / LCD_DPI_MHZ);
 static IRAM_ATTR bool frame_read(esp_lcd_panel_handle_t panel, esp_lcd_dpi_panel_event_data_t *e, void *ctx)
 {
     (void)panel; (void)e; (void)ctx;
+    const int64_t now = esp_timer_get_time();
+    const int64_t since = now - s_read_out_us;
+    if (s_read_out_us && since > s_frame_us / 2 && since < s_frame_us * 3 / 2) s_frame_us = (int32_t)((s_frame_us * 15 + since) / 16);
+    s_read_out_us = now;
     BaseType_t woke = pdFALSE;
     xSemaphoreGiveFromISR(s_read_out, &woke);
     return woke == pdTRUE;
@@ -515,6 +524,42 @@ void lit_glass_tidy(void)
     if (to == s_frame || !copy_by_chip(to, s_frame)) return;
     show_frame(to);
     ESP_LOGI(TAG, "slide: the page moved across for the next slide in %lld ms", (esp_timer_get_time() - now) / 1000);
+}
+
+/* A change copied while the panel reads the rows it lies in shows half old
+ * and half new for a frame. Rather than wait for the end of a frame every
+ * time (on average half a frame, 10 ms, a copy), the copy waits only until
+ * the reading is clear of its rows for as long as it takes: a small change
+ * covers a few hundred of the 1280 rows, so mostly it goes at once. The page's
+ * columns x1 to x2 are the panel's rows PH - 1 - x2 to PH - 1 - x1. */
+#define CLEAR_MARGIN_ROWS 32   /* the reading's lead (the DMA reads ahead) and the timing's slack */
+static bool rows_crossed(int64_t at, int64_t copy_us, const int *x1, const int *x2, int n)
+{
+    const int64_t frame = s_frame_us;
+    const int lines = PH + LCD_VSYNC_PULSE + LCD_VSYNC_BACK + LCD_VSYNC_FRONT, blank = lines - PH;
+    /* The row being read: blank lines first, then rows 0 to PH - 1; negative is the blank. */
+    int64_t since = (at - s_read_out_us) % frame;
+    if (since < 0) since += frame;
+    const int r0 = (int)(since * lines / frame) - blank;
+    const int r1 = r0 + (int)((copy_us * lines + frame - 1) / frame);
+    for (int i = 0; i < n; i++) {
+        const int a = PH - 1 - x2[i] - CLEAR_MARGIN_ROWS, b = PH - 1 - x1[i] + CLEAR_MARGIN_ROWS;
+        /* The reading sweeps r0 to r1, which may run on into the next frame. */
+        if (r0 <= b && r1 >= a) return true;
+        if (r1 >= PH && r1 - lines >= a) return true;
+    }
+    return false;
+}
+
+void lit_glass_wait_clear(const int *x1, const int *x2, int n, int64_t copy_us)
+{
+    if (!s_up || !s_read_out_us || s_slide_at >= 0) { lit_glass_wait_frame(17); return; }
+    const int64_t now = esp_timer_get_time();
+    int64_t at = now;
+    while (at - now < s_frame_us && rows_crossed(at, copy_us, x1, x2, n)) at += 250;
+    if (at - now >= s_frame_us) { lit_glass_wait_frame(17); return; }
+    if (at - now > 2500) vTaskDelay(pdMS_TO_TICKS((at - now - 1500) / 1000));
+    while (esp_timer_get_time() < at) { }
 }
 
 void lit_glass_wait_frame(int max_ms)
