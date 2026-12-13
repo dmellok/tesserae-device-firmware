@@ -1182,6 +1182,7 @@ rest_status_t rest_post_status(int rssi, const char *ip,
     out->touch_enabled = -1;
     out->touch_linger_s = -1;
     out->touch_gesture = -1;
+    out->touch_quiet = -1;
 #endif
 #ifdef BOARD_FRONTLIGHT_M5PM1
     out->frontlight_pct = -1;
@@ -1360,6 +1361,11 @@ rest_status_t rest_post_status(int rssi, const char *ip,
         cJSON *te = cJSON_GetObjectItemCaseSensitive(cfg, "touch_enabled");
         if (cJSON_IsBool(te))        out->touch_enabled = cJSON_IsTrue(te) ? 1 : 0;
         else if (cJSON_IsNumber(te)) out->touch_enabled = te->valueint ? 1 : 0;
+        /* Sent only inside a quiet window that asks for touch off; absent
+         * means no. See s_touch_quiet in main.c. */
+        cJSON *tq = cJSON_GetObjectItemCaseSensitive(cfg, "touch_quiet");
+        if (cJSON_IsBool(tq))        out->touch_quiet = cJSON_IsTrue(tq) ? 1 : 0;
+        else if (cJSON_IsNumber(tq)) out->touch_quiet = tq->valueint ? 1 : 0;
         out->touch_linger_s = json_get_int(cfg, "touch_linger_s", -1);
         /* touch_wake rides the same block (server #327): "tap" is the ext1
          * wake with the digitiser scanning, "gesture" parks the GT911 in its

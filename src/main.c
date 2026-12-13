@@ -851,6 +851,17 @@ static bool s_native_sleep;
 #define s_native_sleep false
 #endif
 
+#if defined(NATIVE_UI) && BOARD_HAS_TOUCH
+/* The last heartbeat said quiet hours ask for touch to be off
+ * (config.touch_quiet). The native UI arms its tap wake whatever touch_enabled
+ * says, so without this it woke to a finger all night (#157). Kept in RAM:
+ * every native wake hears the server before it sleeps, and one that does not
+ * keeps its tap wake, which is the safe way to be wrong. */
+static bool s_touch_quiet;
+#else
+#define s_touch_quiet false
+#endif
+
 static void sleep_forever_or_until_timer(void)
 {
     buzzer_idle();   /* never leave the piezo driven across a sleep (#258) */
@@ -933,7 +944,7 @@ static void sleep_forever_or_until_timer(void)
      * mode and arms ext0 itself, and the mask below stays 0 (#327). Off by
      * default -> touch_wake_mask stays 0 and this is just the buttons. */
     uint64_t touch_wake_mask = 0;
-    if (rest_config_get()->touch_enabled || s_native_sleep) {
+    if ((rest_config_get()->touch_enabled || s_native_sleep) && !s_touch_quiet) {
         touch_prepare_sleep(rest_config_get()->touch_gesture);
         touch_wake_mask = touch_sleep_wake_mask();   /* 0 when INT is armed as ext0 */
     } else {
@@ -991,14 +1002,18 @@ static ble_setup_mode_t setup_ble_mode(void)
 static void show_wifi_unavailable_screen(void)
 {
     char body[160];
+    /* The screen is painted once and stays through the whole outage, so it
+     * gives both paces: it said "every 12 minutes" long after the retries had
+     * slowed to every 30 (dmellok/tesserae#270). */
     snprintf(body, sizeof body,
-             "Retrying every %d minutes. "
+             "Retrying every %d minutes, then every %d after %d hours. "
 #if defined(BOARD_HAS_BUTTONS)
              "Press a button or restart the panel to open Wi-Fi setup.",
 #else
              "Restart the panel to open Wi-Fi setup.",
 #endif
-             WIFI_OUTAGE_RETRY_SLEEP_S / 60);
+             WIFI_OUTAGE_RETRY_SLEEP_S / 60, WIFI_OUTAGE_RETRY_SLOW_S / 60,
+             WIFI_OUTAGE_BACKOFF_AFTER * WIFI_OUTAGE_RETRY_SLEEP_S / 3600);
     splash_show_message("Wi-Fi unavailable", body);
     rest_config_set_frame_etag("");
     rest_config_set_relay_etag("");
@@ -2634,6 +2649,11 @@ bool native_beat(native_beat_t *out)
             rest_config_set_touch(en, lin, ges);
             dirty = true;
         }
+    }
+    if ((so->touch_quiet > 0) != s_touch_quiet) {
+        s_touch_quiet = so->touch_quiet > 0;
+        ESP_LOGI(TAG, "native: quiet hours %s", s_touch_quiet ? "ask for touch off: no tap wake this sleep"
+                                                               : "no longer ask for touch off");
     }
 #endif
     out->server_time = so->server_time;
