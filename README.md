@@ -539,6 +539,39 @@ artifact / `.bin` names. Local builds fall back to `0.0.0-dev`. Tagged releases
 version with the leading `v` stripped, so tag `v1.2.0` reports `FW_VERSION`
 `1.2.0` in the heartbeat while the artifact paths keep the `v` prefix.
 
+### Guition JC8012P4A1 original panel (experimental)
+
+The V1 target pairs the original 10.1-inch display (ESPHome model
+`JC8012P4A1`) with a pre-v3 ESP32-P4. Check both before choosing an image.
+V2 uses a different display sequence. The existing `guition-jc8012p4a1`
+target is for the V3 panel and v3 silicon.
+
+```sh
+git submodule update --init --recursive external/tesserae-native
+pio run -e guition-jc8012p4a1-v1-selftest
+python3 tools/check_guition_v1.py .pio/build/guition-jc8012p4a1-v1-selftest
+```
+
+The USB self-test skips networking and saved settings. After the colour
+bars, touch the four corners and the centre of the gradient screen. A
+press within 15 pixels of the cross turns it green. The serial log reports
+coordinates, finger releases and display refresh counts.
+
+The optional `guition-jc8012p4a1-v1-linktest` also starts the SDIO link and
+requests three firmware version replies from the C6. This tests the
+coprocessor connection without joining a Wi-Fi network or updating the C6.
+This V1 profile targets C6 firmware 3.1.0 and uses ESP-Hosted 3.1.0 on
+the P4. The existing P4 targets keep ESP-Hosted 2.12.3. Build one target
+at a time per checkout because ESP-IDF shares its managed components.
+
+The `guition-jc8012p4a1-v1` build needs a matching server hardware profile
+(`guition_jc8012p4a1_v1`, esp32_client, 1280×800 landscape, rgb16, touch).
+Automatic firmware updates are disabled. Before migrating, back up the
+whole flash and inspect the installed partition table. A full native
+installation uses the P4 bootloader at `0x2000`, the table at `0x8000`
+and the first app at `0x20000`. Follow the build's flash arguments for
+that layout. EspControl installations can have entirely different offsets.
+
 ## Flash
 
 ### Web flasher — easiest, no toolchain
