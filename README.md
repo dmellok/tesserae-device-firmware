@@ -522,6 +522,23 @@ the only symptom in the field is that frames silently never appear.
 
 ## Build
 
+Requires [PlatformIO Core](https://platformio.org/install). Build one target:
+
+```sh
+pio run -e seeed-reterminal-e1002              # or any env from the table
+```
+
+The first build fetches the ESP-IDF toolchain (a few minutes); later builds take
+~15–50 s. Output is under `.pio/build/<env>/`: `firmware.bin` (app, flashed at
+`0x10000`) alongside `bootloader.bin` (`0x0`) and `partitions.bin` (`0x8000`).
+Every push is built for all targets in CI (see
+`.github/workflows/firmware.yml`), which stamps an auto-incrementing
+`0.0.<build>` version (starting at `0.0.0`) into `FW_VERSION` and the uploaded
+artifact / `.bin` names. Local builds fall back to `0.0.0-dev`. Tagged releases
+(`.github/workflows/release.yml`) instead stamp the release tag's semantic
+version with the leading `v` stripped, so tag `v1.2.0` reports `FW_VERSION`
+`1.2.0` in the heartbeat while the artifact paths keep the `v` prefix.
+
 ### Guition JC8012P4A1 original panel (experimental)
 
 The V1 target pairs the original 10.1-inch display (ESPHome model
@@ -554,25 +571,6 @@ whole flash and inspect the installed partition table. A full native
 installation uses the P4 bootloader at `0x2000`, the table at `0x8000`
 and the first app at `0x20000`. Follow the build's flash arguments for
 that layout. EspControl installations can have entirely different offsets.
-
-### Other boards
-
-Requires [PlatformIO Core](https://platformio.org/install). Build one target:
-
-```sh
-pio run -e seeed-reterminal-e1002              # or any env from the table
-```
-
-The first build fetches the ESP-IDF toolchain (a few minutes); later builds take
-~15–50 s. Output is under `.pio/build/<env>/`: `firmware.bin` (app, flashed at
-`0x10000`) alongside `bootloader.bin` (`0x0`) and `partitions.bin` (`0x8000`).
-Every push is built for all targets in CI (see
-`.github/workflows/firmware.yml`), which stamps an auto-incrementing
-`0.0.<build>` version (starting at `0.0.0`) into `FW_VERSION` and the uploaded
-artifact / `.bin` names. Local builds fall back to `0.0.0-dev`. Tagged releases
-(`.github/workflows/release.yml`) instead stamp the release tag's semantic
-version with the leading `v` stripped, so tag `v1.2.0` reports `FW_VERSION`
-`1.2.0` in the heartbeat while the artifact paths keep the `v` prefix.
 
 ## Flash
 

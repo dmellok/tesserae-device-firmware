@@ -207,7 +207,9 @@ esp_err_t wifi_manager_init(void)
     /* A chip with no radio of its own (the ESP32-P4): Wi-Fi is another chip,
      * reached through ESP-Hosted, and the link to it comes up first. */
 #if CONFIG_ESP_HOSTED_ENABLED
-    /* The allocator hook belongs to the ESP-Hosted 2.x API. */
+    /* The allocator hook belongs to the ESP-Hosted 2.x API. A build on 3.x
+     * (the original Guition panel) goes without it, so the long-burst stop
+     * that link_buffer answers is not ruled out there. */
     g_hosted_osi_funcs._h_malloc_align = link_buffer;
 #endif
     ESP_ERROR_CHECK(esp_hosted_init());

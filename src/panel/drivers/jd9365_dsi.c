@@ -319,6 +319,8 @@ static esp_err_t jd9365_port_init(void)
     const esp_lcd_dpi_panel_event_callbacks_t told = {.on_refresh_done = frame_read};
     if (s_read_out) esp_lcd_dpi_panel_register_event_callbacks(s_panel, &told, NULL);
 
+    /* The panel's reset: high 5 ms, low 10, high 120. The original Guition
+     * panel: high 5, low 5, then high with its clock started before the wait. */
     panel_reset_line(true);
     vTaskDelay(pdMS_TO_TICKS(5));
     panel_reset_line(false);

@@ -170,7 +170,6 @@ jobs:
           - seeed-reterminal-d1001
           - guition-jc8012p4a1
           - guition-jc8012p4a1-v1
-          - guition-jc8012p4a1-v1-selftest
           - guition-jc8012p4a1-v1-linktest
     steps:
       - uses: actions/checkout@v4

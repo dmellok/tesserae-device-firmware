@@ -74,7 +74,7 @@
 #define LCD_PIN_RESET      27     /* low: in reset */
 #if defined(TESSERAE_BOARD_GUITION_JC8012P4A1_V1)
 #define LCD_DSI_LANE_MBPS  1000
-#define LCD_DPI_MHZ        60
+#define LCD_DPI_MHZ        60     /* 880 x 1312 a frame: 52 frames a second */
 #define LCD_VSYNC_BACK     8
 #define LCD_VSYNC_FRONT    20
 #define JD9365_SETUP_GUITION_V1 1
@@ -82,7 +82,7 @@
 #define TESSERAE_DEVICE_KIND   "guition_jc8012p4a1_v1"
 #else
 #define LCD_DSI_LANE_MBPS  840
-#define LCD_DPI_MHZ        70
+#define LCD_DPI_MHZ        70     /* 880 x 1324 a frame: 60 frames a second */
 #define LCD_VSYNC_BACK     10
 #define LCD_VSYNC_FRONT    30
 #define JD9365_SETUP_GUITION_V3 1
