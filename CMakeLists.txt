@@ -16,5 +16,23 @@ if(TESSERAE_NATIVE)
     endif()
     list(APPEND EXTRA_COMPONENT_DIRS "${TESSERAE_NATIVE_ROOT}/targets/esp")
 endif()
+# Select the C6 protocol before ESP-IDF resolves component versions. These
+# profiles contain dependency constraints only, never a coprocessor image.
+if(IDF_TARGET STREQUAL "esp32p4")
+    if(TESSERAE_GUITION_V1)
+        list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/profiles/hosted_v3")
+    else()
+        list(APPEND EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/profiles/hosted_v2")
+    endif()
+endif()
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(tesserae-device-firmware)
+
+# ESP-Hosted 3.x sets a two-token forced include. PlatformIO sorts compiler
+# flags, separating the header from -include. Pass the equivalent single
+# compiler argument so the header stays attached.
+if(TESSERAE_GUITION_V1 AND TARGET eh_host_config)
+    get_target_property(host_opts eh_host_config INTERFACE_COMPILE_OPTIONS)
+    list(TRANSFORM host_opts REPLACE "^SHELL:-include eh_host_port_master_config[.]h$" "-includeeh_host_port_master_config.h")
+    set_property(TARGET eh_host_config PROPERTY INTERFACE_COMPILE_OPTIONS "${host_opts}")
+endif()

@@ -54,6 +54,11 @@ jobs:
       - name: Touch coordinate tests
         run: cc -I src test/test_touch_coords.c src/touch_coords.c -o /tmp/touch-coords && /tmp/touch-coords
 
+      - name: Guition V1 touch startup
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -I src test/test_guition_v1_touch.c -o /tmp/guition-v1-touch
+          /tmp/guition-v1-touch
+
       - name: Button report contract
         run: |
           cc -std=c11 -Wall -Wextra -Werror -I src \
@@ -164,11 +169,13 @@ jobs:
           - waveshare-esp32s3-touch-lcd-4
           - seeed-reterminal-d1001
           - guition-jc8012p4a1
+          - guition-jc8012p4a1-v1
+          - guition-jc8012p4a1-v1-linktest
     steps:
       - uses: actions/checkout@v4
         with:
           # The renderer and its LVGL, for the envs that build them.
-          submodules: ${{ (matrix.env == 'seeed-reterminal-sticky' || matrix.env == 'seeed-reterminal-e1003' || matrix.env == 'waveshare-esp32s3-touch-lcd-4' || matrix.env == 'seeed-reterminal-d1001' || matrix.env == 'guition-jc8012p4a1') && 'recursive' || 'false' }}
+          submodules: ${{ (matrix.env == 'seeed-reterminal-sticky' || matrix.env == 'seeed-reterminal-e1003' || matrix.env == 'waveshare-esp32s3-touch-lcd-4' || matrix.env == 'seeed-reterminal-d1001' || startsWith(matrix.env, 'guition-jc8012p4a1')) && 'recursive' || 'false' }}
 
       - uses: actions/setup-python@v5
         with:
@@ -212,8 +219,12 @@ jobs:
         # that fails on its own now and then (idf_tools.py rc=1).
         run: sh tools/ci_retry.sh pio run -e ${{ matrix.env }}
 
+      - name: Check original Guition display and P4 revision
+        if: startsWith(matrix.env, 'guition-jc8012p4a1-v1')
+        run: python tools/check_guition_v1.py ".pio/build/${{ matrix.env }}"
+
       # PlatformIO emits three flashable images per build (no combined factory
-      # bin): bootloader at 0x0, partition table at 0x8000, and the app at the
+      # bin): P4 bootloader at 0x2000, partition table at 0x8000, and the app at the
       # offset its partition table gives. That is 0x20000 on the OTA layouts
       # (partitions_*ota.csv, where otadata sits at 0x10000) and 0x10000 on
       # the factory layouts and the Xteink X4. Check the env's
