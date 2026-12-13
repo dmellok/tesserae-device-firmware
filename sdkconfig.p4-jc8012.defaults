@@ -4,18 +4,10 @@
 # D1001's (sdkconfig.p4-d1001.defaults) but for the silicon and the pins of
 # the link to the Wi-Fi chip; the reasons for each line are given there.
 
-# Revision 3 silicon (v3.2 on the first unit): the ESP-IDF default, revision
-# 3.1 and up. A build for the D1001's revision 1 does not start on it.
-CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n
-
-# Its flash is a Boya part; without this ESP-IDF uses its generic driver.
+# Both Guition targets select the chip revision and PSRAM speed separately.
 CONFIG_SPI_FLASH_SUPPORT_BOYA_CHIP=y
 
-# 32 MB of PSRAM in the package. Revision 3 silicon runs it at 250 MHz
-# (ESP-IDF offers that speed only there); the D1001's revision 1 stops at 200.
-# Drawing on these boards is bound by moving pictures through PSRAM.
 CONFIG_SPIRAM=y
-CONFIG_SPIRAM_SPEED_250M=y
 CONFIG_SPIRAM_USE_MALLOC=y
 
 # The renderer builds a page on the main task.

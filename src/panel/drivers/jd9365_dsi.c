@@ -52,6 +52,10 @@
 #include "i2c_bus.h"
 #include "jd9365_dsi.h"
 #include "lit_glass.h"
+#if defined(JD9365_SETUP_GUITION_V1)
+#include "esp_lcd_panel_io_interface.h"
+#include "guition_v1_touch.h"
+#endif
 
 static const char *TAG = "jd9365";
 
@@ -183,7 +187,31 @@ void lit_glass_brightness(int percent)
 
 /* ---------- the panel ---------- */
 
-#if defined(JD9365_SETUP_GUITION_V3)
+#if defined(JD9365_SETUP_GUITION_V1)
+#include "guition_jc8012p4a1_v1.h"
+
+static esp_err_t guition_v1_start(esp_lcd_panel_io_handle_t io)
+{
+    /* The original panel expects a running DPI clock during setup. */
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_init(s_panel), TAG, "start DPI");
+    vTaskDelay(pdMS_TO_TICKS(120));
+    for (size_t i = 0; i < sizeof guition_v1_registers / sizeof guition_v1_registers[0]; i++) {
+        const uint8_t *pair = guition_v1_registers[i];
+        ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, pair[0], pair + 1, 1), TAG, "register %u", (unsigned)i);
+    }
+    /* Match the tail emitted by ESPHome's MIPI driver. Invert off,
+     * sleep out and display on are DCS short writes with no data byte. */
+    const uint8_t rgb565 = 0x55, madctl = 0;
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, 0x3A, &rgb565, 1), TAG, "pixel format");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, 0x36, &madctl, 1), TAG, "scan direction");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, 0x20, NULL, 0), TAG, "inversion off");
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, 0x11, NULL, 0), TAG, "sleep out");
+    vTaskDelay(pdMS_TO_TICKS(20));
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io, 0x29, NULL, 0), TAG, "display on");
+    vTaskDelay(pdMS_TO_TICKS(10));
+    return ESP_OK;
+}
+#elif defined(JD9365_SETUP_GUITION_V3)
 /* The JD9365's set-up as Guition's own firmware sends it to the later panel
  * of the JC8012P4A1, read out of a unit's factory flash (2026-12-11): the
  * page of commands unlocked, two lanes, then the panel's power, gamma and
@@ -291,10 +319,14 @@ static esp_err_t jd9365_port_init(void)
     const esp_lcd_dpi_panel_event_callbacks_t told = {.on_refresh_done = frame_read};
     if (s_read_out) esp_lcd_dpi_panel_register_event_callbacks(s_panel, &told, NULL);
 
-    /* The panel's reset: high 5 ms, low 10, high 120. */
     panel_reset_line(true);
     vTaskDelay(pdMS_TO_TICKS(5));
     panel_reset_line(false);
+#if defined(JD9365_SETUP_GUITION_V1)
+    vTaskDelay(pdMS_TO_TICKS(5));
+    panel_reset_line(true);
+    ESP_RETURN_ON_ERROR(guition_v1_start(io), TAG, "Guition V1");
+#else
     vTaskDelay(pdMS_TO_TICKS(10));
     panel_reset_line(true);
     vTaskDelay(pdMS_TO_TICKS(120));
@@ -303,6 +335,7 @@ static esp_err_t jd9365_port_init(void)
         if (SETUP[i].wait_ms) vTaskDelay(pdMS_TO_TICKS(SETUP[i].wait_ms));
     }
     ESP_RETURN_ON_ERROR(esp_lcd_panel_init(s_panel), TAG, "the picture did not start");
+#endif
     void *frame = NULL;
     ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_get_frame_buffer(s_panel, 1, &frame), TAG, "no frame");
     s_frame = frame;
@@ -777,7 +810,12 @@ static void touch_find(void)
                                            .flags = {.swap_xy = 0, .mirror_x = 1, .mirror_y = 1}, .driver_data = &reset};
 #endif
     const int64_t t0 = esp_timer_get_time();
+#if defined(JD9365_SETUP_GUITION_V1)
+    const esp_err_t err = guition_touch_open(io, &config, &s_touch);
+    if (err != ESP_OK) esp_lcd_panel_io_del(io);
+#else
     const esp_err_t err = esp_lcd_touch_new_i2c_gsl3670(io, &config, &s_touch);
+#endif
     if (err != ESP_OK) { s_touch = NULL; ESP_LOGW(TAG, "no touch layer: %s", esp_err_to_name(err)); return; }
     ESP_LOGI(TAG, "touch: GSL3670, ready in %lld ms", (esp_timer_get_time() - t0) / 1000);
 }

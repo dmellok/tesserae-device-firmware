@@ -3,9 +3,8 @@
  * "ESP32-P4 10.1 inch 800x1280 capacitive touch" development board (some
  * listings say it runs Xiaozhi).
  *
- *   - MCU:   ESP32-P4, revision 3 silicon (v3.2 on the first unit), 32 MB
- *            PSRAM in the package (run at 250 MHz, which only revision 3
- *            takes), 16 MB flash, native USB
+ *   - MCU:   ESP32-P4, 32 MB PSRAM (200 MHz on v1.3, 250 MHz on v3.2),
+ *            16 MB flash, native USB
  *            (USB-Serial/JTAG on the USB-C socket)
  *   - Wi-Fi: an ESP32-C6 beside it, on SDIO, driven with Espressif's
  *            ESP-Hosted. The P4 has no radio of its own
@@ -18,14 +17,15 @@
  * touch layer's resets are the chip's own pins, and the backlight is a PWM
  * pin with nothing to switch on first.
  *
- * Where the facts come from. The chip, flash, PSRAM, panel ID, touch chip and
+ * V3: The chip, flash, PSRAM, panel ID, touch chip and
  * the SDIO pins of the Wi-Fi chip were read from the first unit's own factory
  * firmware as it started (2026-12-11). The panel's set-up commands were read
  * out of that firmware's flash; they are the same, command for command, as
  * the "V3" panel in the espcontrol project's ESPHome definition of this board
- * (github.com/jtenniswood/espcontrol), whose timings are used here. Earlier
- * boards carried another panel, with another set-up (ESPHome's model
- * "JC8012P4A1"); this build is for the later one. The backlight, touch and
+ * (github.com/jtenniswood/espcontrol), whose timings are used here.
+ * V1: original ESPHome model "JC8012P4A1", EspControl v2.18.1 on a v1.3 P4.
+ * Chip revision alone cannot distinguish this panel from V2.
+ * The backlight, touch and
  * panel-reset pins agree between espcontrol and ESPHome's own GSL3670 touch
  * model for this board.
  *
@@ -63,21 +63,31 @@
 #define LCD_PANEL_W        800
 #define LCD_PANEL_H        1280
 #define LCD_DSI_LANES      2
-#define LCD_DSI_LANE_MBPS  840
 #define LCD_DSI_LDO_CHAN   3      /* the chip's own regulator that feeds the DSI PHY */
 #define LCD_DSI_LDO_MV     2500
-#define LCD_DPI_MHZ        70     /* 880 x 1324 a frame: 60 frames a second */
 #define LCD_HSYNC_PULSE    20
 #define LCD_HSYNC_BACK     20
 #define LCD_HSYNC_FRONT    40
 #define LCD_VSYNC_PULSE    4
-#define LCD_VSYNC_BACK     10
-#define LCD_VSYNC_FRONT    30
 #define LCD_PIN_BACKLIGHT  23     /* PWM, more is brighter */
 #define LCD_BACKLIGHT_HZ   20000  /* above hearing: at 1 kHz a backlight can sing */
 #define LCD_PIN_RESET      27     /* low: in reset */
-/* The panel's set-up is the long one its maker sends (jd9365_dsi.c). */
+#if defined(TESSERAE_BOARD_GUITION_JC8012P4A1_V1)
+#define LCD_DSI_LANE_MBPS  1000
+#define LCD_DPI_MHZ        60
+#define LCD_VSYNC_BACK     8
+#define LCD_VSYNC_FRONT    20
+#define JD9365_SETUP_GUITION_V1 1
+#define TESSERAE_DEVICE_MODEL  "Guition_JC8012P4A1_V1"
+#define TESSERAE_DEVICE_KIND   "guition_jc8012p4a1_v1"
+#else
+#define LCD_DSI_LANE_MBPS  840
+#define LCD_DPI_MHZ        70
+#define LCD_VSYNC_BACK     10
+#define LCD_VSYNC_FRONT    30
 #define JD9365_SETUP_GUITION_V3 1
+#define TESSERAE_DEVICE_MODEL  "Guition_JC8012P4A1"
+#endif
 
 /* Held with its camera at the top the glass lies down, 1280 wide, and that is
  * how the page is drawn. The panel's first corner is then the bottom left,
@@ -112,7 +122,6 @@
 #define EPD_COL_WHITE  0x1   /* paper */
 #define EPD_COL_RED    0x2   /* the red of the mark */
 
-#define TESSERAE_DEVICE_MODEL  "Guition_JC8012P4A1"
 #define TESSERAE_RELAY_MODEL   "esp32_client"
 #define TESSERAE_RELAY_GAMUT   "rgb16"
 

@@ -2777,8 +2777,17 @@ static bool awake_touch_take(bool *dirty, const char *where)
 }
 #endif /* BOARD_HAS_TOUCH */
 
+#if defined(TESSERAE_BOARD_GUITION_JC8012P4A1_V1) && defined(EPD_SELFTEST)
+#include "guition_v1_selftest.h"
+#endif
+
 void app_main(void)
 {
+#if defined(TESSERAE_BOARD_GUITION_JC8012P4A1_V1) && defined(EPD_SELFTEST)
+    /* Keep the hardware test independent of the installed NVS contents. */
+    guition_v1_selftest();
+    return;
+#endif
     /* Hold our own power on before anything else: on a latched board (Xteink
      * X4) a unit that does not self-latch stays up only while the button is
      * held, so every line below would be racing the user's thumb. No-op

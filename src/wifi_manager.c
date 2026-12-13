@@ -10,8 +10,10 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
-#if CONFIG_ESP_HOSTED_ENABLED
+#if CONFIG_ESP_HOSTED_ENABLED || CONFIG_ESP_HOSTED_HOST
 #include "esp_hosted.h"
+#endif
+#if CONFIG_ESP_HOSTED_ENABLED
 #include "esp_private/esp_cache_private.h"
 #include "esp_heap_caps.h"
 #include "esp_hosted_os_abstraction.h"
@@ -201,10 +203,13 @@ esp_err_t wifi_manager_init(void)
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
-#if CONFIG_ESP_HOSTED_ENABLED
+#if CONFIG_ESP_HOSTED_ENABLED || CONFIG_ESP_HOSTED_HOST
     /* A chip with no radio of its own (the ESP32-P4): Wi-Fi is another chip,
      * reached through ESP-Hosted, and the link to it comes up first. */
+#if CONFIG_ESP_HOSTED_ENABLED
+    /* The allocator hook belongs to the ESP-Hosted 2.x API. */
     g_hosted_osi_funcs._h_malloc_align = link_buffer;
+#endif
     ESP_ERROR_CHECK(esp_hosted_init());
     err = esp_hosted_connect_to_slave();
     if (err != ESP_OK) ESP_LOGE(TAG, "the Wi-Fi chip did not answer: %s", esp_err_to_name(err));
