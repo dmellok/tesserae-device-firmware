@@ -1,14 +1,20 @@
 /*
- * ST7701 colour LCD on parallel RGB lines: the panel of a lit glass
- * (lit_glass.h), as on the Waveshare ESP32-S3-Touch-LCD-4.
+ * A colour LCD on parallel RGB lines: the panel of a lit glass
+ * (lit_glass.h). It began as the ST7701 of the Waveshare
+ * ESP32-S3-Touch-LCD-4 and keeps that name; the Guition ESP32-S3-4848S040
+ * has the same controller, and the Elecrow CrowPanel Advance 7.0 a panel
+ * that needs no set-up at all.
  *
- * Three things live here because on this board they cannot be told apart:
+ * Three things live here because on these boards they cannot be told apart:
  *
- *   - the helper chip on the I2C bus that holds the panel's and the touch
- *     layer's reset lines and the backlight (a CH32V003 or a TCA9554,
- *     whichever answers);
+ *   - the reset lines and the backlight. On the Waveshare a helper chip on
+ *     the I2C bus holds them (a CH32V003 or a TCA9554, whichever answers).
+ *     The Guition has no reset line to the chip and a backlight on a pin
+ *     (LCD_PIN_BL). The CrowPanel has a helper of its own, which differs
+ *     by the board's version (HELPER_STC_ADDR);
  *   - the controller's set-up, sent once over a three-wire serial bus by
- *     toggling the pins (a few hundred bytes a boot is not worth a port);
+ *     toggling the pins (a few hundred bytes a boot is not worth a port),
+ *     where the panel wants one (not with LCD_SETUP_NONE);
  *   - the picture itself, which the chip's LCD port clocks out of a frame in
  *     PSRAM for as long as the board has power.
  *
@@ -27,6 +33,9 @@
 #include <string.h>
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#if defined(LCD_PIN_BL)
+#include "driver/ledc.h"
+#endif
 #include "esp_attr.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
@@ -70,14 +79,187 @@ void lit_glass_wait_frame(int max_ms)
     xSemaphoreTake(s_read_out, pdMS_TO_TICKS(max_ms));
 }
 
+static i2c_master_bus_handle_t s_bus;
+static int s_light = -1;   /* what the backlight was last told, 0 to 100 */
+
+/* A touch is turned with the picture unless the board says otherwise. */
+#if !defined(TOUCH_ROTATE_180)
+#  define TOUCH_ROTATE_180 LCD_ROTATE_180
+#endif
+
+#if defined(LCD_PIN_BL)
+
+/* ---------- a backlight on a pin, and no reset line ---------- */
+
+#define BL_DUTY_MAX 1023
+
+static void bl_duty(int percent)
+{
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, (uint32_t)(BL_DUTY_MAX * percent / 100));
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+}
+
+/* The light's pin taken, dark. There is nothing to reset: the panel and the
+ * touch layer come out of reset with the board's power. */
+static void helper_reset(void)
+{
+    static bool pwm;
+    if (!pwm) {
+        const ledc_timer_config_t timer = {.speed_mode = LEDC_LOW_SPEED_MODE, .duty_resolution = LEDC_TIMER_10_BIT,
+                                           .timer_num = LEDC_TIMER_0, .freq_hz = LCD_BL_HZ, .clk_cfg = LEDC_AUTO_CLK};
+        const ledc_channel_config_t channel = {.gpio_num = LCD_PIN_BL, .speed_mode = LEDC_LOW_SPEED_MODE,
+                                               .channel = LEDC_CHANNEL_0, .timer_sel = LEDC_TIMER_0, .duty = 0};
+        if (ledc_timer_config(&timer) != ESP_OK || ledc_channel_config(&channel) != ESP_OK) {
+            ESP_LOGW(TAG, "the backlight's PWM did not start: the glass stays dark");
+            return;
+        }
+        pwm = true;
+    }
+    bl_duty(0);
+    s_light = 0;
+}
+
+void lit_glass_brightness(int percent)
+{
+    if (!s_port) return;
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    if (percent == s_light) return;
+    s_light = percent;
+    bl_duty(percent);
+}
+
+#elif defined(HELPER_STC_ADDR)
+
+/* ---------- the CrowPanel Advance's helper ---------- */
+
+/* From V1.2 a small microcontroller (STC8H1K28) that takes one byte at a
+ * time: a level for the light, or a command. V1.0 has a PCA9557 instead,
+ * which can only switch the light. Whichever answers. */
+typedef enum { HELPER_NONE, HELPER_STC, HELPER_PCA } helper_t;
+static helper_t s_helper;
+static i2c_master_dev_handle_t s_helper_dev;
+static uint8_t s_pca_out;
+static int s_stc_said = -1;   /* the last byte for the light, so a fade does not say it twice */
+
+#define PCA_REG_OUTPUT 0x01
+#define PCA_REG_CONFIG 0x03
+
+static bool helper_send(const uint8_t *out, size_t n)
+{
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (i2c_master_transmit(s_helper_dev, out, n, 100) == ESP_OK) return true;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    ESP_LOGW(TAG, "the helper did not take 0x%02x", out[0]);
+    return false;
+}
+static bool stc_say(uint8_t byte) { return helper_send(&byte, 1); }
+static bool pca_write(uint8_t reg, uint8_t value)
+{
+    const uint8_t out[2] = {reg, value};
+    return helper_send(out, sizeof out);
+}
+
+static bool helper_open(uint8_t addr)
+{
+    const i2c_device_config_t cfg = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = addr,
+                                     .scl_speed_hz = BOARD_I2C_HZ};
+    return i2c_master_probe(s_bus, addr, 50) == ESP_OK && i2c_master_bus_add_device(s_bus, &cfg, &s_helper_dev) == ESP_OK;
+}
+
+/* Find the helper and take the touch layer through a reset with the light
+ * out. The touch interrupt line is held low meanwhile, which is how a GT911
+ * is told to answer at 0x5D. The panel has no reset of its own. */
+static void helper_reset(void)
+{
+    gpio_config_t line = {.pin_bit_mask = 1ULL << TOUCH_PIN_INT, .mode = GPIO_MODE_OUTPUT};
+    gpio_config(&line);
+    gpio_set_level(TOUCH_PIN_INT, 0);
+
+    /* The microcontroller starts with the board and may not answer at once. */
+    for (int attempt = 0; attempt < 10 && s_helper == HELPER_NONE; attempt++) {
+        if (helper_open(HELPER_STC_ADDR)) s_helper = HELPER_STC;
+        else if (helper_open(HELPER_PCA_ADDR)) s_helper = HELPER_PCA;
+        else vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    if (s_helper == HELPER_STC) {
+#if defined(HELPER_STC_STEPS)
+        ESP_LOGI(TAG, "helper: STC8H1K28, spoken to as board version 1.2");
+#else
+        ESP_LOGI(TAG, "helper: STC8H1K28, spoken to as board version 1.3 or later");
+#endif
+        stc_say(HELPER_STC_OFF);
+        s_stc_said = HELPER_STC_OFF;
+        /* As Elecrow's Arduino examples do it: ask for the touch layer, hold
+         * its interrupt line low, let go, and again until it answers. Theirs
+         * goes on for ever; this gives up and leaves a glass without touch. */
+        for (int attempt = 0; attempt < 10; attempt++) {
+            stc_say(HELPER_STC_TOUCH_ON);
+            gpio_set_direction(TOUCH_PIN_INT, GPIO_MODE_OUTPUT);
+            gpio_set_level(TOUCH_PIN_INT, 0);
+            vTaskDelay(pdMS_TO_TICKS(120));
+            gpio_set_direction(TOUCH_PIN_INT, GPIO_MODE_INPUT);
+            vTaskDelay(pdMS_TO_TICKS(100));
+            if (i2c_master_probe(s_bus, 0x5d, 50) == ESP_OK) break;
+        }
+    } else if (s_helper == HELPER_PCA) {
+        ESP_LOGI(TAG, "helper: PCA9557 (board version 1.0)");
+        s_pca_out = 0;   /* light out, touch in reset, the amplifier's lines low */
+        pca_write(PCA_REG_OUTPUT, s_pca_out);
+        pca_write(PCA_REG_CONFIG,
+                  (uint8_t)~(HELPER_PCA_BL_EN | HELPER_PCA_TP_RST | HELPER_PCA_AMP_MUTE | HELPER_PCA_AMP_SHUT));
+        vTaskDelay(pdMS_TO_TICKS(20));
+        s_pca_out = HELPER_PCA_TP_RST;
+        pca_write(PCA_REG_OUTPUT, s_pca_out);
+        vTaskDelay(pdMS_TO_TICKS(100));
+    } else {
+        ESP_LOGW(TAG, "no helper at 0x%02x or 0x%02x: no touch reset, no say over the backlight",
+                 HELPER_STC_ADDR, HELPER_PCA_ADDR);
+    }
+    s_light = 0;
+    gpio_set_direction(TOUCH_PIN_INT, GPIO_MODE_INPUT);
+}
+
+void lit_glass_brightness(int percent)
+{
+    if (!s_port) return;
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    if (percent == s_light) return;
+    const bool was_dark = s_light <= 0;
+    s_light = percent;
+    if (s_helper == HELPER_STC) {
+#if defined(HELPER_STC_STEPS)
+        /* Six steps. Elecrow's readme: full is said first when the light
+         * comes on, and then the step wanted. */
+        const int say = percent == 0 ? HELPER_STC_OFF : percent > 80 ? HELPER_STC_FULL : 0x06 + (percent - 1) / 20;
+        if (say == s_stc_said) return;
+        if (was_dark && say != HELPER_STC_FULL) stc_say(HELPER_STC_FULL);
+#else
+        /* A number that runs backwards: 0 is full, 244 the least, 245 off. */
+        (void)was_dark;
+        const int say = percent == 0 ? HELPER_STC_OFF : HELPER_STC_LEAST - (percent * HELPER_STC_LEAST + 50) / 100;
+        if (say == s_stc_said) return;
+#endif
+        s_stc_said = say;
+        stc_say((uint8_t)say);
+    } else if (s_helper == HELPER_PCA) {
+        (void)was_dark;
+        /* On or off is all this version's helper can say. */
+        s_pca_out = percent > 0 ? (s_pca_out | HELPER_PCA_BL_EN) : (s_pca_out & (uint8_t)~HELPER_PCA_BL_EN);
+        pca_write(PCA_REG_OUTPUT, s_pca_out);
+    }
+}
+
+#else
+
 /* ---------- the helper chip ---------- */
 
 typedef enum { HELPER_NONE, HELPER_CH32, HELPER_TCA } helper_t;
 static helper_t s_helper;
-static i2c_master_bus_handle_t s_bus;
 static i2c_master_dev_handle_t s_helper_dev;
 static uint8_t s_tca_out;
-static int s_light = -1;   /* what the backlight was last told, 0 to 100 */
 
 #define CH32_REG_DIRECTION 0x02
 #define CH32_REG_OUTPUT    0x03
@@ -157,7 +339,16 @@ void lit_glass_brightness(int percent)
     }
 }
 
+#endif /* LCD_PIN_BL */
+
 /* ---------- the controller's set-up ---------- */
+
+#if defined(LCD_SETUP_NONE)
+
+/* A panel that takes its picture as it comes. */
+static void controller_setup(void) {}
+
+#else
 
 /* One nine-bit word: a zero for a command or a one for its data, then the
  * byte, high bit first, taken on the clock's rise. */
@@ -174,9 +365,59 @@ static void word(bool data, uint8_t byte)
     gpio_set_level(LCD_PIN_SPI_SCL, 0);
 }
 
-/* The start-up commands for this board's panel, as Waveshare's support
- * component sends them (waveshare/esp32_s3_touch_lcd_4 3.0.0, Apache-2.0).
- * Each: the command, how many bytes follow, milliseconds to wait after. */
+/* The start-up commands for the board's panel. Each: the command, how many
+ * bytes follow, milliseconds to wait after. */
+#if defined(LCD_SETUP_GUITION_4848S040)
+/* The Guition ESP32-S3-4848S040, from ESPHome's tables (st7701s.py and
+ * guition.py under esphome/components/mipi_rgb/models): its shared ST7701S
+ * commands, then 0xCD 0x00, which sets the controller for sixteen lines.
+ * What follows the tables (the page closed, the pixel format, no inversion,
+ * out of sleep, display on) is written here the way ESPHome's device page
+ * sets this board. Not seen on a unit. */
+static const uint8_t SETUP[] = {
+    0xFF, 5, 0, 0x77, 0x01, 0x00, 0x00, 0x10,
+    0xC0, 2, 0, 0x3B, 0x00,
+    0xC1, 2, 0, 0x0D, 0x02,
+    0xC2, 2, 0, 0x31, 0x05,
+    0xB0, 16, 0, 0x00, 0x11, 0x18, 0x0E, 0x11, 0x06, 0x07, 0x08, 0x07, 0x22, 0x04, 0x12, 0x0F, 0xAA, 0x31, 0x18,
+    0xB1, 16, 0, 0x00, 0x11, 0x19, 0x0E, 0x12, 0x07, 0x08, 0x08, 0x08, 0x22, 0x04, 0x11, 0x11, 0xA9, 0x32, 0x18,
+    0xFF, 5, 0, 0x77, 0x01, 0x00, 0x00, 0x11,
+    0xB0, 1, 0, 0x60,
+    0xB1, 1, 0, 0x32,
+    0xB2, 1, 0, 0x07,
+    0xB3, 1, 0, 0x80,
+    0xB5, 1, 0, 0x49,
+    0xB7, 1, 0, 0x85,
+    0xB8, 1, 0, 0x21,
+    0xC1, 1, 0, 0x78,
+    0xC2, 1, 20, 0x78,
+    0xE0, 3, 0, 0x00, 0x1B, 0x02,
+    0xE1, 11, 0, 0x08, 0xA0, 0x00, 0x00, 0x07, 0xA0, 0x00, 0x00, 0x00, 0x44, 0x44,
+    0xE2, 12, 0, 0x11, 0x11, 0x44, 0x44, 0xED, 0xA0, 0x00, 0x00, 0xEC, 0xA0, 0x00, 0x00,
+    0xE3, 4, 0, 0x00, 0x00, 0x11, 0x11,
+    0xE4, 2, 0, 0x44, 0x44,
+    0xE5, 16, 0, 0x0A, 0xE9, 0xD8, 0xA0, 0x0C, 0xEB, 0xD8, 0xA0, 0x0E, 0xED, 0xD8, 0xA0, 0x10, 0xEF, 0xD8, 0xA0,
+    0xE6, 4, 0, 0x00, 0x00, 0x11, 0x11,
+    0xE7, 2, 0, 0x44, 0x44,
+    0xE8, 16, 0, 0x09, 0xE8, 0xD8, 0xA0, 0x0B, 0xEA, 0xD8, 0xA0, 0x0D, 0xEC, 0xD8, 0xA0, 0x0F, 0xEE, 0xD8, 0xA0,
+    0xEB, 7, 0, 0x02, 0x00, 0xE4, 0xE4, 0x88, 0x00, 0x40,
+    0xEC, 2, 0, 0x3C, 0x00,
+    0xED, 16, 0, 0xAB, 0x89, 0x76, 0x54, 0x02, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x20, 0x45, 0x67, 0x98, 0xBA,
+    0xFF, 5, 0, 0x77, 0x01, 0x00, 0x00, 0x13,
+    0xE5, 1, 0, 0xE4,
+    0xFF, 5, 0, 0x77, 0x01, 0x00, 0x00, 0x10,
+    0xCD, 1, 0, 0x08,
+    0xCD, 1, 0, 0x00,
+    0xFF, 5, 0, 0x77, 0x01, 0x00, 0x00, 0x00,
+    0x36, 1, 0, 0x00,
+    0x3A, 1, 0, 0x60,
+    0x20, 0, 0,
+    0x11, 0, 120,
+    0x29, 0, 20,
+};
+#else
+/* The Waveshare ESP32-S3-Touch-LCD-4, as Waveshare's support component
+ * sends them (waveshare/esp32_s3_touch_lcd_4 3.0.0, Apache-2.0). */
 static const uint8_t SETUP[] = {
     0x11, 0, 120,
     0xFF, 5, 0, 0x77, 0x01, 0x00, 0x00, 0x10,
@@ -214,6 +455,7 @@ static const uint8_t SETUP[] = {
     0x21, 0, 120,
     0x29, 0, 20,
 };
+#endif
 
 static void controller_setup(void)
 {
@@ -235,6 +477,8 @@ static void controller_setup(void)
     }
 }
 
+#endif /* LCD_SETUP_NONE */
+
 /* ---------- the picture ---------- */
 
 static esp_err_t st7701_port_init(void)
@@ -254,6 +498,9 @@ static esp_err_t st7701_port_init(void)
             .vsync_pulse_width = LCD_VSYNC_PULSE,
             .vsync_back_porch = LCD_VSYNC_BACK,
             .vsync_front_porch = LCD_VSYNC_FRONT,
+#if defined(LCD_PCLK_ACTIVE_NEG) && LCD_PCLK_ACTIVE_NEG
+            .flags = {.pclk_active_neg = 1},
+#endif
         },
         .data_width = 16,
         .bits_per_pixel = 16,
@@ -354,7 +601,7 @@ static void fill_black(void)
     free(band);
 }
 
-/* The helper found, the controller out of reset and set up, the lines
+/* The helper found (or the light's pin taken), the controller set up, the lines
  * running a black frame, the backlight still dark. */
 static void st7701_init(void)
 {
@@ -421,7 +668,7 @@ bool lit_glass_touch(int *x, int *y)
             int px = p[0] | (p[1] << 8), py = p[2] | (p[3] << 8);
             last_x = px < 0 ? 0 : px >= EPD_WIDTH ? EPD_WIDTH - 1 : px;
             last_y = py < 0 ? 0 : py >= EPD_HEIGHT ? EPD_HEIGHT - 1 : py;
-#if LCD_ROTATE_180
+#if TOUCH_ROTATE_180
             last_x = EPD_WIDTH - 1 - last_x;
             last_y = EPD_HEIGHT - 1 - last_y;
 #endif
@@ -511,7 +758,11 @@ static void st7701_sleep(void) {}
 
 const epd_driver_t st7701_rgb_driver = {
     .info = {
+#if defined(LCD_PANEL_NAME)
+        .name      = LCD_PANEL_NAME,
+#else
         .name      = "LCD ST7701 (480x480, colour; frames in a 16-colour palette)",
+#endif
         .width     = EPD_WIDTH,
         .height    = EPD_HEIGHT,
         .bpp       = 4,

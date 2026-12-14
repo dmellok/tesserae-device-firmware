@@ -67,6 +67,11 @@ jobs:
           # A lit colour LCD that draws its own screen (the native UI), not
           # e-paper. Seen on one revision 4 unit; experimental.
           - { env: waveshare-esp32s3-touch-lcd-4, kind: waveshare_esp32s3_touch_lcd_4, chip: esp32s3 }
+          # Two more lit glasses on the same driver, built blind from published
+          # pins: neither has run on a unit. Listed as experimental on the site
+          # until one confirms it.
+          - { env: guition-esp32s3-4848s040,  kind: guition_esp32s3_4848s040, chip: esp32s3 }
+          - { env: elecrow-crowpanel-advance-70, kind: elecrow_crowpanel_advance_70, chip: esp32s3 }
           # The same kind of lit glass on an ESP32-P4, 8" 1280x800, with an
           # ESP32-C6 for Wi-Fi (ESP-Hosted). Seen on one sample; experimental.
           # The P4's bootloader sits at 0x2000 (see Merge + hash).
@@ -113,9 +118,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           # The renderer and its LVGL, for the envs that build them: the
-          # Sticky's and the E1003's firmware carry the native UI, and the two
-          # lit glasses draw nothing else.
-          submodules: ${{ (matrix.env == 'seeed-reterminal-sticky' || matrix.env == 'seeed-reterminal-e1003' || matrix.env == 'waveshare-esp32s3-touch-lcd-4' || matrix.env == 'seeed-reterminal-d1001') && 'recursive' || 'false' }}
+          # Sticky's and the E1003's firmware carry the native UI, and the lit
+          # glasses draw nothing else.
+          submodules: ${{ (matrix.env == 'seeed-reterminal-sticky' || matrix.env == 'seeed-reterminal-e1003' || matrix.env == 'waveshare-esp32s3-touch-lcd-4' || matrix.env == 'guition-esp32s3-4848s040' || matrix.env == 'elecrow-crowpanel-advance-70' || matrix.env == 'seeed-reterminal-d1001') && 'recursive' || 'false' }}
 
       - uses: actions/setup-python@v5
         with:
