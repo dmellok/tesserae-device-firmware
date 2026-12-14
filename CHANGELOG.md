@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- Guition ESP32-S3-4848S040: the picture is the right way up. The board was written without a unit and turned the picture half a turn, as ESPHome's model does; a first unit showed it upside down, with touches landing where the right-way-up picture would have them. The picture is no longer turned and touch is left as it was. Reported from one unit; built, not seen again after the change.
+
 ## [1.73.0] - 2026-12-14
 
 ### Added
