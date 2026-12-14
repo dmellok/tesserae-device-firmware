@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- Large photos could be missing from a Native Screen on the reTerminal E1003 or Sticky when there was too little memory for a second copy. The E1003 also leaves about 1.25 MiB more for pictures unless the scene requests a black-and-white A2 preview. If that preview does not fit, the screen uses quick greys.
+
 ## [1.73.1] - 2026-12-14
 
 ### Fixed

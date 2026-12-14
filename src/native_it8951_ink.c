@@ -43,10 +43,10 @@ native_it8951_update_t native_it8951_pack(const native_it8951_frame_t *frame,
         for (int y = redraw.y1; y <= redraw.y2; y++) {
             const uint8_t *row = frame->luma + (size_t)y * frame->width;
             uint8_t *gray = frame->gray + (size_t)y * stride + redraw.x1 / 2;
-            uint8_t *mono = frame->mono + (size_t)y * stride + redraw.x1 / 2;
+            uint8_t *mono = frame->mono ? frame->mono + (size_t)y * stride + redraw.x1 / 2 : NULL;
             const uint8_t *th = BAYER[y & 3];
             const uint8_t *l0 = level[th[0]], *l1 = level[th[1]], *l2 = level[th[2]], *l3 = level[th[3]];
-            for (int x = redraw.x1; x <= redraw.x2; x += 2, gray++, mono++) {
+            for (int x = redraw.x1; x <= redraw.x2; x += 2, gray++) {
                 const uint8_t now = (x & 2) ? (uint8_t)(l2[row[x]] << 4 | l3[row[x + 1]])
                                             : (uint8_t)(l0[row[x]] << 4 | l1[row[x + 1]]);
                 const uint8_t was = *gray;
@@ -57,7 +57,7 @@ native_it8951_update_t native_it8951_pack(const native_it8951_frame_t *frame,
                     include_changed_span(&result.changed, left, right, y);
                 }
                 *gray = now;
-                *mono = (uint8_t)((row[x] >= 128 ? 0xf0 : 0) | (row[x + 1] >= 128 ? 0x0f : 0));
+                if (mono) *mono++ = (uint8_t)((row[x] >= 128 ? 0xf0 : 0) | (row[x + 1] >= 128 ? 0x0f : 0));
                 result.has_gray |= pair_has_gray(now) || pair_has_gray(was);
             }
         }
@@ -74,8 +74,10 @@ native_it8951_update_t native_it8951_pack(const native_it8951_frame_t *frame,
             const uint8_t was = (uint8_t)((frame->gray[offset] >> shift) & 15);
             const uint8_t now = level[BAYER[y & 3][x & 3]][row[x]];
             frame->gray[offset] = (uint8_t)((frame->gray[offset] & ~(15 << shift)) | (now << shift));
-            frame->mono[offset] = (uint8_t)((frame->mono[offset] & ~(15 << shift)) |
-                                           ((row[x] >= 128 ? 15 : 0) << shift));
+            if (frame->mono) {
+                frame->mono[offset] = (uint8_t)((frame->mono[offset] & ~(15 << shift)) |
+                                               ((row[x] >= 128 ? 15 : 0) << shift));
+            }
             if (was != now) include_changed_span(&result.changed, fx, fx, fy);
             result.has_gray |= (now != 0 && now != 15) || (was != 0 && was != 15);
         }
