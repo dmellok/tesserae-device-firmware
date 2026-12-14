@@ -50,10 +50,16 @@
  * 74HCT4094 shift register on three GPIOs (data, clock, strobe). Every change
  * to one of them is an 8-bit push. CKV stays a GPIO and the data bus, CL and
  * STH stay on the i80 peripheral, STH as its D/C line (EPD_PAR_STH_ON_DC).
- * The register's bit order, the power sequence and the frame start/end are
- * LilyGo's own (LilyGo-EPD47, branch esp32s3, src/ed047tc1.c) as refined in
- * Tactility's port of this board (TactilityProject/Tactility#668), both from
- * epdiy (LGPL-3.0-or-later). Sequences are ported, not code copied.
+ * The register push, the power on/off sequence and the frame start/end
+ * (cfg_push, power(), row_start() and pass_end() under EPD_PAR_CTRL_HCT4094)
+ * closely follow Tactility's driver for this board, push_register(),
+ * t5s3_epd_power_on()/t5s3_epd_power_off() and start_frame()/end_frame() in
+ * Drivers/lilygo-t5s3-epd-module/source/t5s3_epd.cpp
+ * (TactilityProject/Tactility#668, LGPL-3.0-or-later), and LilyGo's own
+ * LilyGo-EPD47 (branch esp32s3, src/ed047tc1.c: epd_poweron(),
+ * epd_poweroff(), epd_start_frame(), epd_end_frame(); GPL-3.0). Both descend
+ * from epdiy (LGPL-3.0-or-later). This file is AGPL-3.0-or-later, which both
+ * licences allow it to be combined with.
  */
 #include "app_config.h"          /* board.h -> PANEL_DRIVER_* selection */
 
@@ -954,7 +960,10 @@ static esp_err_t par_port_init(void)
 
 #ifdef EPD_PAR_STH_ON_DC
     /* STH on the D/C line, as LilyGo and Tactility drive this board: low when
-     * idle, high through a 10-clock command phase, low again for the row. */
+     * idle, high through the command phase, low again for the row. The phase
+     * is two bus cycles, not ten: lcd_cmd_bits = 10 on an 8-bit bus rounds up
+     * to two bytes, so the "command" (0, see write_row) goes out as two
+     * clocks of CL with STH high. */
     const esp_lcd_panel_io_i80_config_t io_cfg = {
         .cs_gpio_num = -1,
         .pclk_hz = EPD_PAR_PCLK_HZ,

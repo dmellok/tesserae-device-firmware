@@ -26,8 +26,11 @@
  * wiring as this driver's convention (bus bit i -> Di, leftmost pixel on
  * D7:D6) with the pins listed D0..D7, so no row packing changes.
  *
- * UNVERIFIED ON HARDWARE. Flash lilygo-t5s3-epd47-selftest first: the
- * scrambled lettered sheet, then 45 s later the ordered one, black to white.
+ * Verified by the contributor on one unit (V2.4, 2026-12-08): the selftest
+ * sheet, a production fetch and paint, the battery read and a wake from the
+ * SENSOR_VN key; see notes/lilygo-t5s3-epd47-bringup-2026-12.md. On a new unit
+ * flash lilygo-t5s3-epd47-selftest first: the scrambled lettered sheet, then
+ * 45 s later the ordered one, black to white.
  */
 #pragma once
 

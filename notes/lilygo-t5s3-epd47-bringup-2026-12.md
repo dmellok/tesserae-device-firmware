@@ -57,8 +57,17 @@ LE and SPV become register pushes, the supply sequence is LilyGo's
 `epd_poweron/epd_poweroff`, the frame start and end are Tactility's (MODE and
 OE are raised and dropped per pass), and the last row is latched and driven
 at the end of each pass, as both references do. CKV stays a GPIO.
-`EPD_PAR_STH_ON_DC` puts STH on the i80 D/C line with a 10-clock command
-phase, as both references do. Bus clock 10 MHz (LilyGo's) to start.
+
+The register push, power on/off and frame start/end closely follow
+Tactility's `push_register`, `t5s3_epd_power_on/off` and
+`start_frame`/`end_frame` (`Drivers/lilygo-t5s3-epd-module/source/t5s3_epd.cpp`,
+LGPL-3.0-or-later) and LilyGo-EPD47's `src/ed047tc1.c` (GPL-3.0), both
+descended from epdiy (LGPL-3.0-or-later). This firmware is
+AGPL-3.0-or-later, which both licences allow; the driver's header comment
+credits them.
+`EPD_PAR_STH_ON_DC` puts STH on the i80 D/C line with a command phase, as
+both references do. `lcd_cmd_bits = 10` on an 8-bit bus rounds up to two
+bytes, so the phase is two bus cycles (two CL clocks with STH high), not ten. Bus clock 10 MHz (LilyGo's) to start.
 
 ## Result
 
@@ -92,3 +101,8 @@ If the greys are uneven, raise the row hold first (`EPD_PAR_PASS_SETTLE_US`,
    (`wakeup_cause=3`), logs `woke on 'right' button`, the server answers the
    event with 200 and the board fetches and paints the new frame. STR_IO0 is
    BOOT on GPIO0, the 74HCT4094 strobe, so it is not mapped.
+
+   With SENSOR_VN mapped as `right`, the board has no `refresh` key, so the
+   hold for BLE maintenance or a factory reset (`BOARD_BTN_REFRESH_PIN`) is not
+   available on it. Wi-Fi or server changes go through serial setup or a
+   reflash with an erase.
