@@ -59,11 +59,11 @@
 #define LCD_VSYNC_BACK  10
 #define LCD_VSYNC_FRONT 10
 /* ESPHome's model mirrors the picture both ways for this board, which is
- * half a turn, and names no change for touch. So the picture is turned here
- * and a touch is taken as the controller reads it. A guess until a unit is
- * seen: if the picture is upside down, make the first 0; if a touch lands
- * in the opposite corner, make the second the same as the first. */
-#define LCD_ROTATE_180   1
+ * half a turn, and names no change for touch. With the picture turned here
+ * a first unit showed it upside down, with touches landing as if it were
+ * the right way up: so the picture is copied as it is drawn and a touch is
+ * taken as the controller reads it. */
+#define LCD_ROTATE_180   0
 #define TOUCH_ROTATE_180 0
 #define LCD_BOUNCE_ROWS 20
 /* This panel's start-up commands, not the Waveshare's (st7701_rgb.c). */
