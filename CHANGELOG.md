@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
+- A touch panel drawing a control panel on battery (reTerminal Sticky and E1003) can take a firmware update again. The screen went to sleep 25 seconds after a wake when the server had not been heard in full, and a firmware download, which comes before everything else the panel asks for, takes about a minute: the sleep cut it, at every wake, so the panel stayed on its old firmware and tried again each time. While the download ran the page's pictures were not fetched either, so after 9 seconds the page was printed without them, with a flash of the whole glass. Now neither wait counts down while an update is being downloaded, for up to 10 minutes. Built, not tried on a board.
 - Guition ESP32-S3-4848S040: the picture is the right way up. The board was written without a unit and turned the picture half a turn, as ESPHome's model does; a first unit showed it upside down, with touches landing where the right-way-up picture would have them. The picture is no longer turned and touch is left as it was. Reported from one unit; built, not seen again after the change.
 
 ## [1.73.0] - 2026-12-14
