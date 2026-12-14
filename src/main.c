@@ -3832,8 +3832,11 @@ void app_main(void)
      * on, or everything below, which is the frame firmware unchanged. A device
      * that has never been told draws frames, so setup, pairing and a server
      * that knows nothing of native screens all work as on any other build. */
-    if (!maintenance_requested && !settings_mode && rest_config_get()->native_ui)
-        native_run(woke_btn == BTN_LEFT ? -1 : woke_btn == BTN_RIGHT ? 1 : 0);   /* never returns */
+    if (!maintenance_requested && !settings_mode && rest_config_get()->native_ui &&
+        !native_run(woke_btn == BTN_LEFT ? -1 : woke_btn == BTN_RIGHT ? 1 : 0))
+        /* Only back here when the panel did not come up (latched for
+         * /status): the frame cycle below reports it and sleeps. */
+        ESP_LOGW(TAG, "native UI could not start; running the frame cycle this wake");
 #endif
     if (splash_shown) forget_etags_after_splash();
 

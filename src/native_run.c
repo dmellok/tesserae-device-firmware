@@ -686,7 +686,7 @@ static bool on_external_power(void)
     return powered;
 }
 
-void native_run(int woke_key)
+bool native_run(int woke_key)
 {
     s_woke = s_kept_magic == KEPT_MAGIC && esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_UNDEFINED;
     if (!s_woke) { s_kept_magic = 0; s_kept_values_len = 0; }
@@ -723,12 +723,29 @@ void native_run(int woke_key)
     const esp_err_t port_err = epd_port_init();
     if (port_err != ESP_OK) {
         /* No panel, no UI. Not a panic (that reboots straight into the same
-         * failure); latch it for /status and try again in a quarter hour. */
-        ESP_LOGE(TAG, "panel port init failed (%s); sleeping 15 min",
+         * failure), and not a sleep from here either: that would skip the
+         * firmware's own way into sleep (key and touch wake, power latch, rail
+         * parking) and go down before any status, so the server would never
+         * hear of it. Give the wake back to the frame cycle instead: it
+         * connects, latches init_failed on its own paint attempt, reports it
+         * on /status and sleeps the usual way. */
+        ESP_LOGE(TAG, "panel port init failed (%s); falling back to the frame cycle",
                  esp_err_to_name(port_err));
         diag_note_paint(DIAG_PAINT_INIT_FAILED);
-        esp_sleep_enable_timer_wakeup(15ULL * 60 * 1000 * 1000);
-        esp_deep_sleep_start();
+#ifdef PANEL_DRIVER_SSD1677_GRAY
+        ssd1677_gray_ui_mode(false);
+#endif
+#ifdef PANEL_DRIVER_IT8951_GRAY
+        it8951_gray_ui_mode(false);
+        free(s_bw);
+        s_bw = NULL;
+#endif
+        free(s_frame);
+        s_frame = NULL;
+        free(s_luma);
+        s_luma = NULL;
+        free(kept);
+        return false;
     }
     epd_init();
     bool touch = touch_init() == ESP_OK;
