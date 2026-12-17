@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- Elecrow CrowPanel 7.0 (the Basic one, DIS08070H), a 7" 800 x 480 lit touch glass on an ESP32-S3 with 4 MB of flash, as the env `elecrow-crowpanel-70` (and `elecrow-crowpanel-70-selftest` for colour bars). Experimental and not seen on a unit: written from Elecrow's schematics and examples for board version 3.0, and it builds. It is not the CrowPanel Advance 7.0, which is wired differently and keeps its own build. It shares the Waveshare ESP32-S3-Touch-LCD-4's driver, with a backlight on a pin. Board version 3.0 added a PCA9557 that holds the touch layer's reset and interrupt lines: the driver finds it by its address and takes the touch layer through Elecrow's reset steps before speaking to it, and carries on without one, as on the older versions, which by their schematics have the picture on the same pins. Four megabytes hold one copy of the firmware and the scene, so there are no updates over the air: a new version goes on by cable. A first unit has to settle whether the picture is steady and its colours right, whether the backlight comes on and dims, and whether a touch lands under the finger. Speaker, card and the GPIO socket are not used. Built and published by each release, so it is offered in the browser flasher (experimental). Needs a server with the `elecrow_crowpanel_70` kind.
+
 ## [1.73.1] - 2026-12-14
 
 ### Fixed
