@@ -2,16 +2,18 @@
  * A colour LCD on parallel RGB lines: the panel of a lit glass
  * (lit_glass.h). It began as the ST7701 of the Waveshare
  * ESP32-S3-Touch-LCD-4 and keeps that name; the Guition ESP32-S3-4848S040
- * has the same controller, and the Elecrow CrowPanel Advance 7.0 a panel
- * that needs no set-up at all.
+ * has the same controller, and the Elecrow CrowPanel Advance 7.0 and
+ * CrowPanel 7.0 panels that need no set-up at all.
  *
  * Three things live here because on these boards they cannot be told apart:
  *
  *   - the reset lines and the backlight. On the Waveshare a helper chip on
  *     the I2C bus holds them (a CH32V003 or a TCA9554, whichever answers).
  *     The Guition has no reset line to the chip and a backlight on a pin
- *     (LCD_PIN_BL). The CrowPanel has a helper of its own, which differs
- *     by the board's version (HELPER_STC_ADDR);
+ *     (LCD_PIN_BL). The CrowPanel Advance has a helper of its own, which
+ *     differs by the board's version (HELPER_STC_ADDR). The CrowPanel 7.0
+ *     has a backlight on a pin too, and from board version 3.0 a PCA9557
+ *     that holds the touch layer's reset (TOUCH_RESET_PCA_ADDR);
  *   - the controller's set-up, sent once over a three-wire serial bus by
  *     toggling the pins (a few hundred bytes a boot is not worth a port),
  *     where the panel wants one (not with LCD_SETUP_NONE);
@@ -99,10 +101,64 @@ static void bl_duty(int percent)
     ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
 }
 
-/* The light's pin taken, dark. There is nothing to reset: the panel and the
- * touch layer come out of reset with the board's power. */
+#if defined(TOUCH_RESET_PCA_ADDR)
+
+/* The Elecrow CrowPanel 7.0 from board version 3.0: a PCA9557 on the bus
+ * holds the touch layer's reset and its interrupt line. Before the touch
+ * layer is spoken to, both are driven low, the reset is let go after 20 ms
+ * and the interrupt line is given back 100 ms later: Elecrow's steps and
+ * times. Held low through the reset, the interrupt line tells a GT911 to
+ * answer at 0x5D. The PCA9557's other pins are driven high, as Elecrow's
+ * examples leave them. An older board has no PCA9557 and resets its touch
+ * layer with the chip. */
+#define PCA_REG_OUTPUT 0x01
+#define PCA_REG_CONFIG 0x03   /* a one is an input */
+
+static bool pca_write(i2c_master_dev_handle_t dev, uint8_t reg, uint8_t value)
+{
+    const uint8_t out[2] = {reg, value};
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (i2c_master_transmit(dev, out, sizeof out, 100) == ESP_OK) return true;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    ESP_LOGW(TAG, "the PCA9557 did not take 0x%02x in register %d", value, reg);
+    return false;
+}
+
+static void touch_reset(void)
+{
+    static i2c_master_dev_handle_t dev;
+    if (!dev) {
+        const i2c_device_config_t cfg = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = TOUCH_RESET_PCA_ADDR,
+                                         .scl_speed_hz = BOARD_I2C_HZ};
+        if (i2c_master_probe(s_bus, TOUCH_RESET_PCA_ADDR, 50) != ESP_OK ||
+            i2c_master_bus_add_device(s_bus, &cfg, &dev) != ESP_OK) {
+            dev = NULL;
+            ESP_LOGW(TAG, "no PCA9557 at 0x%02x: a board before version 3.0, or no touch reset", TOUCH_RESET_PCA_ADDR);
+            return;
+        }
+    }
+    const uint8_t rest = (uint8_t)~(TOUCH_RESET_PCA_RST | TOUCH_RESET_PCA_INT);
+    /* The levels first, then the pins made outputs, so neither line is
+     * driven high on the way. */
+    if (!pca_write(dev, PCA_REG_OUTPUT, rest) || !pca_write(dev, PCA_REG_CONFIG, 0x00)) return;
+    vTaskDelay(pdMS_TO_TICKS(20));
+    pca_write(dev, PCA_REG_OUTPUT, rest | TOUCH_RESET_PCA_RST);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    pca_write(dev, PCA_REG_CONFIG, TOUCH_RESET_PCA_INT);
+    ESP_LOGI(TAG, "touch layer reset through the PCA9557 (board version 3.0 or later)");
+}
+
+#endif /* TOUCH_RESET_PCA_ADDR */
+
+/* The light's pin taken, dark. On the Guition there is nothing to reset: the
+ * panel and the touch layer come out of reset with the board's power. The
+ * CrowPanel 7.0 has a reset for its touch layer (above). */
 static void helper_reset(void)
 {
+#if defined(TOUCH_RESET_PCA_ADDR)
+    touch_reset();   /* first: a light that will not start must not cost the touch layer its reset */
+#endif
     static bool pwm;
     if (!pwm) {
         const ledc_timer_config_t timer = {.speed_mode = LEDC_LOW_SPEED_MODE, .duty_resolution = LEDC_TIMER_10_BIT,
