@@ -33,6 +33,9 @@ typedef enum {
     BTN_REFRESH,
     BTN_LEFT,
     BTN_RIGHT,
+#ifdef BOARD_X4_ADC_KEYS
+    BTN_BACK, BTN_CONFIRM, BTN_UP, BTN_DOWN,
+#endif
 } button_id_t;
 
 /* The names are conventions the server maps to actions, so a one-key board may
@@ -48,6 +51,12 @@ static inline const char *button_name(button_id_t b)
         case BTN_REFRESH: return BOARD_BTN_REFRESH_WIRE_NAME;
         case BTN_LEFT:    return "left";
         case BTN_RIGHT:   return "right";
+#ifdef BOARD_X4_ADC_KEYS
+        case BTN_BACK:    return "back";
+        case BTN_CONFIRM: return "refresh";
+        case BTN_UP:      return "up";
+        case BTN_DOWN:    return "down";
+#endif
         default:          return NULL;
     }
 }
@@ -201,6 +210,10 @@ static inline void buttons_poll_init(void)
     gpio_config(&io);
 }
 
+#ifdef BOARD_X4_ADC_KEYS
+#include "x4_keys.h"
+#endif
+
 /* Edge-detecting poll: reports a button once, on its idle->pressed transition
  * (a NEW press), and not again until it is released -- so a held or stuck button
  * fires a single event. Call every ~20 ms; that cadence is also the debounce
@@ -232,7 +245,11 @@ static inline button_id_t buttons_poll_pressed(void)
         if (!p) down = false;
     }
 #endif
+#ifdef BOARD_X4_ADC_KEYS
+    return x4_keys_poll();
+#else
     return BTN_NONE;
+#endif
 }
 
 /* The currently supported BLE gesture is the Seeed-family Refresh button. */
