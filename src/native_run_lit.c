@@ -1705,7 +1705,7 @@ static void stop(const char *why)
     while (1) vTaskDelay(pdMS_TO_TICKS(1000));
 }
 
-void native_run(int woke_key)
+bool native_run(int woke_key)
 {
     (void)woke_key;
     ESP_LOGW(TAG, "NATIVE_UI on a lit glass: %dx%d", UI_W, UI_H);

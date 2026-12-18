@@ -25,8 +25,10 @@
 
 /* Runs the UI on the calling task, after wifi_manager_init() and
  * rest_config_load(). `woke_key`: the page key that woke the device, -1 for
- * the one before, 1 for the next, 0 for none. Never returns. */
-void native_run(int woke_key);
+ * the one before, 1 for the next, 0 for none. Does not return, except with
+ * false when the panel's port would not come up: the caller then runs the
+ * frame cycle, which reports the failure on /status and sleeps as usual. */
+bool native_run(int woke_key);
 
 /* What a heartbeat brought back that the UI uses. */
 typedef struct {

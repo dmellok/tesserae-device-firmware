@@ -32,6 +32,7 @@
 #include "esp_attr.h"
 #include "esp_rom_crc.h"
 #include "esp_sleep.h"
+#include "diag_run.h"
 #include "epd_driver.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -705,7 +706,7 @@ static bool on_external_power(void)
     return powered;
 }
 
-void native_run(int woke_key)
+bool native_run(int woke_key)
 {
     s_woke = s_kept_magic == KEPT_MAGIC && esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_UNDEFINED;
     if (!s_woke) { s_kept_magic = 0; s_kept_values_len = 0; }
@@ -731,7 +732,33 @@ void native_run(int woke_key)
 #ifdef PANEL_DRIVER_IT8951_GRAY
     it8951_gray_ui_mode(true);
 #endif
-    ESP_ERROR_CHECK(epd_port_init());
+    const esp_err_t port_err = epd_port_init();
+    if (port_err != ESP_OK) {
+        /* No panel, no UI. Not a panic (that reboots straight into the same
+         * failure), and not a sleep from here either: that would skip the
+         * firmware's own way into sleep (key and touch wake, power latch, rail
+         * parking) and go down before any status, so the server would never
+         * hear of it. Give the wake back to the frame cycle instead: it
+         * connects, latches init_failed on its own paint attempt, reports it
+         * on /status and sleeps the usual way. */
+        ESP_LOGE(TAG, "panel port init failed (%s); falling back to the frame cycle",
+                 esp_err_to_name(port_err));
+        diag_note_paint(DIAG_PAINT_INIT_FAILED);
+#ifdef PANEL_DRIVER_SSD1677_GRAY
+        ssd1677_gray_ui_mode(false);
+#endif
+#ifdef PANEL_DRIVER_IT8951_GRAY
+        it8951_gray_ui_mode(false);
+        free(s_bw);
+        s_bw = NULL;
+#endif
+        free(s_frame);
+        s_frame = NULL;
+        free(s_luma);
+        s_luma = NULL;
+        free(kept);
+        return false;
+    }
     epd_init();
     bool touch = touch_init() == ESP_OK;
     if (!touch) ESP_LOGW(TAG, "no touch controller: the scene shows, taps do nothing");
