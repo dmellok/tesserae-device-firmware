@@ -23,6 +23,7 @@
 #include "touch3_run.h"   /* BOARD_TOUCH3 */
 #include "wake_align.h"   /* drift EWMA fed from every Date-header discipline */
 #include "wifi_manager.h"
+#include "esp_timer.h"     /* request duration in the transport-error log */
 #include "epd_driver.h"     /* epd_supports_gray: the "gamuts" capability */
 #if BOARD_TOUCH3
 #include "touch3.h"           /* T3_TOUCH_V, T3_MAX_PRIMS */
@@ -48,6 +49,12 @@
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
+#ifdef NATIVE_UI
+#include "native_store.h"
+#endif
+#include "esp_system.h"
+#include "freertos/task.h"
+#include "freertos/FreeRTOS.h"
 
 static const char *TAG = "rest";
 
@@ -59,7 +66,13 @@ static const char *TAG = "rest";
  * and once the server ships the two glyph atlases their maps add ~3 KB each, so
  * a full spec lands around 18-25 KB and would have been silently TRUNCATED
  * (parse then fails, controls vanish, and the only clue is one WARN). */
+#if defined(BOARD_LIT_GLASS) && !CONFIG_SPIRAM
+/* A lit glass without PSRAM draws its own screen: what comes back here is a
+ * status reply of a few hundred bytes, and the renderer needs the RAM. */
+#define REST_RX_MAX 8192
+#else
 #define REST_RX_MAX 32768
+#endif
 
 typedef struct { const char *name, *value; } rest_hdr_t;
 
@@ -381,7 +394,9 @@ static rest_status_t do_request_body(esp_http_client_method_t method,
         esp_http_client_set_post_field(cli, body, (int)body_len);
     }
 
+    int64_t began_us = esp_timer_get_time();
     esp_err_t err = esp_http_client_perform(cli);
+    uint32_t took_ms = (uint32_t)((esp_timer_get_time() - began_us) / 1000);
     int http = esp_http_client_get_status_code(cli);
     esp_http_client_cleanup(cli);
     s_last_http = http > 0 ? http : 0;
@@ -394,7 +409,12 @@ static rest_status_t do_request_body(esp_http_client_method_t method,
      * Without this, a 401 (e.g. a revoked token) surfaces as REST_NET_ERR and
      * the token is never wiped / re-onboarded. */
     if (http <= 0) {
-        ESP_LOGW(TAG, "%s: transport error: %s", url, esp_err_to_name(err));
+        /* How long it took against the timeout says which failure this was:
+         * a server that never answered runs to the timeout, a refused or
+         * dropped connection fails well inside it. */
+        ESP_LOGW(TAG, "%s: transport error: %s after %u ms (timeout %u ms)",
+                 url, esp_err_to_name(err), (unsigned)took_ms,
+                 (unsigned)timeout_ms);
         return REST_NET_ERR;
     }
 
@@ -607,6 +627,30 @@ static bool add_diag_report(cJSON *o, uint32_t *id_out)
     const char *rs = diag_reset_name(rep.reset);
     if (rs) cJSON_AddStringToObject(d, "reset", rs);
     cJSON_AddNumberToObject(d, "at", (double)rep.at);
+    *id_out = rep.id;
+    return true;
+}
+
+/* A restart someone asked for, and the memory there was just before it
+ * (diag_run.h), on every beat until one carrying it is accepted. Not a
+ * failure, so not "diag". */
+static bool add_restart_report(cJSON *o, uint32_t *id_out)
+{
+    diag_restart_t rep;
+    if (!diag_run_restart_report(&rep)) return false;
+    cJSON *d = cJSON_AddObjectToObject(o, "restart");
+    if (!d) return false;
+    cJSON_AddNumberToObject(d, "id", (double)rep.id);
+    cJSON_AddStringToObject(d, "asked", "sheet");
+    cJSON_AddNumberToObject(d, "at", (double)rep.at);
+    cJSON_AddNumberToObject(d, "free", (double)rep.memory.free);
+    cJSON_AddNumberToObject(d, "least", (double)rep.memory.least);
+    cJSON_AddNumberToObject(d, "internal_free", (double)rep.memory.internal_free);
+    cJSON_AddNumberToObject(d, "internal_largest", (double)rep.memory.internal_largest);
+    if (rep.has_psram) {
+        cJSON_AddNumberToObject(d, "psram_free", (double)rep.memory.psram_free);
+        cJSON_AddNumberToObject(d, "psram_largest", (double)rep.memory.psram_largest);
+    }
     *id_out = rep.id;
     return true;
 }
@@ -901,6 +945,16 @@ rest_status_t rest_get_deck_manifest(char *buf, size_t cap, size_t *out_len,
     return REST_OK;
 }
 
+int rest_last_http_status(void)
+{
+    return s_last_http;
+}
+
+int rest_last_retry_after_s(void)
+{
+    return s_retry_after > 0 ? s_retry_after : 0;
+}
+
 rest_status_t rest_get_collection_manifest(char *buf, size_t cap,
                                            size_t *out_len,
                                            uint32_t timeout_ms)
@@ -1128,6 +1182,7 @@ rest_status_t rest_post_status(int rssi, const char *ip,
     out->touch_enabled = -1;
     out->touch_linger_s = -1;
     out->touch_gesture = -1;
+    out->touch_quiet = -1;
 #endif
 #ifdef BOARD_FRONTLIGHT_M5PM1
     out->frontlight_pct = -1;
@@ -1140,6 +1195,7 @@ rest_status_t rest_post_status(int rssi, const char *ip,
 #if BOARD_OVERLAY_PARTIAL
     out->local_hh = out->local_mm = -1;
 #endif
+    out->tz_offset_s = REST_NO_TZ;
 
     const rest_config_t *c = rest_config_get();
     char url[256];
@@ -1241,6 +1297,12 @@ rest_status_t rest_post_status(int rssi, const char *ip,
     add_gamut_capability(o);
     add_deck_capability(o);
     add_frame_cache_capability(o);
+#ifdef NATIVE_UI
+    /* This build can draw its own screen: the scene format it reads, and
+     * whether this device can keep a scene over a restart (native_store.h). */
+    cJSON_AddNumberToObject(o, "native", 0);
+    cJSON_AddBoolToObject(o, "native_store", native_store_available());
+#endif
 #if BOARD_OVERLAY_PARTIAL
     add_overlay_capability(o);
 #if BOARD_HAS_TOUCH
@@ -1262,8 +1324,9 @@ rest_status_t rest_post_status(int rssi, const char *ip,
     }
     add_collection_report(o);
     add_logs_capability(o);
-    uint32_t diag_id = 0;
+    uint32_t diag_id = 0, restart_id = 0;
     bool diag_sent = add_diag_report(o, &diag_id);
+    bool restart_sent = add_restart_report(o, &restart_id);
     char *body = cJSON_PrintUnformatted(o);
     cJSON_Delete(o);
     if (!body) return REST_NET_ERR;
@@ -1277,6 +1340,7 @@ rest_status_t rest_post_status(int rssi, const char *ip,
     free(body);
     /* Delivered: the server has the report, so stop sending it. */
     if (diag_sent && last_was_2xx()) diag_run_clear(diag_id);
+    if (restart_sent && last_was_2xx()) diag_run_restart_clear(restart_id);
     if (st == REST_RATELIMIT && s_retry_after > 0) out->retry_after_s = s_retry_after;
     if (st != REST_OK) return st;
 
@@ -1288,6 +1352,7 @@ rest_status_t rest_post_status(int rssi, const char *ip,
      * enabled for this device. One-shot, like next_poll_s. */
     out->wake_at     = (uint32_t)json_get_int(r, "wake_at", 0);
     out->server_time = (uint32_t)json_get_int(r, "server_time", 0);
+    out->tz_offset_s = json_get_int(r, "tz_offset_seconds", REST_NO_TZ);
     cJSON *cfg = cJSON_GetObjectItemCaseSensitive(r, "config");
     if (cfg) {
         out->sleep_interval_s = json_get_int(cfg, "sleep_interval_s", -1);
@@ -1296,6 +1361,11 @@ rest_status_t rest_post_status(int rssi, const char *ip,
         cJSON *te = cJSON_GetObjectItemCaseSensitive(cfg, "touch_enabled");
         if (cJSON_IsBool(te))        out->touch_enabled = cJSON_IsTrue(te) ? 1 : 0;
         else if (cJSON_IsNumber(te)) out->touch_enabled = te->valueint ? 1 : 0;
+        /* Sent only inside a quiet window that asks for touch off; absent
+         * means no. See s_touch_quiet in main.c. */
+        cJSON *tq = cJSON_GetObjectItemCaseSensitive(cfg, "touch_quiet");
+        if (cJSON_IsBool(tq))        out->touch_quiet = cJSON_IsTrue(tq) ? 1 : 0;
+        else if (cJSON_IsNumber(tq)) out->touch_quiet = tq->valueint ? 1 : 0;
         out->touch_linger_s = json_get_int(cfg, "touch_linger_s", -1);
         /* touch_wake rides the same block (server #327): "tap" is the ext1
          * wake with the digitiser scanning, "gesture" parks the GT911 in its
@@ -1336,6 +1406,23 @@ rest_status_t rest_post_status(int rssi, const char *ip,
             rest_config_set_always_on(ao_v != 0);
             rest_config_save();
         }
+#ifdef NATIVE_UI
+        /* "native" picks between the two ways this build can run: drawing its
+         * own screen, or fetching frames like every other build. They are two
+         * paths from boot, so a change restarts the device into the other. */
+        cJSON *nv = cJSON_GetObjectItemCaseSensitive(cfg, "native");
+        int nv_v = -1;
+        if (cJSON_IsBool(nv))        nv_v = cJSON_IsTrue(nv) ? 1 : 0;
+        else if (cJSON_IsNumber(nv)) nv_v = nv->valueint ? 1 : 0;
+        if (nv_v >= 0 && (nv_v != 0) != c->native_ui) {
+            rest_config_set_native_ui(nv_v != 0);
+            rest_config_save();
+            ESP_LOGW(TAG, "server config: native screen %s; restarting into it",
+                     nv_v ? "on" : "off");
+            vTaskDelay(pdMS_TO_TICKS(200));
+            esp_restart();
+        }
+#endif
         /* awake_poll_s rides the same config block. It is the poll cadence
          * WHILE awake and has nothing to do with sleep_interval_s, which keeps
          * its meaning as the deep-sleep cadence and stays the value we fall

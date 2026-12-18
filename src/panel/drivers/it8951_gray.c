@@ -116,10 +116,56 @@ static bool     s_port_inited = false;
 #define EPD_IT8951_DATA_HZ EPD_SPI_HZ
 #endif
 
+/* ---------- the native UI's way with the panel ----------
+ *
+ * While a device draws its own screen (native_run.c, -DNATIVE_UI) it prints
+ * small changes often, in the room it hangs in, so two things differ from a
+ * frame from the server:
+ *
+ *   IT8951_UI_TEMP_C   the forced temperature. A colder waveform set is
+ *                      several times longer and drives a warm panel too hard.
+ *   IT8951_UI_DATA_HZ  the pixel-data clock: half the wait for a page.
+ *
+ * A board header gives them; without one they are the frame path's own. They
+ * are turned on at run time, in it8951_gray_ui_mode(), so as a frame firmware
+ * the same build prints exactly as a build without the native UI. */
+#ifndef IT8951_UI_TEMP_C
+#define IT8951_UI_TEMP_C EPD_IT8951_FORCE_TEMP_C
+#endif
+#ifndef IT8951_UI_DATA_HZ
+#define IT8951_UI_DATA_HZ EPD_IT8951_DATA_HZ
+#endif
+static int s_temp_c  = EPD_IT8951_FORCE_TEMP_C;
+static int s_data_hz = EPD_IT8951_DATA_HZ;
+
+/* See it8951_gray.h. */
+void it8951_gray_ui_mode(bool on)
+{
+#ifdef NATIVE_UI
+    s_temp_c = on ? IT8951_UI_TEMP_C : EPD_IT8951_FORCE_TEMP_C;   /* written at the next init */
+    const int hz = on ? IT8951_UI_DATA_HZ : EPD_IT8951_DATA_HZ;
+    if (hz == s_data_hz) return;
+    s_data_hz = hz;
+    if (!s_port_inited) return;
+    /* The port is already up at the other rate (the cold-boot splash paints
+     * before the UI starts): give the data device the new one. */
+    spi_device_interface_config_t dev = {
+        .clock_speed_hz = hz,
+        .mode = 0,
+        .spics_io_num = -1,
+        .queue_size = 1,
+    };
+    spi_bus_remove_device(s_spi_data);
+    ESP_ERROR_CHECK(spi_bus_add_device(EPD_SPI_HOST, &dev, &s_spi_data));
+#else
+    (void)on;
+#endif
+}
+
 static void log_data_clock(const char *what)
 {
     ESP_LOGI(TAG, "%s: LD_IMG data at %d kHz (cmd/read at %d kHz)", what,
-             EPD_IT8951_DATA_HZ / 1000, EPD_SPI_HZ / 1000);
+             s_data_hz / 1000, EPD_SPI_HZ / 1000);
 }
 
 /* The controller's previous-image reference no longer earns a plain GC16.
@@ -383,7 +429,7 @@ static esp_err_t it8951_port_init(void)
      * cs(); the preamble word and the rows all sit inside one cs(0)..cs(1)
      * window whichever device clocks them). Only the clock differs. */
     spi_device_interface_config_t data_dev = dev;
-    data_dev.clock_speed_hz = EPD_IT8951_DATA_HZ;
+    data_dev.clock_speed_hz = s_data_hz;
     ESP_ERROR_CHECK(spi_bus_add_device(EPD_SPI_HOST, &data_dev, &s_spi_data));
 
     s_port_inited = true;
@@ -445,7 +491,7 @@ static void it8951_init_ladder(void)
               ESP_LOGI(TAG, "VCOM override %u mV, read-back %u mV", (unsigned)EPD_VCOM_MV, rb); }
 #endif
             write_reg(REG_I80CPCR, 0x0001);
-            write_cmd(CMD_TEMP); write_data(0x0001); write_data(EPD_IT8951_FORCE_TEMP_C);
+            write_cmd(CMD_TEMP); write_data(0x0001); write_data((uint16_t)s_temp_c);
             ESP_LOGI(TAG, "init complete (soft attach): dev %ux%u, img_buf=0x%08x",
                      info[0], info[1], (unsigned)s_img_buf_addr);
             return;
@@ -511,16 +557,16 @@ static void it8951_init_ladder(void)
     write_cmd(VCOM); write_data(0x0000); read_ndata(&vcom_stored, 1);
 #if EPD_VCOM_MV > 0
     ESP_LOGI(TAG, "VCOM: panel stored %u mV, overriding with %u mV, LUT temp %d C",
-             vcom_stored, (unsigned)EPD_VCOM_MV, EPD_IT8951_FORCE_TEMP_C);
+             vcom_stored, (unsigned)EPD_VCOM_MV, s_temp_c);
     write_cmd(VCOM); write_data(0x0001); write_data(EPD_VCOM_MV);
     { uint16_t rb = 0; write_cmd(VCOM); write_data(0x0000); read_ndata(&rb, 1);
       ESP_LOGI(TAG, "VCOM read-back after override: %u mV", rb); }
 #else
     ESP_LOGI(TAG, "VCOM: keeping panel stored %u mV, LUT temp %d C",
-             vcom_stored, EPD_IT8951_FORCE_TEMP_C);
+             vcom_stored, s_temp_c);
 #endif
     write_reg(REG_I80CPCR, 0x0001);                              /* packed write */
-    write_cmd(CMD_TEMP); write_data(0x0001); write_data(EPD_IT8951_FORCE_TEMP_C);  /* waveform LUT */
+    write_cmd(CMD_TEMP); write_data(0x0001); write_data((uint16_t)s_temp_c);  /* waveform LUT */
 
     ESP_LOGI(TAG, "init complete: dev %ux%u, img_buf=0x%08x",
              info[0], info[1], (unsigned)s_img_buf_addr);

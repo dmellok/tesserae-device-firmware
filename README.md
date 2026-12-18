@@ -49,7 +49,7 @@ one board (and thus one driver) per PlatformIO environment.
 | [**LILYGO T5 E-Paper S3 Pro / Pro Lite**](https://github.com/Xinyuan-LilyGO/T5S3-4.7-e-paper-PRO) | Grayscale (4.7") | none (raw parallel glass; TPS65185 PMIC + PCA9535 on I2C) | 960×540, 4bpp gray | `parallel_epd_gray` (epdiy v7 path) | `lilygo-t5s3-pro` |
 | [**M5Stack M5Paper**](https://docs.m5stack.com/en/core/m5paper) (the original, pre-S3) | Grayscale (4.7") | IT8951 | 960×540, 4bpp gray | `it8951_gray` | `m5stack-m5paper` |
 | [**M5Stack PaperMono**](https://docs.m5stack.com/en/core/PaperMono) (Pro and Lite) | Grayscale (3.97") | SSD1677 | 480×800 portrait, 2bpp gray | `ssd1677_gray` | `m5stack-papermono` |
-| **Xteink X4** | Mono B/W (4.26") | SSD1677 | 800×480, 1bpp | `ssd1677_gray` (`EPD_MONO`) | `xteink-x4` |
+| **Xteink X4** | Mono B/W (4.26") | SSD1677 | 800×480, 1bpp, or 2bpp gray (4 levels) when set to grey | `ssd1677_gray` (`EPD_MONO`) | `xteink-x4` |
 
 The four reTerminals, the PhotoPainter, the EE02, the TRMNL 7.5" kit, the
 Good Display ESP32-133C02, the Waveshare 10.85-inch G, and the M5Stack M5Paper
@@ -539,6 +539,39 @@ artifact / `.bin` names. Local builds fall back to `0.0.0-dev`. Tagged releases
 version with the leading `v` stripped, so tag `v1.2.0` reports `FW_VERSION`
 `1.2.0` in the heartbeat while the artifact paths keep the `v` prefix.
 
+### Guition JC8012P4A1 original panel (experimental)
+
+The V1 target pairs the original 10.1-inch display (ESPHome model
+`JC8012P4A1`) with a pre-v3 ESP32-P4. Check both before choosing an image.
+V2 uses a different display sequence. The existing `guition-jc8012p4a1`
+target is for the V3 panel and v3 silicon.
+
+```sh
+git submodule update --init --recursive external/tesserae-native
+pio run -e guition-jc8012p4a1-v1-selftest
+python3 tools/check_guition_v1.py .pio/build/guition-jc8012p4a1-v1-selftest
+```
+
+The USB self-test skips networking and saved settings. After the colour
+bars, touch the four corners and the centre of the gradient screen. A
+press within 15 pixels of the cross turns it green. The serial log reports
+coordinates, finger releases and display refresh counts.
+
+The optional `guition-jc8012p4a1-v1-linktest` also starts the SDIO link and
+requests three firmware version replies from the C6. This tests the
+coprocessor connection without joining a Wi-Fi network or updating the C6.
+This V1 profile targets C6 firmware 3.1.0 and uses ESP-Hosted 3.1.0 on
+the P4. The existing P4 targets keep ESP-Hosted 2.12.3. Build one target
+at a time per checkout because ESP-IDF shares its managed components.
+
+The `guition-jc8012p4a1-v1` build needs a matching server hardware profile
+(`guition_jc8012p4a1_v1`, esp32_client, 1280×800 landscape, rgb16, touch).
+Automatic firmware updates are disabled. Before migrating, back up the
+whole flash and inspect the installed partition table. A full native
+installation uses the P4 bootloader at `0x2000`, the table at `0x8000`
+and the first app at `0x20000`. Follow the build's flash arguments for
+that layout. EspControl installations can have entirely different offsets.
+
 ## Flash
 
 ### Web flasher — easiest, no toolchain
@@ -713,6 +746,9 @@ work of several open-source projects, with thanks:
 - **[waveshareteam/ESP32-S3-PhotoPainter](https://github.com/waveshareteam/ESP32-S3-PhotoPainter)**
   and **[aitjcize/esp32-photoframe](https://github.com/aitjcize/esp32-photoframe)**
   for the PhotoPainter's ED2208-GCA panel and AXP2101 PMIC bring-up.
+- **[Free-Ink/freeink-sdk](https://github.com/Free-Ink/freeink-sdk)** — the
+  Xteink X4's pin map and SSD1677 sequences, and its 4-level grey waveform
+  table (`src/panel/drivers/ssd1677_x4_lut.h`, MIT).
 
 Bundled third-party code: the public-domain font8x8, and the MIT
 [qrcodegen](https://github.com/nayuki/QR-Code-generator) (`src/vendor/`).

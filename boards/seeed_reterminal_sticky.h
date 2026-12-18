@@ -44,7 +44,16 @@
 #define EPD_SSD2677_AUTODETECT 1
 
 #define EPD_SPI_HOST   SPI2_HOST
+/* An env may set its own. */
+#ifndef EPD_SPI_HZ
 #define EPD_SPI_HZ     (4 * 1000 * 1000)
+#endif
+/* While the device draws its own screen (the native UI) the bus runs faster:
+ * a partial's time is mostly sending its window. Frames from the server keep
+ * the rate above. On two units since 2026-12-02. */
+#ifndef SSD1677_UI_SPI_HZ
+#define SSD1677_UI_SPI_HZ (16 * 1000 * 1000)
+#endif
 
 /* Panel geometry, in FRAME coordinates: what the server renders and what the
  * user sees. 480x800 portrait, 2bpp packed = 4 px/byte.

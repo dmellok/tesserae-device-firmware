@@ -3,6 +3,11 @@
 /* X4 factory grayscale waveform from FreeInk SDK at 9f4d3f9ca675,
  * FreeInkDisplay/src/lut/Ssd1677Luts.h (lut_factory_quality).
  *
+ * Provenance: FreeInk describes this table there as the "Factory 4-level
+ * grayscale LUT (X4), from OEM firmware", so the values originate in
+ * Xteink's stock firmware for the X4. They are copied here unchanged from
+ * FreeInk, under FreeInk's licence:
+ *
  * MIT License
  * Copyright (c) 2026 FreeInk
  *

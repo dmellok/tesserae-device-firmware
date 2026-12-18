@@ -1,0 +1,8 @@
+# A board whose ESP32-S3 USB pins (GPIO19 and GPIO20) carry something else
+# (the Guition ESP32-S3-4848S040: the touch bus and a line of the picture;
+# the Elecrow CrowPanel Advance 7.0: its microphone and module socket;
+# the Elecrow CrowPanel 7.0: the bus of its touch layer).
+# The console is UART0 alone. The second console that sdkconfig.defaults keeps
+# on the chip's own USB port is off, so nothing holds those two pins for USB.
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+# CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG is not set

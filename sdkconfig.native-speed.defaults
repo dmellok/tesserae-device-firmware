@@ -1,0 +1,6 @@
+# The native UI draws its pages on the chip: build it for speed, not for the
+# debugger (the default is -Og), and give the frame in PSRAM a larger cache.
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_ESP32S3_DATA_CACHE_64KB=y
+CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
+CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y

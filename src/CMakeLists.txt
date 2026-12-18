@@ -12,9 +12,19 @@ if(TESSERAE_ICON_FONT)
     list(APPEND TESSERAE_EMBED_FILES "fonts/Phosphor-Bold.ttf")
 endif()
 
+# The native-UI bring-up (native_run.c) and the renderer component it draws
+# with, only where an env asks (-D TESSERAE_NATIVE=1 with TESSERAE_NATIVE_DIR).
+set(TESSERAE_NATIVE_SRCS "")
+set(TESSERAE_NATIVE_REQUIRES "")
+if(TESSERAE_NATIVE)
+    list(APPEND TESSERAE_NATIVE_SRCS "native_run.c" "native_run_lit.c" "native_it8951_ink.c" "scene_trim.c" "native_net.c" "native_store.c")
+    list(APPEND TESSERAE_NATIVE_REQUIRES tesserae_native)
+endif()
+
 idf_component_register(
     SRCS
         "main.c"
+        ${TESSERAE_NATIVE_SRCS}
         "epd_driver.c"
         "panel/registry.c"
         "panel/drivers/waveshare_1085g_dual.c"
@@ -29,6 +39,10 @@ idf_component_register(
         "panel/drivers/ssd1683_dual.c"
         "panel/drivers/parallel_epd_gray.c"
         "panel/drivers/st7305_rlcd.c"
+        "panel/drivers/st7789_lcd.c"
+        "panel/drivers/st7701_rgb.c"
+        "panel/drivers/jd9365_dsi.c"
+        "touch_xpt2046.c"
         "panel/busy_sleep.c"
         "rtc_pcf8563.c"
         "time_ready.c"
@@ -113,6 +127,8 @@ idf_component_register(
         esp_driver_i2c
         esp_driver_usb_serial_jtag
         esp_driver_uart
+        esp_driver_jpeg
+        esp_driver_ppa
         vfs
         esp_event
         esp_http_client
@@ -127,7 +143,15 @@ idf_component_register(
         mbedtls
         lwip
         mdns
+        ${TESSERAE_NATIVE_REQUIRES}
 )
+
+# -D TESSERAE_NATIVE=1 is the one switch: it brings the sources above and says
+# so to the code (NATIVE_UI), so an env that extends a native one and sets its
+# own build_flags cannot end up with half of it.
+if(TESSERAE_NATIVE)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE NATIVE_UI)
+endif()
 
 # Firmware #34: let SD cards that refuse CMD59 or time out on the SD status
 # read still mount. The wrapped functions live in sdcard_lenient.c (see the

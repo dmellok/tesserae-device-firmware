@@ -12,6 +12,7 @@
  * request in flight at a time. Ported from tesserae-device-pico-bin/net_rest.
  */
 #pragma once
+#define REST_NO_TZ (-1000000)
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -87,6 +88,7 @@ typedef struct {
     int      touch_enabled;     /* config.touch_enabled: -1 absent, else 0/1 */
     int32_t  touch_linger_s;    /* config.touch_linger_s: -1 absent */
     int      touch_gesture;     /* config.touch_wake: -1 absent/unknown, 0 "tap", 1 "gesture" */
+    int      touch_quiet;       /* config.touch_quiet: -1 absent, else 0/1 (quiet hours ask for touch off) */
 #endif
 #ifdef BOARD_FRONTLIGHT_M5PM1
     int32_t  frontlight_pct;    /* config.frontlight_pct: -1 absent */
@@ -122,6 +124,7 @@ typedef struct {
     /* Clock discipline for local: text keys; -1 when absent. */
     int      local_hh, local_mm;
 #endif
+    int32_t  tz_offset_s;   /* local time's offset from UTC as the server gives it; REST_NO_TZ if absent */
 } rest_status_out_t;
 
 /* POST /api/v1/device/discover (unauthenticated). Zero-touch onboarding: the
@@ -254,6 +257,13 @@ void rest_set_collection_reason(const char *reason);
 rest_status_t rest_get_collection_manifest(char *buf, size_t cap,
                                            size_t *out_len,
                                            uint32_t timeout_ms);
+
+/* The last request's HTTP status (0 when no response arrived: timeout, DNS,
+ * connection lost) and its Retry-After in seconds (0 when the header was
+ * absent). For callers that decide whether to ask again, which rest_status_t
+ * alone cannot tell them: a 503 and a 500 are both REST_HTTP_ERR. */
+int rest_last_http_status(void);
+int rest_last_retry_after_s(void);
 
 /* ---- overlay render mode (overlay.h; boards with partial refresh) ---- */
 

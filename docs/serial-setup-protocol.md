@@ -52,6 +52,13 @@ An error, for any command:
 
 ## Commands from the host
 
+`{"tesserae":"setup","cmd":"light","level":20}` caps the backlight of a lit
+screen at that percent (1 to 100) of what its page asks for, for measuring the
+glass with a camera that a bright screen would blind. It answers
+`{"tesserae":"setup","ok":true,"light":20}`. The cap is kept in memory only:
+a restart gives the glass its full light again. A board without a lit screen
+answers the same and changes nothing.
+
 `{"tesserae":"setup","cmd":"get"}` asks for the info line above.
 
 `{"tesserae":"setup","cmd":"set", ...}` saves settings and restarts the board.

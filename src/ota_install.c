@@ -3,6 +3,7 @@
 #include "ota_install.h"
 
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +31,14 @@ const char *ota_install_last_detail(void)
     return s_last_detail;
 }
 
+/* True from the first byte asked for to the last one written: see the header. */
+static atomic_bool s_in_progress;
+
+bool ota_install_in_progress(void)
+{
+    return atomic_load_explicit(&s_in_progress, memory_order_relaxed);
+}
+
 static void close_client(esp_http_client_handle_t client)
 {
     if (client == NULL) return;
@@ -37,7 +46,17 @@ static void close_client(esp_http_client_handle_t client)
     esp_http_client_cleanup(client);
 }
 
+static ota_install_result_t install_apply(const ota_manifest_t *manifest);
+
 ota_install_result_t ota_install_apply(const ota_manifest_t *manifest)
+{
+    atomic_store_explicit(&s_in_progress, true, memory_order_relaxed);
+    const ota_install_result_t result = install_apply(manifest);
+    atomic_store_explicit(&s_in_progress, false, memory_order_relaxed);
+    return result;
+}
+
+static ota_install_result_t install_apply(const ota_manifest_t *manifest)
 {
     if (manifest == NULL || manifest->image_url[0] == '\0' ||
         manifest->size_bytes == 0) return OTA_INSTALL_INVALID_ARGUMENT;

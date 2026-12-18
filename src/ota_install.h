@@ -1,6 +1,8 @@
 /* ota_install.h -- stream a verified OTA image into the inactive app slot. */
 #pragma once
 
+#include <stdbool.h>
+
 #include "ota_manifest.h"
 
 typedef enum {
@@ -24,6 +26,11 @@ typedef enum {
  * the image is complete, hash-matched, accepted by ESP-IDF, and selected for
  * the next boot. The caller owns the final esp_restart(). */
 ota_install_result_t ota_install_apply(const ota_manifest_t *manifest);
+
+/* True while ota_install_apply() is running on another task. A task that
+ * would put the device to sleep or turn Wi-Fi off asks this first: a download
+ * is a minute or more, and cutting it loses all of it. */
+bool ota_install_in_progress(void);
 
 const char *ota_install_result_name(ota_install_result_t result);
 

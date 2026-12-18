@@ -10,6 +10,15 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
+#if CONFIG_ESP_HOSTED_ENABLED || CONFIG_ESP_HOSTED_HOST
+#include "esp_hosted.h"
+#endif
+#if CONFIG_ESP_HOSTED_ENABLED
+#include "esp_private/esp_cache_private.h"
+#include "esp_heap_caps.h"
+#include "esp_hosted_os_abstraction.h"
+#include "soc/soc_caps.h"
+#endif
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -145,6 +154,41 @@ bool wifi_manager_wait_ip6_routable(uint32_t timeout_ms)
     return (bits & BIT_IP6_ROUT) != 0;
 }
 
+#if CONFIG_ESP_HOSTED_ENABLED
+/* The link to the Wi-Fi chip takes what the chip sends in one buffer, and
+ * grows that buffer to the largest burst it has seen. ESP-Hosted asks for it
+ * from the chip's own memory only, and stops the board (an assert) when no
+ * block that long is left there: a page that reads several things at once (a
+ * camera, a cover, the stream of values) sends bursts longer than the block
+ * the chip's own memory has whole after a while. This chip's SD interface can
+ * read into the external memory as well, so a buffer that does not fit in
+ * the chip's own is given there, on a cache line. */
+#ifndef WIFI_LINK_BUFFER_OUTSIDE_ONLY
+#define WIFI_LINK_BUFFER_OUTSIDE_ONLY 0   /* 1 to try the external memory alone, on the bench */
+#endif
+static void *link_buffer(size_t size, size_t align)
+{
+    void *p = WIFI_LINK_BUFFER_OUTSIDE_ONLY
+                  ? NULL
+                  : heap_caps_aligned_alloc(align, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
+#if SOC_SDMMC_PSRAM_DMA_CAPABLE && CONFIG_SPIRAM
+    if (!p) {
+        size_t line = 0;
+        if (esp_cache_get_alignment(MALLOC_CAP_SPIRAM, &line) != ESP_OK || line < align) line = align;
+        if (line < 64) line = 64;
+        p = heap_caps_aligned_alloc(line, (size + line - 1) / line * line, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        static bool said;
+        if (p && !said) {
+            said = true;
+            ESP_LOGW(TAG, "the Wi-Fi link's buffer of %u bytes is in the external memory: the chip's own had no block that long",
+                     (unsigned)size);
+        }
+    }
+#endif
+    return p;
+}
+#endif
+
 esp_err_t wifi_manager_init(void)
 {
     if (s_inited) return ESP_OK;
@@ -159,6 +203,19 @@ esp_err_t wifi_manager_init(void)
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
+#if CONFIG_ESP_HOSTED_ENABLED || CONFIG_ESP_HOSTED_HOST
+    /* A chip with no radio of its own (the ESP32-P4): Wi-Fi is another chip,
+     * reached through ESP-Hosted, and the link to it comes up first. */
+#if CONFIG_ESP_HOSTED_ENABLED
+    /* The allocator hook belongs to the ESP-Hosted 2.x API. A build on 3.x
+     * (the original Guition panel) goes without it, so the long-burst stop
+     * that link_buffer answers is not ruled out there. */
+    g_hosted_osi_funcs._h_malloc_align = link_buffer;
+#endif
+    ESP_ERROR_CHECK(esp_hosted_init());
+    err = esp_hosted_connect_to_slave();
+    if (err != ESP_OK) ESP_LOGE(TAG, "the Wi-Fi chip did not answer: %s", esp_err_to_name(err));
+#endif
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     memory_diag("before wifi init");
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
@@ -454,9 +511,26 @@ static esp_err_t connect_once(const char *ssid, const char *pass,
         wc.sta.channel   = chan;
     }
 
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wc));
-    ESP_ERROR_CHECK(esp_wifi_start());
+    /* The driver says it is stopping only while the board restarts:
+     * esp_restart() stops Wi-Fi first, the disconnect that makes sends a task
+     * that keeps the board online back here, and the abort below turned the
+     * restart into a crash, with a core dump and a failure report sent as a
+     * panic (seen on a Waveshare ESP32-S3-Touch-LCD-4, 10 Dec 2026). There is
+     * nothing to connect then. Anything else still aborts, as before: a board
+     * that cannot start its Wi-Fi comes right by starting again. */
+#define WIFI_STEP(call) do { \
+        esp_err_t step_ = (call); \
+        if (step_ == ESP_ERR_WIFI_STOP_STATE) { \
+            s_autoconnect = false; \
+            ESP_LOGW(TAG, "Wi-Fi is stopping: not connecting"); \
+            return step_; \
+        } \
+        ESP_ERROR_CHECK(step_); \
+    } while (0)
+    WIFI_STEP(esp_wifi_set_mode(WIFI_MODE_STA));
+    WIFI_STEP(esp_wifi_set_config(WIFI_IF_STA, &wc));
+    WIFI_STEP(esp_wifi_start());
+#undef WIFI_STEP
     epd_light_sleep_set_wifi(true);
 
     ESP_LOGI(TAG, "connecting to '%s'%s", ssid, bssid ? " (fast)" : "");

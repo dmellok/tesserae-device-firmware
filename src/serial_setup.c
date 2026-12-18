@@ -136,6 +136,23 @@ static bool reboot_into_bootloader(void)
     return true;
 }
 
+/* For measuring a lit glass with a camera: the most light it is given, in
+ * percent (native_run_lit.c). A board without a lit glass has nothing to cap. */
+__attribute__((weak)) void serial_light_cap(int percent) { (void)percent; }
+
+static void handle_light(const char *line)
+{
+    char level[8] = "";
+    setup_json_get(line, "level", level, sizeof level);
+    int percent = 0;   /* not atoi: stdlib.h brings a LINE_MAX of its own */
+    for (const char *d = level; *d >= '0' && *d <= '9' && percent <= 100; d++) percent = percent * 10 + (*d - '0');
+    if (percent < 1 || percent > 100) { emit_error("light wants a level from 1 to 100"); return; }
+    serial_light_cap(percent);
+    char said[64];
+    snprintf(said, sizeof said, "{\"tesserae\":\"setup\",\"ok\":true,\"light\":%d}", percent);
+    emit(said);
+}
+
 static void serial_setup_task(void *arg)
 {
     (void)arg;
@@ -155,7 +172,8 @@ static void serial_setup_task(void *arg)
         else if (strcmp(cmd, "set") == 0) handle_set(line);
         else if (strcmp(cmd, "restart") == 0) { emit("{\"tesserae\":\"setup\",\"ok\":true,\"restarting\":true}"); vTaskDelay(pdMS_TO_TICKS(300)); esp_restart(); }
         else if (strcmp(cmd, "bootloader") == 0) { if (!reboot_into_bootloader()) emit_error("this chip cannot enter download mode from software"); }
-        else emit_error("unknown cmd; use get, set, restart or bootloader");
+        else if (strcmp(cmd, "light") == 0) handle_light(line);
+        else emit_error("unknown cmd; use get, set, restart, bootloader or light");
     }
 }
 
@@ -178,6 +196,11 @@ void serial_setup_start(void)
     return;
 #endif
     setvbuf(stdin, NULL, _IONBF, 0);
-    if (xTaskCreate(serial_setup_task, "serial_setup", 6144, NULL, 3, NULL) != pdPASS)
+    /* emit_info keeps some 3 KB on the stack and printf beneath it nearly as
+     * much again: the hello alone took 6.2 KB on the ESP32-S3, more than the
+     * 6 KB this once had, and what lay below the stack was the console's own
+     * lock, so the next read hung with the interrupts off and the board
+     * started again, over and over (10 Dec 2026). */
+    if (xTaskCreate(serial_setup_task, "serial_setup", 8192, NULL, 3, NULL) != pdPASS)
         ESP_LOGW(TAG, "could not start the serial setup task");
 }

@@ -12,3 +12,10 @@
 #include "panel/epd_panel.h"
 
 extern const epd_driver_t it8951_gray_driver;
+
+/* The native UI's way with the panel, on or off: the waveform temperature and
+ * the pixel-data clock a board gives for a device that draws its own screen
+ * (IT8951_UI_TEMP_C, IT8951_UI_DATA_HZ). Call it before epd_init(). It does
+ * nothing in a build without the native UI, and a build with it prints frames
+ * exactly as one without until this is called. */
+void it8951_gray_ui_mode(bool on);

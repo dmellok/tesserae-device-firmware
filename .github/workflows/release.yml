@@ -64,6 +64,22 @@ jobs:
           # Reflective LCD, not e-paper: first ST7305 target. Built blind;
           # listed as experimental on the site until a unit confirms it.
           - { env: waveshare-rlcd-42,         kind: waveshare_rlcd_42, chip: esp32s3 }
+          # A lit colour LCD that draws its own screen (the native UI), not
+          # e-paper. Seen on one revision 4 unit; experimental.
+          - { env: waveshare-esp32s3-touch-lcd-4, kind: waveshare_esp32s3_touch_lcd_4, chip: esp32s3 }
+          # Two more lit glasses on the same driver, built blind from published
+          # pins: neither has run on a unit. Listed as experimental on the site
+          # until one confirms it.
+          - { env: guition-esp32s3-4848s040,  kind: guition_esp32s3_4848s040, chip: esp32s3 }
+          - { env: elecrow-crowpanel-advance-70, kind: elecrow_crowpanel_advance_70, chip: esp32s3 }
+          # The CrowPanel 7.0 (the Basic one), built blind the same way from
+          # Elecrow's version 3.0 schematic. 4 MB of flash: the factory layout,
+          # one app slot and no updates over the air.
+          - { env: elecrow-crowpanel-70,      kind: elecrow_crowpanel_70, chip: esp32s3 }
+          # The same kind of lit glass on an ESP32-P4, 8" 1280x800, with an
+          # ESP32-C6 for Wi-Fi (ESP-Hosted). Seen on one sample; experimental.
+          # The P4's bootloader sits at 0x2000 (see Merge + hash).
+          - { env: seeed-reterminal-d1001,    kind: seeed_reterminal_d1001, chip: esp32p4 }
           - { env: xiao-epaper-75,            kind: xiao_epaper_75, chip: esp32s3 }
           - { env: xiao-epaper-75-bwr,        kind: xiao_epaper_75_bwr, chip: esp32s3 }
           - { env: xiao-epaper-75-c3,         kind: xiao_epaper_panel_75_c3, chip: esp32c3 }
@@ -104,6 +120,11 @@ jobs:
           - { env: xteink-x4,                 kind: xteink_x4, chip: esp32c3, app_only: true, app_parts: 'ota_data_initial.bin:0xe000 firmware.bin:0x10000' }
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The renderer and its LVGL, for the envs that build them: the
+          # Sticky's and the E1003's firmware carry the native UI, and the lit
+          # glasses draw nothing else.
+          submodules: ${{ (matrix.env == 'seeed-reterminal-sticky' || matrix.env == 'seeed-reterminal-e1003' || matrix.env == 'waveshare-esp32s3-touch-lcd-4' || matrix.env == 'guition-esp32s3-4848s040' || matrix.env == 'elecrow-crowpanel-advance-70' || matrix.env == 'elecrow-crowpanel-70' || matrix.env == 'seeed-reterminal-d1001') && 'recursive' || 'false' }}
 
       - uses: actions/setup-python@v5
         with:
@@ -173,9 +194,12 @@ jobs:
           # "invalid header" forever if the image was merged at 0x0 (v1.32.0
           # shipped the first classic-ESP32 target that way). Match what the
           # IDF build's flasher_args.json uses for the chip.
+          # The ESP32-P4 keeps its first two sectors for flash encryption and
+          # reads its bootloader at 0x2000; merged at 0x0 it would not start.
           case '${{ matrix.chip }}' in
-            esp32) boot_off='0x1000' ;;
-            *)     boot_off='0x0' ;;
+            esp32)   boot_off='0x1000' ;;
+            esp32p4) boot_off='0x2000' ;;
+            *)       boot_off='0x0' ;;
           esac
           if [ -f "$b/ota_data_initial.bin" ]; then
             python -m esptool --chip "${{ matrix.chip }}" merge_bin -o "$bin" \
@@ -201,6 +225,7 @@ jobs:
             esp32s3) family='ESP32-S3' ;;
             esp32c3) family='ESP32-C3' ;;
             esp32c6) family='ESP32-C6' ;;
+            esp32p4) family='ESP32-P4' ;;
             esp32) family='ESP32' ;;
             *) echo "no chipFamily mapping for '${{ matrix.chip }}'" >&2; exit 1 ;;
           esac
@@ -238,6 +263,7 @@ jobs:
             esp32s3) family='ESP32-S3' ;;
             esp32c3) family='ESP32-C3' ;;
             esp32c6) family='ESP32-C6' ;;
+            esp32p4) family='ESP32-P4' ;;
             esp32) family='ESP32' ;;
             *) echo "no chipFamily mapping for '${{ matrix.chip }}'" >&2; exit 1 ;;
           esac
