@@ -90,6 +90,8 @@
 #  include "waveshare_esp32s3_touch_lcd_4.h"
 #elif defined(TESSERAE_BOARD_ELECROW_CROWPANEL_ADVANCE_70)
 #  include "elecrow_crowpanel_advance_70.h"
+#elif defined(TESSERAE_BOARD_ELECROW_CROWPANEL_70)
+#  include "elecrow_crowpanel_70.h"
 #elif defined(TESSERAE_BOARD_GUITION_ESP32S3_4848S040)
 #  include "guition_esp32s3_4848s040.h"
 #elif defined(TESSERAE_BOARD_SEEED_RETERMINAL_D1001)

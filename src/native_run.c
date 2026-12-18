@@ -43,6 +43,7 @@
 #include "native_net.h"
 #include "native_scene.h"
 #include "native_store.h"
+#include "ota_install.h"
 #ifdef PANEL_DRIVER_SSD1677_GRAY
 #include "panel/drivers/ssd1677_gray.h"
 #endif
@@ -178,6 +179,13 @@ static int s_tap_x, s_tap_y;
 
 #define LINGER_DEFAULT_S 20     /* awake this long after a touch when the server names no time */
 #define SETTLE_WAIT_MS 25000    /* a wake with no server waits this long before sleeping anyway */
+/* A firmware update is downloaded by the network task before it asks for
+ * anything else, and takes a minute or more. While one runs, the waits below
+ * for the server and for the page's pictures do not count down: sleeping
+ * would cut the download, at every wake, and printing would put the page on
+ * the glass without its pictures. The download has its own timeout; this is
+ * the longest a wake is kept up for one whatever it does. */
+#define INSTALL_WAIT_MS 600000
 
 static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
 static uint32_t tick(void) { return (uint32_t)now_ms(); }
@@ -801,12 +809,18 @@ bool native_run(int woke_key)
     else ESP_LOGW(TAG, "no server or token: the built-in scene stays");
 
     const int64_t started_ms = now_ms();
-    bool woke_handled = false;
+    int64_t wait_from_ms = started_ms;   /* the waits for the server count from here */
+    bool woke_handled = false, installing = false;
     for (;;) {
         if (from_net) take_messages(from_net);
+        if (ota_install_in_progress() && now_ms() - started_ms < INSTALL_WAIT_MS) {
+            if (!installing) ESP_LOGI(TAG, "a firmware update is being downloaded: awake until it ends");
+            installing = true;
+            wait_from_ms = now_ms();
+        }
         int64_t d0 = now_ms();
         uint32_t wait = lv_timer_handler();
-        if (s_first && s_pictures_out > 0 && online && now_ms() - started_ms < PICTURES_WAIT_MS) {
+        if (s_first && s_pictures_out > 0 && online && now_ms() - wait_from_ms < PICTURES_WAIT_MS) {
             /* The first picture of the page waits for its pictures. */
         } else if (s_dirty && s_round_done && now_ms() - s_last_down_ms < TOUCH_HOLD_MS &&
                    now_ms() - s_down_since_ms < TAP_PRINT_HOLD_MS) {
@@ -872,7 +886,7 @@ bool native_run(int woke_key)
         if (!c->always_on && !s_first && !s_dirty && !owed && now_ms() - s_last_print_ms > 1200 && !powered) {
             const int64_t linger_ms = 1000LL * (c->touch_linger_s > 0 ? c->touch_linger_s : LINGER_DEFAULT_S);
             const bool heard = online ? native_net_settled() : true;
-            const bool waited = now_ms() - started_ms > SETTLE_WAIT_MS;
+            const bool waited = now_ms() - wait_from_ms > SETTLE_WAIT_MS;
             const bool idle = !s_user || now_ms() - s_touched_ms > linger_ms;
             if (idle && (heard || waited)) go_to_sleep(heard ? "the server has been heard" : "no answer from the server");
         }

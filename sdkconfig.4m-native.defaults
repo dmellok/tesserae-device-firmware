@@ -1,0 +1,10 @@
+# 4 MB flash overlay for an S3 R8 board that runs the native UI (the Elecrow
+# CrowPanel 7.0, ESP32-S3-WROOM-1-N4R8). Layered last, so the flash size and
+# the table it names win over the 16 MB defaults. One app and the scene
+# partition: no second slot, so sdkconfig.ota.defaults is left out (no
+# rollback without a slot to go back to), and so is
+# sdkconfig.coredump.defaults (the table has no room for a dump).
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="4MB"
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_4m_native.csv"

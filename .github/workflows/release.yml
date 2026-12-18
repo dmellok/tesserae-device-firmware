@@ -72,6 +72,10 @@ jobs:
           # until one confirms it.
           - { env: guition-esp32s3-4848s040,  kind: guition_esp32s3_4848s040, chip: esp32s3 }
           - { env: elecrow-crowpanel-advance-70, kind: elecrow_crowpanel_advance_70, chip: esp32s3 }
+          # The CrowPanel 7.0 (the Basic one), built blind the same way from
+          # Elecrow's version 3.0 schematic. 4 MB of flash: the factory layout,
+          # one app slot and no updates over the air.
+          - { env: elecrow-crowpanel-70,      kind: elecrow_crowpanel_70, chip: esp32s3 }
           # The same kind of lit glass on an ESP32-P4, 8" 1280x800, with an
           # ESP32-C6 for Wi-Fi (ESP-Hosted). Seen on one sample; experimental.
           # The P4's bootloader sits at 0x2000 (see Merge + hash).
@@ -124,7 +128,7 @@ jobs:
           # The renderer and its LVGL, for the envs that build them: the
           # Sticky's and the E1003's firmware carry the native UI, and the lit
           # glasses draw nothing else.
-          submodules: ${{ (matrix.env == 'seeed-reterminal-sticky' || matrix.env == 'seeed-reterminal-e1003' || matrix.env == 'waveshare-esp32s3-touch-lcd-4' || matrix.env == 'guition-esp32s3-4848s040' || matrix.env == 'elecrow-crowpanel-advance-70' || matrix.env == 'seeed-reterminal-d1001') && 'recursive' || 'false' }}
+          submodules: ${{ (matrix.env == 'seeed-reterminal-sticky' || matrix.env == 'seeed-reterminal-e1003' || matrix.env == 'waveshare-esp32s3-touch-lcd-4' || matrix.env == 'guition-esp32s3-4848s040' || matrix.env == 'elecrow-crowpanel-advance-70' || matrix.env == 'elecrow-crowpanel-70' || matrix.env == 'seeed-reterminal-d1001') && 'recursive' || 'false' }}
 
       - uses: actions/setup-python@v5
         with:
