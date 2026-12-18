@@ -628,6 +628,43 @@ esptool --chip esp32s3 --port <PORT> --baud 460800 write-flash --flash-size dete
   fails); flash with `--no-stub` (the env pins this via `upload_flags`).
 - App logs (and panic backtraces) come out the CH340/UART0 at 115200.
 
+### Xteink X4 buttons
+
+Hold the reader upright with the screen facing you. In **Devices → Controls →
+Button map**, use these names for short presses.
+
+| Position | Button names in physical order |
+| --- | --- |
+| Below the screen, left to right | `back`, `refresh` (Confirm), `left`, `right` |
+| Side, top to bottom | `up`, `down` |
+| Power | `power` |
+
+Earlier builds sent `right` for Power. A Tesserae server from 0.579.0
+advances the rotation on `power` by default, so a Power press goes on to the
+next step as before. On an older server, add `"power": "rotate_next"` to
+your map. If you had customised
+`right` for Power, move that action to `power`. The physical Right key now
+sends `right`. This example extends the server defaults for `left`, `right`
+and `refresh` on a device with a rotation.
+
+```json
+{
+  "power": "rotate_next",
+  "back": "step:0",
+  "up": "rotate_prev",
+  "down": "rotate_next"
+}
+```
+
+Only Power wakes the reader from deep sleep. Set **Button wake window** to
+10 or 30 seconds to use the other six keys after waking it. Wait for the
+display to finish refreshing between presses. Holding Power still controls
+maintenance and factory reset.
+
+For continuous polling on a powered reader, enable **Stay awake** in the
+device settings. A USB connection alone can leave the device in the
+development restart loop, which does not poll the keys.
+
 ### Flashing the Xteink X4
 
 The X4 keeps its **factory bootloader** and takes the app alone, at `0x10000`:

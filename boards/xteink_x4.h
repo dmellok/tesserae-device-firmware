@@ -87,19 +87,12 @@
 #define BOARD_BATTERY_ADC_CHANNEL  ADC_CHANNEL_0
 #define BOARD_BATTERY_DIVIDER      2
 
-/* The power button is the only real GPIO key, and it is inside GPIO0-5, the
- * pads the C3 can wake from deep sleep on. The six nav keys are not GPIOs at
- * all -- they sit on ADC resistor ladders (GPIO1, GPIO2) read by voltage band,
- * which buttons.h has no backend for. */
-#define BOARD_BTN_REFRESH_PIN  3    /* power button, active-low */
-
-/* ...reported as "right", not "refresh". The names are conventions the server
- * maps to actions, and Tesserae's built-in map binds "right" to rotate_next
- * while "refresh" only re-renders the step already up. On a one-key panel
- * showing a rotation, advance is the useful gesture -- and this way a stock
- * server needs no per-device button map. Set to "refresh" to get a re-render
- * instead. Confirmed: a press logs `trigger=right spec=rotate_next -> step=1`. */
-#define BOARD_BTN_REFRESH_WIRE_NAME  "right"
+/* Only Power wakes from deep sleep. Preserve its maintenance gestures,
+ * but give it a distinct event so the front Right can use "right". */
+#define BOARD_BTN_REFRESH_PIN  3
+#define BOARD_BTN_REFRESH_WIRE_NAME  "power"
+#define BOARD_BTN_REFRESH_LABEL  "Power"
+#define BOARD_X4_ADC_KEYS 1
 
 /* GPIO13 gates the battery MOSFET. Most units self-latch through a pull once
  * the button bridges the rail, but at least one field revision does not and
