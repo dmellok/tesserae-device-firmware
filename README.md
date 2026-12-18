@@ -638,8 +638,10 @@ Button map**, use these names for short presses.
 | Side, top to bottom | `up`, `down` |
 | Power | `power` |
 
-Earlier builds sent `right` for Power. To keep advancing the rotation on a
-Power press, add `"power": "rotate_next"` to your map. If you had customised
+Earlier builds sent `right` for Power. A Tesserae server from 0.579.0
+advances the rotation on `power` by default, so a Power press goes on to the
+next step as before. On an older server, add `"power": "rotate_next"` to
+your map. If you had customised
 `right` for Power, move that action to `power`. The physical Right key now
 sends `right`. This example extends the server defaults for `left`, `right`
 and `refresh` on a device with a rotation.
