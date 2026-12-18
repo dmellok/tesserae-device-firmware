@@ -111,10 +111,7 @@ static uint8_t *s_frame;  /* EPD_BUF_BYTES, what the panel takes */
  * panel whose quick waveform is fit to use. */
 #define IT8951_QUICK_FIRST 0
 #ifdef PANEL_DRIVER_IT8951_GRAY
-/* The same picture in black and white alone. This controller's quick waveform
- * takes only those two, and its grey one is slow: so a change that has greys
- * in it is first printed from here, at once, and its greys follow when the
- * glass has come to rest. A tap is answered in the quick one's time. */
+/* Only the A2 waveform needs a black-and-white copy of the picture. */
 static uint8_t *s_bw;
 #define GREYS_AFTER_MS 700
 #endif
@@ -218,7 +215,7 @@ static bool scene_upright(const char *json)
 }
 
 #ifdef PANEL_DRIVER_IT8951_GRAY
-/* Read off the text like the orientation, before the renderer has it. */
+/* Select the waveform once the scene has been accepted. */
 static void glass_for(const char *json)
 {
     static const char *NAMES[] = {"\"quick\"", "\"quick-only\"", "\"quickest\"", "\"quickest-only\"", "\"clean\""};
@@ -228,6 +225,20 @@ static void glass_for(const char *json)
         at += strlen("\"glass\"");
         while (*at == ' ' || *at == ':' || *at == '\n' || *at == '\t') at++;
         for (int i = 0; i < 5; i++) if (strncmp(at, NAMES[i], strlen(NAMES[i])) == 0) glass = i;
+    }
+    /* Leave the extra 1.25 MiB on the E1003 for pictures unless this
+     * scene uses A2. A new scene redraws the page before its first print. */
+    const bool a2 = glass == GLASS_QUICKEST || glass == GLASS_QUICKEST_ONLY;
+    if (a2 && !s_bw) {
+        s_bw = heap_caps_malloc(EPD_BUF_BYTES, TESSERAE_FB_CAPS);
+        if (s_bw) memset(s_bw, 0xff, EPD_BUF_BYTES);
+        else {
+            ESP_LOGW(TAG, "no memory for the A2 preview; using quick greys");
+            glass = GLASS_QUICK;
+        }
+    } else if (!a2 && s_bw) {
+        free(s_bw);
+        s_bw = NULL;
     }
     if (glass != s_glass) ESP_LOGI(TAG, "glass: %s", NAMES[glass]);
     s_glass = glass;
@@ -239,7 +250,6 @@ static void glass_for(const char *json) { (void)json; }
 /* Turn the glass for a scene. True when that changed anything. */
 static bool turn_for(const char *json)
 {
-    glass_for(json);
     const int turn = scene_upright(json) ? TURN_STANDING : TURN_LYING;
     if (turn == s_turn && s_ui_w) return false;
     s_turn = turn;
@@ -499,14 +509,16 @@ static void take_messages(QueueHandle_t queue)
         } else if (msg.kind == NATIVE_MSG_IMAGE) {
             if (s_pictures_out > 0) s_pictures_out--;
             const int w = msg.n >> 16, h = msg.n & 0xFFFF;
-            if (msg.b && !tn_set_image(s_tn, msg.a, w, h, (const uint8_t *)msg.b))
+            if (msg.b && !tn_take_image(s_tn, msg.a, w, h, (uint8_t *)msg.b))
                 ESP_LOGW(TAG, "picture %s %dx%d was not taken", msg.a, w, h);
+            msg.b = NULL;   /* tn_take_image owns the pixels even on failure. */
         } else if (msg.kind == NATIVE_MSG_SCENE) {
             char err[96];
             int64_t t0 = now_ms();
             s_pictures_out = 0;   /* the old page's pictures are no longer waited for */
             turn_for(msg.a);
             if (tn_load(s_tn, msg.a, err, sizeof err)) {
+                glass_for(msg.a);
                 s_scene_crc = native_store_crc(msg.a, strlen(msg.a));
                 ESP_LOGI(TAG, "scene from the server built in %lld ms", now_ms() - t0);
             } else {
@@ -711,14 +723,6 @@ bool native_run(int woke_key)
     }
     memset(s_luma, 0xFF, (size_t)UI_W * UI_H);
     memset(s_frame, 0xFF, EPD_BUF_BYTES);
-#ifdef PANEL_DRIVER_IT8951_GRAY
-    s_bw = heap_caps_malloc(EPD_BUF_BYTES, TESSERAE_FB_CAPS);
-    if (!s_bw) {
-        ESP_LOGE(TAG, "no memory for the picture");
-        while (1) vTaskDelay(pdMS_TO_TICKS(1000));
-    }
-    memset(s_bw, 0xFF, EPD_BUF_BYTES);
-#endif
 
     /* From here on the panel is the UI's: its short partials and its bus rate
      * on the Sticky, its waveform temperature and data clock on the E1003. */
@@ -792,6 +796,7 @@ bool native_run(int woke_key)
     const bool online = native_net_configured();
     if (s_tn && s_woke && s_kept_values_len) tn_set_values_json(s_tn, s_kept_values);
     bool loaded = s_tn && kept && tn_load(s_tn, kept, err, sizeof err);
+    if (loaded) glass_for(kept);
     if (kept && !loaded) { ESP_LOGW(TAG, "the kept scene was refused: %s", err); s_scene_crc = 0; }
     free(kept);
     if (!loaded) { s_scene_crc = 0; s_woke = false; }

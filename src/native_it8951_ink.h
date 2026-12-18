@@ -11,7 +11,7 @@ typedef struct {
 typedef struct {
     const uint8_t *luma;
     uint8_t *gray;
-    uint8_t *mono;
+    uint8_t *mono;   /* NULL unless the scene needs a black-and-white A2 preview. */
     int width, height;
     int turn;
 } native_it8951_frame_t;
@@ -21,7 +21,7 @@ typedef struct {
     bool has_gray;
 } native_it8951_update_t;
 
-/* Draw a canvas rectangle into the two 4bpp panel buffers. The returned
+/* Draw a canvas rectangle into the packed 4bpp panel buffers. The returned
  * rectangle is in panel coordinates and has x2 < x1 when no ink changed. */
 native_it8951_update_t native_it8951_pack(const native_it8951_frame_t *frame,
                                          native_ink_area_t redraw);

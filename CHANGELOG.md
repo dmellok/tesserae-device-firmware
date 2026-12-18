@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 - A panel that will not come up no longer restarts the board over and over. Every paint asked for the panel's port with a check that panicked on failure, so a board whose panel power did not answer (a T5 4.7" S3 V2.4 running the T5 S3 Pro build: `PCA9535 at 0x20 did not answer`) fetched its frame, panicked, restarted and did it again each minute. The failure is now logged and reported on `/status` as a paint failure (`init_failed`), the paint is skipped without keeping the frame's ETag, and the board sleeps as usual. The bench self-tests halt with the reason. A board set to draw its own screen (native UI) falls back to the frame cycle for that wake, so the failure reaches the server on `/status` (which can switch the board out of native mode) and the board sleeps the firmware's usual way, with its key and touch wake armed.
+- Large photos could be missing from a Native Screen on the reTerminal E1003 or Sticky when there was too little memory for a second copy. The E1003 also leaves about 1.25 MiB more for pictures unless the scene requests a black-and-white A2 preview. If that preview does not fit, the screen uses quick greys.
 
 ## [1.73.1] - 2026-12-14
 
