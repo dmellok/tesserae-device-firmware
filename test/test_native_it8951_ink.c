@@ -119,11 +119,39 @@ static void test_monochrome_then_gray(void)
     assert(erase.has_gray);
 }
 
+/* Grey waveforms need only one packed frame. Skipping the A2 preview must
+ * leave both the pixels and the partial refresh decision unchanged. */
+static void test_gray_only(int turn)
+{
+    uint8_t luma[WIDTH * HEIGHT], gray[FRAME_BYTES], mono[FRAME_BYTES], gray_only[FRAME_BYTES];
+    const native_it8951_frame_t both = {luma, gray, mono, WIDTH, HEIGHT, turn};
+    const native_it8951_frame_t single = {luma, gray_only, NULL, WIDTH, HEIGHT, turn};
+    const int w = turn ? HEIGHT : WIDTH, h = turn ? WIDTH : HEIGHT;
+    const native_ink_area_t full = {0, 0, w - 1, h - 1}, patch = {1, 2, 7, 5};
+    memset(gray, 0xff, sizeof gray);
+    memset(gray_only, 0xff, sizeof gray_only);
+    memset(mono, 0xff, sizeof mono);
+    for (int i = 0; i < w * h; i++) luma[i] = (uint8_t)(i * 37);
+    for (int pass = 0; pass < 3; pass++) {
+        if (pass == 1) luma[3 * w + 5] ^= 0xff;
+        const native_ink_area_t area = pass == 0 ? full : patch;
+        const native_it8951_update_t expected = native_it8951_pack(&both, area);
+        const native_it8951_update_t actual = native_it8951_pack(&single, area);
+        expect_area(actual.changed, expected.changed);
+        assert(actual.has_gray == expected.has_gray);
+        assert(memcmp(gray_only, gray, sizeof gray) == 0);
+        assert((actual.changed.x1 > actual.changed.x2) == (pass == 2));
+    }
+}
+
 int main(void)
 {
     test_changed_digit();
     test_portrait_gray_step();
     test_monochrome_then_gray();
-    puts("native_it8951_ink: digit, portrait, and monochrome update checks passed");
+    test_gray_only(0);
+    test_gray_only(90);
+    test_gray_only(270);
+    puts("native_it8951_ink: digit, portrait, monochrome and grey-only checks passed");
     return 0;
 }
