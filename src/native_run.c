@@ -781,7 +781,7 @@ bool native_run(int woke_key)
 
     tn_host_t host = {.action = on_action, .local_time = local_time, .image_wanted = on_image_wanted};
 #ifdef PANEL_DRIVER_SSD1677_GRAY
-    if (ssd1677_gray_is_ssd2677()) {
+    if (ssd1677_gray_is_ssd2677() && !ssd1677_gray_partial_greys()) {
         s_inks = 2;
         ESP_LOGW(TAG, "SSD2677: black and white, so its partial refresh can be used");
     }

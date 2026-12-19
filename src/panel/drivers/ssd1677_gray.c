@@ -131,8 +131,8 @@ static bool s_port_inited = false;
  *
  *   SSD1677_FAST_PARTIAL  the driver's own short waveform (see "fast partial"
  *                         below), which also makes greys.
- *   EPD_SSD2677_PARTIAL   the later controller's two-tone partial, which is
- *                         safe only where the whole frame is black and white.
+ *   EPD_SSD2677_PARTIAL   the later controller's partial: a waveform of this
+ *                         driver's own that keeps and makes greys.
  *   SSD1677_UI_SPI_HZ     the bus rate while the UI runs; a partial's time is
  *                         mostly sending its window.
  *
@@ -146,6 +146,22 @@ static bool s_port_inited = false;
 #endif
 #ifndef EPD_SSD2677_PARTIAL
 #define EPD_SSD2677_PARTIAL 0
+#endif
+#ifdef EPD_BENCH
+/* Bench only: pulse lengths set over the serial bench, 0 = the driver's own.
+ * 0..4 SSD2677 light, dark, black, white, whiten; 5..7 SSD1677 step 1,
+ * light, dark. */
+int epd_bench_knob[8];
+#define BENCH_KNOB(i, own) (epd_bench_knob[i] > 0 ? epd_bench_knob[i] : (own))
+#else
+#define BENCH_KNOB(i, own) (own)
+#endif
+
+/* The SSD2677's partial that keeps and makes greys (see "the grey partial" in
+ * the SSD2677 section). It replaces the two-tone one wherever that is on. Set
+ * to 0 to get the two-tone partial back. */
+#ifndef EPD_SSD2677_GREY_PARTIAL
+#define EPD_SSD2677_GREY_PARTIAL 1
 #endif
 #if defined(NATIVE_UI) && !defined(EPD_MONO)
 #  define UI_MODE_BUILT 1
@@ -175,15 +191,18 @@ static int  s_spi_hz = EPD_SPI_HZ;
 #include "sht4x.h"
 #endif
 
-/* The SSD2677's two-tone partial is OFF. Its polarity is right, but on glass
- * (#71) the first partial after a 4-gray paint also drove every pixel outside
- * the rect: one mid grey went to black and the other lightened, across the
- * whole panel. Seeed's driver only runs this waveform over 1bpp content, so
- * it has no answer for greys. Until there is one, a partial request on this
- * controller is a full 4-gray repaint (about 1.3 s) and partial_rect_safe()
- * says so. Set EPD_SSD2677_PARTIAL to 1 to get the two-tone path back on the
- * bench. The native UI turns it on for itself (s_s26_partial), because it
- * keeps the whole frame black and white on this controller. */
+/* The SSD2677's own partial waveform is not used for a frame with greys. Its
+ * polarity is right, but on glass (#71) the first partial after a 4-gray
+ * paint also drove every pixel outside the rect: one mid grey went to black
+ * and the other lightened, across the whole panel. Read back from the
+ * controller, that waveform has no code that leaves a pixel alone. A frame
+ * firmware therefore answers a partial request on this controller with a
+ * full 4-gray repaint (about 1.3 s) and partial_rect_safe() says so. The
+ * native UI turns partials on for itself (s_s26_partial) and gets the grey
+ * partial, a waveform of this driver's own that does have such a code: see
+ * "the grey partial" in the SSD2677 section. EPD_SSD2677_PARTIAL=1 turns
+ * partials on for good, for the bench, and EPD_SSD2677_GREY_PARTIAL=0 puts
+ * the controller's own two-tone partial back in its place. */
 
 enum { IC_UNKNOWN = 0, IC_SSD1677 = 1, IC_SSD2677 = 2 };
 static uint8_t s_ic = IC_UNKNOWN;
@@ -200,6 +219,9 @@ static void ssd2677_display(const uint8_t *image);
 static void ssd2677_clear(uint8_t color);
 #if S26_PARTIAL_BUILT
 static void ssd2677_partial_two_tone(const uint8_t *image, int x, int y, int w, int h);
+#if EPD_SSD2677_GREY_PARTIAL
+static void ssd2677_partial_grey(const uint8_t *image, int x, int y, int w, int h);
+#endif
 #endif
 static void ssd2677_sleep_cmds(void);
 #  define IS_SSD2677() (s_ic == IC_SSD2677)
@@ -615,11 +637,12 @@ static void fast_power_settled(void)
 {
     if (s_power_down_pending) { wait_idle(); s_power_down_pending = false; }
 }
-#if FAST_PARTIAL_BUILT
+#if FAST_PARTIAL_BUILT || S26_PARTIAL_BUILT
 /* What the glass shows, two bits a pixel in the frame's own layout: the fast
- * partial has to know a pixel's grey, not only its light or dark half, to
- * tell what to drive. Kept with the shadow and valid when it is. */
-static uint8_t *s_shown;
+ * partial (and the SSD2677's grey partial) has to know a pixel's grey, not
+ * only its light or dark half, to tell what to drive. Kept with the shadow
+ * and valid when it is. */
+static uint8_t *s_shown __attribute__((unused));
 #endif
 static void shadow_rebuild(const uint8_t *image);
 #endif
@@ -656,6 +679,11 @@ void ssd1677_gray_ui_mode(bool on)
 
 bool ssd1677_gray_partial_greys(void)
 {
+#if EPD_HAVE_SSD2677 && S26_PARTIAL_BUILT
+    if (IS_SSD2677()) return s_s26_partial && EPD_SSD2677_GREY_PARTIAL;
+#elif EPD_HAVE_SSD2677
+    if (IS_SSD2677()) return false;
+#endif
 #if FAST_PARTIAL_BUILT
     return s_fast_partial;
 #else
@@ -1352,19 +1380,43 @@ static void set_ram_window(int cx0, int cx1, int cy0, int cy1)
  * reTerminal Sticky against the greys of the panel's own waveform), follow
  * Tessera's SSD1677 grey-parts driver (github.com/MaxGramser/
  * homeassistant_espscreen, components/paper_glass/grey_parts.h, AGPL-3.0).
- * The frame counts of step 1 are this driver's own, tuned by eye on a unit
- * (2026-12-02: 16 and 16 gave a black as black as a full refresh's, a clean
- * white and no ghosting over repeated toggles).
+ * The frame counts of step 1 are this driver's own.
+ *
+ * What a code drives in a waveform's LAST frame it goes on driving after the
+ * waveform, for as long as the controller keeps its voltages up: until the
+ * next step starts or the power-down ends. Measured with a camera on a unit
+ * (2026-12-18, 27 C, black 0 and white 1 as a full refresh leaves them):
+ *
+ *   - a grey pulse that ended on the last frame overshot by far (5 frames
+ *     towards black gave 0.15 where 4 gave 0.88), so step 2 ends with a frame
+ *     in which nothing is driven. With it, 5 frames give a light grey of
+ *     0.74 to 0.80 (full refresh 0.80) and 4 a dark grey of 0.27 to 0.33
+ *     (0.37; 5 frames gave 0.45).
+ *   - step 1 is helped by it. Alone, 8 to 16 frames all end at black 0.01 to
+ *     0.08 and white 0.90 to 0.95, so it runs 12. With step 2 to follow, how
+ *     much help it got depended on how long the codes of step 2 took to
+ *     send, and the dark grey moved with it. So there it ends on an undriven
+ *     frame too and runs 32, which reaches black by itself.
+ *
+ * Known gap: a dark grey on a pixel that is black already is pulsed from a
+ * black that has sat, and comes out too dark (about 0.2). Driving that black
+ * again first made it worse (0.10).
  *
  * Greys made by a pulse are a little less even than a full refresh's. Not
- * temperature compensated. Unverified off the bench, which is why it is
- * opt-in. */
+ * temperature compensated. */
 #if FAST_PARTIAL_BUILT
+/* Step 1 when step 2 follows it. 32 and not 24: on a unit warming from 15
+ * to 26 C, black to white read 0.82 cold and 0.95 warm at 24 frames, 0.91
+ * and 0.99 at 32, for 41 ms. */
 #ifndef SSD1677_FAST_BLACK_FRAMES
-#define SSD1677_FAST_BLACK_FRAMES 16
+#define SSD1677_FAST_BLACK_FRAMES 32
 #endif
 #ifndef SSD1677_FAST_WHITE_FRAMES
-#define SSD1677_FAST_WHITE_FRAMES 16
+#define SSD1677_FAST_WHITE_FRAMES 32
+#endif
+/* Step 1 when it is the whole update, black and white alike. */
+#ifndef SSD1677_FAST_ENDS_ONLY_FRAMES
+#define SSD1677_FAST_ENDS_ONLY_FRAMES 12
 #endif
 #ifndef SSD1677_FAST_LIGHT_FRAMES
 #define SSD1677_FAST_LIGHT_FRAMES 5
@@ -1388,15 +1440,18 @@ static void set_ram_window(int cx0, int cx1, int cy0, int cy1)
 
 /* Load a waveform that drives code 1 towards black and code 2 towards white
  * for the given numbers of frames, and refresh with it. */
-static void fast_refresh(int black, int white, uint8_t update, const char *what)
+static void fast_refresh(int black, int white, bool rest, uint8_t update, const char *what)
 {
     uint8_t lut[FAST_LUT_BYTES];
     memset(lut, 0, sizeof lut);
-    if (black > FAST_MAX_FRAMES) black = FAST_MAX_FRAMES;
-    if (white > FAST_MAX_FRAMES) white = FAST_MAX_FRAMES;
+    if (black > FAST_MAX_FRAMES - 1) black = FAST_MAX_FRAMES - 1;
+    if (white > FAST_MAX_FRAMES - 1) white = FAST_MAX_FRAMES - 1;
     for (int f = 0; f < black; f++) lut[10 + f / 4] |= (uint8_t)(1 << (6 - 2 * (f % 4)));
     for (int f = 0; f < white; f++) lut[20 + f / 4] |= (uint8_t)(2 << (6 - 2 * (f % 4)));
-    const int frames = black > white ? black : white;
+    /* `rest`: one more frame in which nothing is driven. Whatever a code
+     * drives in the waveform's last frame, it goes on driving while the
+     * controller keeps its voltages up afterwards, for as long as that is. */
+    const int frames = (black > white ? black : white) + (rest ? 1 : 0);
     for (int f = 0; f < frames; f++) lut[50 + (f / 4) * 5 + f % 4] = 1;
     for (int i = 100; i < 105; i++) lut[i] = 0x8f;
 
@@ -1427,64 +1482,105 @@ static void fast_zero_window(int cx0, int cx1, int cy0, int cy1)
     }
 }
 
-/* One pixel of the shown frame, at controller coordinates (scan_px's inverse). */
-static inline void shown_put(int cx, int cy, uint8_t level)
+/* What each pixel of the window is to be driven with, a byte a pixel in the
+ * controller's order: bit 0 towards black in step 1, bit 1 towards white in
+ * step 1, bit 2 the light grey's pulse (towards black) in step 2, bit 3 the
+ * dark grey's (towards white). Zero for a pixel that stays as it is. Sorted
+ * once, in the frame's own order where four pixels that stay cost one
+ * compare, and then sent as planes: walking the frame pixel by pixel for each
+ * plane took 1.7 s of a 480 x 640 update, against 0.2 s of driving. */
+#define FAST_K1 1
+#define FAST_W1 2
+#define FAST_L2 4
+#define FAST_D2 8
+
+/* The frame rect a controller window covers. */
+static void fast_frame_rect(int cx0, int cx1, int cy0, int cy1, int *fx0, int *fx1, int *fy0, int *fy1)
 {
-    const int my = mirror_y(cy);
+    const int my0 = EPD_MIRROR_Y ? EPD_PANEL_SCAN_H - cy1 : cy0, my1 = EPD_MIRROR_Y ? EPD_PANEL_SCAN_H - cy0 : cy1;
 #if EPD_SSD1677_TRANSPOSE
-    const int fx = my, fy = cx;
+    *fx0 = my0; *fx1 = my1; *fy0 = cx0; *fy1 = cx1;
 #else
-    const int fx = cx, fy = my;
+    *fx0 = cx0; *fx1 = cx1; *fy0 = my0; *fy1 = my1;
 #endif
-    uint8_t *b = s_shown + (size_t)fy * (EPD_WIDTH / 4) + (fx >> 2);
-    const int shift = (3 - (fx & 3)) * 2;
-    *b = (uint8_t)((*b & ~(3 << shift)) | (level << shift));
 }
 
-/* Write the codes of one step into both planes of the window. Returns bit 0
- * when this step has a pixel to drive, and bit 1 when step 2 will have. */
-static int fast_write_codes(const uint8_t *image, int cx0, int cx1, int cy0, int cy1, int step)
+/* Returns NULL without memory. *found: bit 0 when step 1 has a pixel to
+ * drive, bit 1 when step 2 has. */
+static uint8_t *fast_sort(const uint8_t *image, int cx0, int cx1, int cy0, int cy1, int *found)
 {
-    const int nb = (cx1 - cx0) / 8;
-    int found = 0;
+    const int cw = cx1 - cx0;
+    uint8_t *kind = heap_caps_calloc(1, (size_t)cw * (cy1 - cy0), TESSERAE_FB_CAPS);
+    *found = 0;
+    if (!kind) return NULL;
+    int fx0, fx1, fy0, fy1;
+    fast_frame_rect(cx0, cx1, cy0, cy1, &fx0, &fx1, &fy0, &fy1);
+    for (int fy = fy0; fy < fy1; fy++) {
+        const uint8_t *a = s_shown + (size_t)fy * (EPD_WIDTH / 4), *b = image + (size_t)fy * (EPD_WIDTH / 4);
+        for (int fx = fx0; fx < fx1;) {
+            if (!(fx & 3) && fx + 4 <= fx1 && a[fx >> 2] == b[fx >> 2]) { fx += 4; continue; }
+            const int shift = (3 - (fx & 3)) * 2;
+            const uint8_t was = (uint8_t)((a[fx >> 2] >> shift) & 3), now = (uint8_t)((b[fx >> 2] >> shift) & 3);
+            if (was != now) {
+#if EPD_SSD1677_TRANSPOSE
+                const int cx = fy, cy = mirror_y(fx);
+#else
+                const int cx = fx, cy = mirror_y(fy);
+#endif
+                uint8_t k = 0;
+                if (now <= 1 && was != 0) k |= FAST_K1;
+                if (now >= 2 && was != 3) k |= FAST_W1;
+                if (now == 2) k |= FAST_L2;
+                if (now == 1) k |= FAST_D2;
+                kind[(size_t)(cy - cy0) * cw + (cx - cx0)] = k;
+                if (k & (FAST_K1 | FAST_W1)) *found |= 1;
+                if (k & (FAST_L2 | FAST_D2)) *found |= 2;
+            }
+            fx++;
+        }
+    }
+    return kind;
+}
+
+/* One step's codes into both planes of the window: 0x24 from `black`, 0x26
+ * from `white`, each a bit of the sorted bytes. */
+static void fast_write_codes(const uint8_t *kind, int cx0, int cx1, int cy0, int cy1, uint8_t black, uint8_t white)
+{
+    const int cw = cx1 - cx0, nb = cw / 8;
     for (int plane = 0; plane < 2; plane++) {
+        const uint8_t bit = plane == 0 ? black : white;
         set_ram_window(cx0, cx1 - 1, cy0, cy1 - 1);
         gpio_set_level(EPD_PIN_CS, 0);
         send_cmd(plane == 0 ? SSD_DTM1 : SSD_DTM2);
         for (int cy = cy0; cy < cy1; cy++) {
             uint8_t row[EPD_PANEL_SCAN_W / 8];
-            for (int b = 0; b < nb; b++) {
+            const uint8_t *k = kind + (size_t)(cy - cy0) * cw;
+            for (int b = 0; b < nb; b++, k += 8) {
                 uint8_t bits = 0;
-                for (int k = 0; k < 8; k++) {
-                    const int cx = cx0 + b * 8 + k;
-                    const uint8_t was = scan_px(s_shown, cx, cy), now = scan_px(image, cx, cy);
-                    bool black = false, white = false;   /* code 1, code 2 */
-                    if (was != now) {
-                        if (step == 1) {
-                            black = now <= 1 && was != 0;
-                            white = now >= 2 && was != 3;
-                            if (now == 1 || now == 2) found |= 2;
-                        } else {
-                            black = now == 2;   /* the light grey, from white */
-                            white = now == 1;   /* the dark grey, from black */
-                        }
-                    }
-                    bits = (uint8_t)((bits << 1) | ((plane == 0 ? black : white) ? 1 : 0));
-                }
+                for (int i = 0; i < 8; i++) bits = (uint8_t)((bits << 1) | ((k[i] & bit) ? 1 : 0));
                 row[b] = bits;
-                if (bits) found |= 1;
             }
             send_data(row, (size_t)nb);
         }
         gpio_set_level(EPD_PIN_CS, 1);
     }
-    return found;
 }
 
 /* The window in controller pixels, column range byte-aligned, ends exclusive. */
 static void ssd1677_partial_fast(const uint8_t *image, int cx0, int cx1, int cy0, int cy1)
 {
     int64_t t0 = esp_timer_get_time();
+    int found = 0;
+    uint8_t *kind = fast_sort(image, cx0, cx1, cy0, cy1, &found);
+    if (!kind) {
+        ESP_LOGW(TAG, "no memory for the fast partial; full repaint");
+        ssd1677_display(image);
+        return;
+    }
+    if (!found) { free(kind); return; }   /* the glass already shows it */
+    const bool greys = (found & 2) != 0;
+    int64_t t1 = esp_timer_get_time();
+
     bus_hold();
     fast_power_settled();
 
@@ -1494,47 +1590,65 @@ static void ssd1677_partial_fast(const uint8_t *image, int cx0, int cx1, int cy0
     s_ram_mono = false;
     s_ram_win.cx0 = cx0; s_ram_win.cx1 = cx1; s_ram_win.cy0 = cy0; s_ram_win.cy1 = cy1;
 
-    const int found = fast_write_codes(image, cx0, cx1, cy0, cy1, 1);
-    /* Step 2 always follows when a changed pixel is to be grey (bit 1), and
-     * it is what takes the voltages down again. */
-    if (found & 1)
-        fast_refresh(SSD1677_FAST_BLACK_FRAMES, SSD1677_FAST_WHITE_FRAMES, FAST_UPD_STAY, "fast partial, to the ends");
-    const bool greys = (found & 2) != 0;
+    if (found & 1) {
+        fast_write_codes(kind, cx0, cx1, cy0, cy1, FAST_K1, FAST_W1);
+        /* With step 2 to follow, step 1 is the longer one and ends on an
+         * undriven frame; see the note on a waveform's last frame above. */
+        if (greys)
+            fast_refresh(BENCH_KNOB(5, SSD1677_FAST_BLACK_FRAMES), BENCH_KNOB(5, SSD1677_FAST_WHITE_FRAMES), true, FAST_UPD_STAY,
+                         "fast partial, to the ends");
+        else
+            fast_refresh(SSD1677_FAST_ENDS_ONLY_FRAMES, SSD1677_FAST_ENDS_ONLY_FRAMES, false, FAST_UPD_STAY,
+                         "fast partial, to the ends");
+    }
     if (greys) {
-        fast_write_codes(image, cx0, cx1, cy0, cy1, 2);
+        fast_write_codes(kind, cx0, cx1, cy0, cy1, FAST_L2, FAST_D2);
         /* With the voltages already up from step 1, display alone. */
-        fast_refresh(SSD1677_FAST_LIGHT_FRAMES, SSD1677_FAST_DARK_FRAMES,
+        fast_refresh(BENCH_KNOB(6, SSD1677_FAST_LIGHT_FRAMES), BENCH_KNOB(7, SSD1677_FAST_DARK_FRAMES), true,
                      (found & 1) ? FAST_UPD_SHOW : FAST_UPD_STAY, "fast partial, greys");
     }
     /* Leave the window at the full panel for whatever paints next, before the
      * controller is busy again. */
     set_ram_window(0, EPD_PANEL_SCAN_W - 1, 0, EPD_PANEL_SCAN_H - 1);
-    if (found) {
+    {
         /* Voltages down, in the controller's own time. */
         static const uint8_t DOWN[] = {FAST_UPD_DOWN};
         cmd_data(SSD_UPD_CTRL, DOWN, sizeof DOWN);
         cmd_data(SSD_TRIGGER, NULL, 0);
         s_power_down_pending = true;
     }
+    bus_release();
 
-    /* What the glass shows now, for the next partial: the frame and the shadow. */
+    /* What the glass shows now, for the next partial: the shadow, then the frame. */
+    const int cw = cx1 - cx0;
     for (int cy = cy0; cy < cy1; cy++) {
+        const uint8_t *k = kind + (size_t)(cy - cy0) * cw;
         uint8_t *sh = s_shadow + (size_t)cy * SHADOW_STRIDE + cx0 / 8;
-        for (int cx = cx0; cx < cx1; cx += 8) {
-            uint8_t o = 0;
-            for (int k = 0; k < 8; k++) {
-                const uint8_t now = scan_px(image, cx + k, cy);
-                shown_put(cx + k, cy, now);
-                o = (uint8_t)((o << 1) | mono_bit_of_gray(now));
-            }
-            *sh++ = o;
+        for (int i = 0; i < cw; i++) {
+            if (!k[i]) continue;
+            const uint8_t m = (uint8_t)(0x80 >> (i & 7));
+            const bool light = (k[i] & (FAST_W1 | FAST_L2)) != 0;
+            if (SSD1677_PARTIAL_INVERT ? !light : light) sh[i >> 3] |= m;
+            else                                         sh[i >> 3] &= (uint8_t)~m;
+        }
+    }
+    free(kind);
+    int fx0, fx1, fy0, fy1;
+    fast_frame_rect(cx0, cx1, cy0, cy1, &fx0, &fx1, &fy0, &fy1);
+    for (int fy = fy0; fy < fy1; fy++) {
+        uint8_t *a = s_shown + (size_t)fy * (EPD_WIDTH / 4);
+        const uint8_t *b = image + (size_t)fy * (EPD_WIDTH / 4);
+        for (int fx = fx0; fx < fx1;) {
+            if (!(fx & 3) && fx + 4 <= fx1) { a[fx >> 2] = b[fx >> 2]; fx += 4; continue; }
+            const int shift = (3 - (fx & 3)) * 2;
+            a[fx >> 2] = (uint8_t)((a[fx >> 2] & ~(3 << shift)) | (b[fx >> 2] & (3 << shift)));
+            fx++;
         }
     }
 
-    bus_release();
     s_partial_since_full = true;
-    ESP_LOGI(TAG, "fast partial scan cols %d..%d rows %d..%d in %lld ms%s%s",
-             cx0, cx1 - 1, cy0, cy1 - 1, (long long)((esp_timer_get_time() - t0) / 1000),
+    ESP_LOGI(TAG, "fast partial scan cols %d..%d rows %d..%d: sorting %d ms, %d ms in all%s%s",
+             cx0, cx1 - 1, cy0, cy1 - 1, (int)((t1 - t0) / 1000), (int)((esp_timer_get_time() - t0) / 1000),
              (found & 1) ? "" : ", nothing to the ends", greys ? ", greys" : "");
 }
 #endif /* FAST_PARTIAL_BUILT */
@@ -1544,7 +1658,11 @@ static void ssd1677_partial_two_tone(const uint8_t *image, int x, int y, int w, 
 #if EPD_HAVE_SSD2677
     if (IS_SSD2677()) {
 #if S26_PARTIAL_BUILT
+#if EPD_SSD2677_GREY_PARTIAL
+        if (s_s26_partial) { ssd2677_partial_grey(image, x, y, w, h); return; }
+#else
         if (s_s26_partial) { ssd2677_partial_two_tone(image, x, y, w, h); return; }
+#endif
 #endif
         ssd2677_display(image);   /* see EPD_SSD2677_PARTIAL */
         return;
@@ -1713,9 +1831,10 @@ static bool ssd1677_partial_rect_safe(epd_refresh_t mode)
  *            row, where the SSD1677 takes two 1bpp planes.
  *   Waveform chosen from OTP by a code written to 0xE6 and latched with 0xA5,
  *            in temperature buckets. Nothing is uploaded.
- *   Partial  the same 0x10 stream, each pixel carrying (old bit, new bit).
- *            The whole frame is sent; there is no RAM window. Switched off,
- *            see EPD_SSD2677_PARTIAL.
+ *   Partial  the controller's own: the same 0x10 stream, each pixel carrying
+ *            (old bit, new bit), the whole frame sent. It wrecks greys and is
+ *            replaced by "the grey partial" below, which also uses the
+ *            partial window (0x83).
  *
  * Sequences and constants follow Seeed's own driver for this part: the init
  * table, the reset timing (20 ms low, 10 ms high), the waveform codes and
@@ -1772,6 +1891,10 @@ static bool ssd1677_partial_rect_safe(epd_refresh_t mode)
 #define S26_BUSY_TIMEOUT_MS 45000
 
 static bool s26_powered;   /* high voltage on: a partial leaves it up */
+/* The controller runs a waveform of ours from its registers (the grey
+ * partial), not one of its own: whatever paints with its own next starts from
+ * a reset. */
+static bool s26_custom;
 
 /* BUSY low = busy. Bounded like wait_idle(), for the same reason. */
 static bool s26_wait_ready(void)
@@ -1800,10 +1923,10 @@ static void s26_reset(void)
     RST_SET(1); vTaskDelay(pdMS_TO_TICKS(10));
 }
 
-/* Send 0x70 and read one byte back on the data line. 0 when the bus gave us
+/* Send a command (0x70 for the identity) and read one byte back on the data line. 0 when the bus gave us
  * no read handle or the transfer failed, which the caller treats as "no
  * answer" and settles by BUSY instead. */
-static uint8_t s26_read_id(void)
+static uint8_t s26_read_byte(uint8_t cmd)
 {
     if (!s_spi_rd) return 0;
     uint8_t id = 0;
@@ -1814,7 +1937,7 @@ static uint8_t s26_read_id(void)
     spi_transaction_t tx = {
         .flags = SPI_TRANS_USE_TXDATA,
         .length = 8,
-        .tx_data = {S26_READ_ID},
+        .tx_data = {cmd},
     };
     esp_err_t err = spi_device_polling_transmit(s_spi_rd, &tx);
     if (err == ESP_OK) {
@@ -1830,9 +1953,11 @@ static uint8_t s26_read_id(void)
     gpio_set_level(EPD_PIN_DC, 0);
     spi_device_release_bus(s_spi_rd);
 
-    if (err != ESP_OK) ESP_LOGW(TAG, "identity read failed: %s", esp_err_to_name(err));
+    if (err != ESP_OK) ESP_LOGW(TAG, "read of 0x%02x failed: %s", cmd, esp_err_to_name(err));
     return id;
 }
+
+static uint8_t s26_read_id(void) { return s26_read_byte(S26_READ_ID); }
 
 /* Which controller is behind the glass? Panel power must already be up.
  *
@@ -1915,6 +2040,7 @@ static void ssd2677_init(void)
     s26_wait_ready();
 
     s26_powered = false;
+    s26_custom = false;
     s_partial_since_full = false;   /* the shadow survives; see ssd1677_init() */
     ESP_LOGI(TAG, "init complete (SSD2677 4-gray, scan %dx%d, frame %dx%d)",
              EPD_PANEL_SCAN_W, EPD_PANEL_SCAN_H, EPD_WIDTH, EPD_HEIGHT);
@@ -1939,7 +2065,13 @@ static uint8_t s26_temperature(void)
     return 25;
 }
 
-static uint8_t s26_gray_code(uint8_t t)    { return t <= 15 ? 0xf1 : 0xfa; }
+/* The four-grey waveform, one code at every temperature. Up to 15 C this
+ * used to be 0xf1, which on the unit measured is a two-tone waveform: it
+ * printed dark grey as white and light grey as black, at 15 C and at 26 C
+ * alike. 0xfa keeps four levels in the cold, with the greys darker than at
+ * room temperature (dark 0.10, light 0.35 at 11 C; 0.31 and 0.65 at 24 C,
+ * black 0 and white 1, by camera on one unit). */
+static uint8_t s26_gray_code(uint8_t t)    { (void)t; return 0xfa; }
 #if S26_PARTIAL_BUILT
 static uint8_t s26_partial_code(uint8_t t)
 {
@@ -2026,13 +2158,28 @@ static void s26_shadow_rebuild(const uint8_t *image)
             row[b] = o;
         }
     }
+#if S26_PARTIAL_BUILT
+    if (s_s26_partial && EPD_SSD2677_GREY_PARTIAL) {
+        if (!s_shown) s_shown = heap_caps_malloc(EPD_BUF_BYTES, TESSERAE_FB_CAPS);
+        if (!s_shown) { ESP_LOGW(TAG, "no memory for the shown frame"); s_shadow_valid = false; return; }
+        memcpy(s_shown, image, EPD_BUF_BYTES);
+    }
+#endif
     s_shadow_valid = true;
 }
+
+#if S26_PARTIAL_BUILT && EPD_SSD2677_GREY_PARTIAL
+static void s26_vcom_before_paint(void);
+#else
+static inline void s26_vcom_before_paint(void) {}
+#endif
 
 static void ssd2677_display(const uint8_t *image)
 {
     uint8_t row[S26_ROW_BYTES];
 
+    s26_vcom_before_paint();
+    if (s26_custom) ssd2677_init();
     bus_hold();
     s26_latch_waveform(s26_gray_code(s26_temperature()));
 
@@ -2064,6 +2211,7 @@ static void ssd2677_clear(uint8_t color)
     uint8_t row[S26_ROW_BYTES];
     memset(row, (uint8_t)(s26_level(g) * 0x55), sizeof row);
 
+    if (s26_custom) ssd2677_init();
     bus_hold();
     s26_latch_waveform(s26_gray_code(s26_temperature()));
     gpio_set_level(EPD_PIN_CS, 0);
@@ -2075,6 +2223,9 @@ static void ssd2677_clear(uint8_t color)
         memset(s_shadow, mono_bit_of_gray(g) ? 0xff : 0x00, SHADOW_BYTES);
         s_shadow_valid = true;
     }
+#if S26_PARTIAL_BUILT
+    if (s_shown) memset(s_shown, (uint8_t)(g * 0x55), EPD_BUF_BYTES);
+#endif
     s_partial_since_full = false;
     bus_release();
 }
@@ -2103,6 +2254,7 @@ static void ssd2677_partial_two_tone(const uint8_t *image, int x, int y, int w, 
     int64_t t0 = esp_timer_get_time();
     uint8_t row[S26_ROW_BYTES];
 
+    if (s26_custom) ssd2677_init();
     bus_hold();
     s26_latch_waveform(s26_partial_code(s26_temperature()));
 
@@ -2162,6 +2314,431 @@ static void ssd2677_partial_two_tone(const uint8_t *image, int x, int y, int w, 
     ESP_LOGI(TAG, "SSD2677 partial (%d,%d %dx%d) in %lld ms", x, y, w, h,
              (long long)((esp_timer_get_time() - t0) / 1000));
 }
+#if EPD_SSD2677_GREY_PARTIAL
+/* ---------- the grey partial ----------
+ *
+ * The controller's own partial waveform has no code for "leave this pixel
+ * alone": its four codes are black-to-black, black-to-white, white-to-black
+ * and white-to-white, and each of them drives. That is what wrecked the greys.
+ * So this partial does not use it. It puts the controller in its register
+ * mode (panel setting bit LUT_EN) and loads a small waveform of our own, in
+ * which code 0 drives nothing at all, and it confines the scan to the rect
+ * with the partial window (0x83), which also shortens the data to the window.
+ *
+ * A changed pixel is taken to black or to white first, then a grey is made
+ * from white by a short pulse towards black, as on the SSD1677's fast partial:
+ *
+ *   pass 1   14 frames: to black (12), to white (14). A pixel that is to be
+ *            grey and is not black gets 7 frames of white instead, whether it
+ *            is the other grey or white already.
+ *   pass 2    5 frames: the grey pulses, one for light and one for dark.
+ *
+ * The white before a pulse is what makes the grey repeatable. White that has
+ * sat for a minute answers a pulse more weakly than white of a few seconds
+ * ago (light came out at 0.78 for 0.70), and a grey whitened for the full 14
+ * frames is left too white for its pulse (dark at 0.50 for 0.33). With 7
+ * frames of white first, white that had rested 3 s and 90 s gave the same
+ * greys to 0.01. A rect with nothing to take to black or white runs a pass 1
+ * of those 7 frames alone (EPD_SSD2677_GREY_WHITEN).
+ *
+ * Measured with a camera on one unit at 27 C, 85 frames a second, black 0 and
+ * white 1 as the controller's own grey refresh leaves them: pass 1 177 ms (82
+ * ms in its short form), pass 2 72 ms; the sixteen level changes within 0.07
+ * of the controller's own levels; pixels that are not asked to change moved
+ * by 0.02 or less after twenty partials, inside the window and outside it.
+ *
+ * The register mode does not take the VCOM voltage from the controller's
+ * one-time memory, and with it unset the blacks lift at every refresh. The
+ * controller can measure it (0x80), which takes five seconds and disturbs the
+ * picture, so it is done once a device, just before a whole refresh, and kept
+ * in NVS. On the unit measured, pixels held best 0.45 V below the measured
+ * value (EPD_SSD2677_VCOM_OFFSET, in steps of 0.05 V).
+ *
+ * Ink slows in the cold, so outside EPD_SSD2677_GREY_T_MIN..MAX a partial is
+ * a whole refresh instead. The pulses were set at 27 C and hold from 18 C up
+ * on a unit warming from 15 to 26 C. Longer pulses for colder glass are in
+ * ssd2677_partial_grey(): the 14 to 18 C ones were seen to help, the ones
+ * below 14 C are a prediction, and neither counts until the limit is lowered.
+ *
+ * The table layout was worked out on the bench by reading the controller's
+ * loaded table back (0xA1) and trying each bit. That such a table can be read
+ * and replaced at all is known from the E-paper LUT research project
+ * (epaper-lut-research) on Spectra 6 panels, whose controllers take the same
+ * two commands. */
+#include "nvs.h"
+
+#define S26_POWER_SETTING 0x01
+#define S26_LUT           0x20
+#define S26_AUTO_VCOM     0x80
+#define S26_VCOM_VALUE    0x81
+#define S26_VCOM_DC       0x82
+#define S26_WINDOW        0x83
+#define S26_LUT_BYTES     536
+
+#ifndef EPD_SSD2677_GREY_T_MIN
+#define EPD_SSD2677_GREY_T_MIN 18
+#endif
+#ifndef EPD_SSD2677_GREY_T_MAX
+#define EPD_SSD2677_GREY_T_MAX 32
+#endif
+#ifndef EPD_SSD2677_VCOM_OFFSET
+#define EPD_SSD2677_VCOM_OFFSET 9
+#endif
+/* VCOM codes are 0.05 V a step. A measurement outside these is not believed,
+ * and with none the value that suited the unit measured is used. */
+#define S26_VCOM_MIN      8
+#define S26_VCOM_MAX      60
+#define S26_VCOM_FALLBACK 0x24
+/* The grey pulses, as levels over phases of 1, 2 and 2 frames: K towards
+ * black, k a weaker push towards black, '.' not driven. */
+#ifndef EPD_SSD2677_GREY_LIGHT
+#define EPD_SSD2677_GREY_LIGHT ".K..."
+#endif
+#ifndef EPD_SSD2677_GREY_DARK
+#define EPD_SSD2677_GREY_DARK ".KK.."
+#endif
+/* Frames of white before a pulse, for a pixel that is not black (1..11). */
+#ifndef EPD_SSD2677_GREY_WHITEN
+#define EPD_SSD2677_GREY_WHITEN 7
+#endif
+
+static RTC_DATA_ATTR uint8_t s26_vcom_rtc;        /* the measured code, 0 = none yet */
+static RTC_DATA_ATTR bool    s26_vcom_tried_rtc;  /* one attempt a power-up */
+static uint32_t s26_table_sig;  /* which table the registers hold, 0 = none */
+
+static uint8_t s26_vcom_measured(void)
+{
+    if (s26_vcom_rtc) return s26_vcom_rtc;
+    nvs_handle_t h;
+    uint8_t v = 0;
+    if (nvs_open("epd_s26", NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u8(h, "vcom", &v);
+        nvs_close(h);
+    }
+    if (v >= S26_VCOM_MIN && v <= S26_VCOM_MAX) s26_vcom_rtc = v;
+    return s26_vcom_rtc;
+}
+
+/* Called at the start of a whole refresh, which paints over the disturbance
+ * the measurement leaves. Not with the bus held: the read takes it itself. */
+static void s26_vcom_before_paint(void)
+{
+    if (!s_s26_partial || s26_vcom_tried_rtc || s26_vcom_measured()) return;
+    s26_vcom_tried_rtc = true;
+    static const uint8_t ZERO[] = {0x00}, GO[] = {0x01};
+    int64_t t0 = esp_timer_get_time();
+    if (s26_custom) ssd2677_init();
+    s26_latch_waveform(s26_gray_code(s26_temperature()));
+    cmd_data(S26_POWER_ON, NULL, 0);
+    s26_wait_ready();
+    cmd_data(S26_AUTO_VCOM, GO, sizeof GO);
+    vTaskDelay(pdMS_TO_TICKS(20));
+    s26_wait_ready();
+    const uint8_t v = (uint8_t)(s26_read_byte(S26_VCOM_VALUE) & 0x7f);
+    cmd_data(S26_POWER_OFF, ZERO, sizeof ZERO);
+    s26_wait_ready();
+    /* The controller now paints with the measured value where it used its
+     * own, and its greys come out darker: back to how a reset leaves it. */
+    ssd2677_init();
+    if (v < S26_VCOM_MIN || v > S26_VCOM_MAX) {
+        ESP_LOGW(TAG, "SSD2677 VCOM measurement gave 0x%02x, not believed; using 0x%02x", v, S26_VCOM_FALLBACK);
+        return;
+    }
+    s26_vcom_rtc = v;
+    nvs_handle_t h;
+    if (nvs_open("epd_s26", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "vcom", v);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    ESP_LOGI(TAG, "SSD2677 VCOM measured: 0x%02x (-%d.%02d V) in %lld ms", v, v / 20, (v % 20) * 5,
+             (long long)((esp_timer_get_time() - t0) / 1000));
+}
+
+/* A count of frames (or of repeats) as the table writes it: active low, the
+ * bits weighted in an order of the controller's own. */
+static uint8_t s26_count(int n)
+{
+    static const uint8_t BIT[8]    = {5, 2, 3, 0, 1, 6, 7, 4};
+    static const uint8_t WEIGHT[8] = {128, 64, 32, 16, 8, 4, 2, 1};
+    uint8_t x = 0xff;
+    for (int i = 0; i < 8; i++)
+        if (n >= WEIGHT[i]) { n -= WEIGHT[i]; x &= (uint8_t)~(1 << BIT[i]); }
+    return x;
+}
+
+/* The register table: 8 header bytes, then six blocks (the timeline, pixel
+ * codes 0..3, the border) of 8 rows of 11 bytes. Only the first row is used:
+ * up to five phases of t[i] frames, and for each code one level a phase:
+ * 'W' towards white, 'K' towards black, 'k' a weaker push towards black,
+ * '.' not driven. Every block carries the same times. */
+static void s26_build_table(uint8_t out[S26_LUT_BYTES], const uint8_t t[5], const char *const codes[4])
+{
+    static const uint8_t HEADER[7] = {0xff, 0xa5, 0xfa, 0xf0, 0xa5, 0xff, 0xbf};
+    static const uint8_t WBIT[3] = {5, 3, 1}, KBIT[3] = {2, 0, 6};
+    memset(out, 0xff, S26_LUT_BYTES);
+    memcpy(out, HEADER, sizeof HEADER);
+    out[7] = s26_count(1);
+    for (int blk = 0; blk < 6; blk++) {
+        uint8_t *r = out + 8 + blk * 88;
+        const char *lv = (blk >= 1 && blk <= 4) ? codes[blk - 1] : ".....";
+        for (int i = 0; i < 5; i++) {
+            const int half = i < 3 ? 0 : 1, ph = i < 3 ? i : i - 3;
+            r[(half ? 6 : 2) + ph] = s26_count(t[i]);
+            if (lv[i] == 'W' || lv[i] == 'k') r[half] &= (uint8_t)~(1 << WBIT[ph]);
+            if (lv[i] == 'K' || lv[i] == 'k') r[half] &= (uint8_t)~(1 << KBIT[ph]);
+        }
+        r[5] = s26_count(1);
+        r[9] = s26_count((t[3] || t[4]) ? 1 : 0);
+        if (blk < 5) r[7 * 11 + 10] = s26_count(1);   /* the next block's first row runs once */
+    }
+    for (int row = 1; row < 8; row++) out[8 + 11 * row] = 0x7f;   /* unused timeline rows, as the stock tables have them */
+    out[S26_LUT_BYTES - 1] = 0xb7;
+}
+
+static void s26_load_table(const uint8_t t[5], const char *const codes[4])
+{
+    static uint8_t tab[S26_LUT_BYTES];
+    uint32_t sig = 2166136261u;
+    for (int i = 0; i < 5; i++) sig = (sig ^ t[i]) * 16777619u;
+    for (int c = 0; c < 4; c++)
+        for (int i = 0; i < 5; i++) sig = (sig ^ (uint8_t)codes[c][i]) * 16777619u;
+    if (sig == s26_table_sig) return;
+    s26_build_table(tab, t, codes);
+    cmd_data(S26_LUT, tab, sizeof tab);
+    s26_table_sig = sig;
+}
+
+/* From a fresh init into the register mode. The panel setting puts the
+ * resolution back to the controller's own, so that is sent again after it;
+ * and without the power setting a refresh never ends. */
+static void s26_enter_custom(void)
+{
+    static const uint8_t PSR[] = {0x2f, 0x8e};
+    static const uint8_t RES[] = {0x03, 0x20, 0x02, 0xa8};
+    static const uint8_t PLL[] = {0x05};   /* 85 frames a second */
+    static const uint8_t PWR[] = {0x07, 0xf0, 0x2d, 0x50, 0x78, 0x2d};   /* the rails of the stock partial */
+    const uint8_t m = s26_vcom_measured();
+    int code = m ? m + EPD_SSD2677_VCOM_OFFSET : S26_VCOM_FALLBACK;
+    if (code > 0x7f) code = 0x7f;
+    if (code < 0) code = 0;
+    const uint8_t vdc = (uint8_t)(0x80 | code);
+
+    ssd2677_init();
+    s26_latch_waveform(0x19);
+    cmd_data(S26_PANEL_SETTING, PSR, sizeof PSR);
+    s26_wait_ready();
+    cmd_data(S26_RESOLUTION, RES, sizeof RES);
+    cmd_data(S26_PLL, PLL, sizeof PLL);
+    cmd_data(S26_POWER_SETTING, PWR, sizeof PWR);
+    cmd_data(S26_VCOM_DC, &vdc, 1);
+    s26_custom = true;
+    s26_table_sig = 0;
+}
+
+/* What a pixel needs: to black, to white, or a grey by way of white: from
+ * black (W_), from the other grey (G_) or from white itself (S_). */
+enum { S26_NONE, S26_K, S26_W, S26_W_L, S26_W_D, S26_G_L, S26_G_D, S26_S_L, S26_S_D, S26_KINDS };
+
+static inline int s26_kind(uint8_t was, uint8_t now)
+{
+    if (was == now) return S26_NONE;
+    if (now == 0) return S26_K;
+    if (now == 3) return S26_W;
+    if (now == 2) return was == 0 ? S26_W_L : was == 3 ? S26_S_L : S26_G_L;
+    return was == 0 ? S26_W_D : was == 3 ? S26_S_D : S26_G_D;
+}
+
+/* Controller pixel of frame pixel (fx, fy): s26_frame_xy() the other way. */
+static inline void s26_ctrl_xy(int fx, int fy, int *cx, int *cy)
+{
+#if EPD_SSD1677_TRANSPOSE
+    const int mx = fy, my = fx;
+#else
+    const int mx = fx, my = fy;
+#endif
+    *cx = EPD_SSD2677_MIRROR_X ? (EPD_PANEL_SCAN_W - 1 - mx) : mx;
+    *cy = EPD_SSD2677_MIRROR_Y ? (EPD_PANEL_SCAN_H - 1 - my) : my;
+}
+
+/* The window's pixels as codes, four a byte, from what each pixel needs
+ * (`kind`, a byte a pixel in the controller's order). In window mode the
+ * stream holds the window and nothing else. */
+static void s26_stream_codes(const uint8_t *kind, int cw, int ch, const uint8_t code_of[S26_KINDS])
+{
+    uint8_t row[S26_ROW_BYTES];
+    const int nb = cw / 4;
+    gpio_set_level(EPD_PIN_CS, 0);
+    send_cmd(S26_DATA);
+    for (int r = 0; r < ch; r++) {
+        const uint8_t *k = kind + (size_t)r * cw;
+        for (int b = 0; b < nb; b++, k += 4)
+            row[b] = (uint8_t)((code_of[k[0]] << 6) | (code_of[k[1]] << 4) | (code_of[k[2]] << 2) | code_of[k[3]]);
+        send_data(row, (size_t)nb);
+    }
+    gpio_set_level(EPD_PIN_CS, 1);
+}
+
+static int s26_run(void)
+{
+    static const uint8_t ZERO[] = {0x00};
+    int64_t t0 = esp_timer_get_time();
+    cmd_data(S26_REFRESH, ZERO, sizeof ZERO);
+    s26_wait_ready();
+    return (int)((esp_timer_get_time() - t0) / 1000);
+}
+
+static void ssd2677_partial_grey(const uint8_t *image, int x, int y, int w, int h)
+{
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > EPD_WIDTH)  w = EPD_WIDTH - x;
+    if (y + h > EPD_HEIGHT) h = EPD_HEIGHT - y;
+    if (w <= 0 || h <= 0) return;
+
+    if (!s_shadow_valid || !s_shown) {
+        ESP_LOGW(TAG, "partial without a shadow; full repaint");
+        ssd2677_display(image);
+        return;
+    }
+    const int temp = s26_temperature();
+    if (temp < EPD_SSD2677_GREY_T_MIN || temp > EPD_SSD2677_GREY_T_MAX) {
+        ESP_LOGW(TAG, "SSD2677: %d C is outside what the grey partial was measured for; full repaint", temp);
+        ssd2677_display(image);
+        return;
+    }
+
+    int64_t t0 = esp_timer_get_time();
+    /* Frame rect -> controller window, its columns on whole bytes of the 1bpp
+     * bookkeeping (and so of the 2bpp stream). Ends exclusive. */
+    int cx0, cx1, cy0, cy1;
+    {
+        int ax, ay, bx, by;
+        s26_ctrl_xy(x, y, &ax, &ay);
+        s26_ctrl_xy(x + w - 1, y + h - 1, &bx, &by);
+        if (ax > bx) { const int t = ax; ax = bx; bx = t; }
+        if (ay > by) { const int t = ay; ay = by; by = t; }
+        cx0 = ax & ~7;
+        cx1 = (bx + 8) & ~7;
+        cy0 = ay;
+        cy1 = by + 1;
+    }
+    const int cw = cx1 - cx0, ch = cy1 - cy0;
+    uint8_t *kind = heap_caps_calloc(1, (size_t)cw * ch, TESSERAE_FB_CAPS);
+    if (!kind) {
+        ESP_LOGW(TAG, "no memory for the grey partial; full repaint");
+        ssd2677_display(image);
+        return;
+    }
+    /* What each changed pixel needs. Walked in the frame's order, where four
+     * pixels that stay as they are cost one compare. */
+    unsigned kinds = 0;
+    for (int fy = y; fy < y + h; fy++) {
+        const uint8_t *a = s_shown + (size_t)fy * (EPD_WIDTH / 4), *b = image + (size_t)fy * (EPD_WIDTH / 4);
+        for (int fx = x; fx < x + w;) {
+            if (!(fx & 3) && fx + 4 <= x + w && a[fx >> 2] == b[fx >> 2]) { fx += 4; continue; }
+            const int shift = (3 - (fx & 3)) * 2;
+            const uint8_t was = (uint8_t)((a[fx >> 2] >> shift) & 3), now = (uint8_t)((b[fx >> 2] >> shift) & 3);
+            if (was != now) {
+                int cx, cy;
+                s26_ctrl_xy(fx, fy, &cx, &cy);
+                const int k = s26_kind(was, now);
+                kind[(size_t)(cy - cy0) * cw + (cx - cx0)] = (uint8_t)k;
+                kinds |= 1u << k;
+            }
+            fx++;
+        }
+    }
+    if (!kinds) { free(kind); return; }   /* the glass already shows it */
+#define HAS(k) ((kinds >> (k)) & 1u)
+    const bool ends = HAS(S26_K) || HAS(S26_W) || HAS(S26_W_L) || HAS(S26_W_D) || HAS(S26_G_L) || HAS(S26_G_D);
+    const bool greys = HAS(S26_W_L) || HAS(S26_W_D) || HAS(S26_G_L) || HAS(S26_G_D) || HAS(S26_S_L) || HAS(S26_S_D);
+#undef HAS
+    int64_t t1 = esp_timer_get_time();
+
+    bus_hold();
+    if (!s26_custom) s26_enter_custom();
+    if (!s26_powered) {
+        cmd_data(S26_POWER_ON, NULL, 0);
+        s26_wait_ready();
+        s26_powered = true;
+    }
+    {
+        const int he = cx1 - 1, ve = cy1 - 1;
+        const uint8_t win[] = {(uint8_t)(cx0 >> 8), (uint8_t)cx0, (uint8_t)(he >> 8), (uint8_t)he,
+                               (uint8_t)(cy0 >> 8), (uint8_t)cy0, (uint8_t)(ve >> 8), (uint8_t)ve, 0x01};
+        cmd_data(S26_WINDOW, win, sizeof win);
+    }
+    int64_t t2 = esp_timer_get_time();
+
+    /* Pulse lengths in frames. The ink is slower in the cold, the black
+     * pulses most of all: measured on one unit warming from 11 to 23 C, by
+     * the board's sensor. The bands below 18 C are a prediction from raw
+     * pulses and only count once EPD_SSD2677_GREY_T_MIN lets them in. */
+    int n_light = 2, n_dark = 4, n_black = 12, n_white = 14, n_whiten = EPD_SSD2677_GREY_WHITEN;
+    if (temp < 14)      { n_light = 3; n_dark = 6; n_black = 14; n_white = 16; n_whiten = EPD_SSD2677_GREY_WHITEN + 1; }
+    else if (temp < 18) { n_dark = 5; }
+    n_light = BENCH_KNOB(0, n_light); n_dark = BENCH_KNOB(1, n_dark); n_black = BENCH_KNOB(2, n_black);
+    n_white = BENCH_KNOB(3, n_white); n_whiten = BENCH_KNOB(4, n_whiten);
+    if (n_dark < n_light) n_dark = n_light;
+    if (n_black < n_whiten) n_black = n_whiten;
+    if (n_white < n_black) n_white = n_black;
+
+    int ms1 = 0, ms2 = 0;
+    if (ends) {
+        /* Whiten a grey, the rest of black, the rest of white. */
+        const uint8_t T[5] = {(uint8_t)n_whiten, (uint8_t)(n_black - n_whiten), (uint8_t)(n_white - n_black), 0, 0};
+        static const char *const C[4] = {".....", "KK...", "WWW..", "W...."};
+        static const uint8_t CODE[S26_KINDS] = {[S26_K] = 1, [S26_W] = 2, [S26_W_L] = 2, [S26_W_D] = 2,
+                                                [S26_G_L] = 3, [S26_G_D] = 3};
+        s26_load_table(T, C);
+        s26_stream_codes(kind, cw, ch, CODE);
+        ms1 = s26_run();
+    }
+    if (greys) {
+        /* One idle frame, then towards black in two parts: the light grey
+         * takes the first, the dark grey both. */
+        const uint8_t T[5] = {1, (uint8_t)n_light, (uint8_t)(n_dark - n_light), 0, 0};
+        static const char *const C[4] = {".....", EPD_SSD2677_GREY_LIGHT, EPD_SSD2677_GREY_DARK, "....."};
+        static const uint8_t CODE[S26_KINDS] = {[S26_W_L] = 1, [S26_G_L] = 1, [S26_S_L] = 1,
+                                                [S26_W_D] = 2, [S26_G_D] = 2, [S26_S_D] = 2};
+        s26_load_table(T, C);
+        s26_stream_codes(kind, cw, ch, CODE);
+        ms2 = s26_run();
+    }
+    bus_release();
+
+    /* What the glass shows now: the shadow, then the frame. */
+    for (int r = 0; r < ch; r++) {
+        const uint8_t *k = kind + (size_t)r * cw;
+        uint8_t *sh = s_shadow + (size_t)(cy0 + r) * SHADOW_STRIDE + cx0 / 8;
+        for (int i = 0; i < cw; i++) {
+            if (!k[i]) continue;
+            const uint8_t m = (uint8_t)(0x80 >> (i & 7));
+            const bool light = k[i] == S26_W || k[i] == S26_W_L || k[i] == S26_G_L || k[i] == S26_S_L;
+            if (SSD1677_PARTIAL_INVERT ? !light : light) sh[i >> 3] |= m;
+            else                                         sh[i >> 3] &= (uint8_t)~m;
+        }
+    }
+    free(kind);
+    for (int fy = y; fy < y + h; fy++) {
+        uint8_t *a = s_shown + (size_t)fy * (EPD_WIDTH / 4);
+        const uint8_t *b = image + (size_t)fy * (EPD_WIDTH / 4);
+        for (int fx = x; fx < x + w;) {
+            if (!(fx & 3) && fx + 4 <= x + w) { a[fx >> 2] = b[fx >> 2]; fx += 4; continue; }
+            const int shift = (3 - (fx & 3)) * 2;
+            a[fx >> 2] = (uint8_t)((a[fx >> 2] & ~(3 << shift)) | (b[fx >> 2] & (3 << shift)));
+            fx++;
+        }
+    }
+    s_partial_since_full = true;
+    const int64_t t3 = esp_timer_get_time();
+    const int all = (int)((t3 - t0) / 1000), sort = (int)((t1 - t0) / 1000), setup = (int)((t2 - t1) / 1000);
+    ESP_LOGI(TAG, "SSD2677 grey partial (%d,%d %dx%d): sorting %d ms, set-up %d ms, to the ends %d ms, greys %d ms, "
+                  "sending and the rest %d ms; %d ms in all",
+             x, y, w, h, sort, setup, ms1, ms2, all - sort - setup - ms1 - ms2, all);
+}
+#endif /* EPD_SSD2677_GREY_PARTIAL */
 #endif /* S26_PARTIAL_BUILT */
 
 /* Controller half of sleep; the caller drops the panel rail afterwards. */

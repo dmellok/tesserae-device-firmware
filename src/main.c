@@ -51,6 +51,7 @@
 #include "proto2_run.h"     /* protocol v2: device-owned touch (no-op w/o touch) */
 #include "touch3_run.h"     /* touch v3: device-drawn primitives (no-op w/o touch) */
 #include "sse_client.h"     /* proto2 push transport (kiosk mode only) */
+#include "panel_bench.h"
 #include "overlay.h"        /* pure overlay engine (used by OVERLAY_SELFTEST) */
 #ifdef NATIVE_UI
 #include "native_run.h"
@@ -2891,6 +2892,10 @@ void app_main(void)
     /* Setup over the console port (serial_setup.h): a flasher or the cloud
      * console can hand the board its Wi-Fi and server right after writing the
      * firmware, and any time it is plugged in. Needs NVS, hence here. */
+#ifdef EPD_BENCH
+    /* The panel bench takes the console for itself and never returns. */
+    panel_bench_run();
+#endif
     serial_setup_start();
 
 #ifdef BOARD_FRONTLIGHT_M5PM1
