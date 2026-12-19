@@ -1375,12 +1375,10 @@ static void set_ram_window(int cx0, int cx1, int cy0, int cy1)
  * two bits a frame, 01 towards black and 10 towards white on this panel; ten
  * groups of five timing bytes; five frame rates), the voltages and the update
  * byte 0xCF are those of the open-x4-epaper community SDK's grey pass for
- * this controller (MIT). Making greys as a second step after a black-and-white
- * one, and the two pulse lengths (five and four frames, measured on a
- * reTerminal Sticky against the greys of the panel's own waveform), follow
- * Tessera's SSD1677 grey-parts driver (github.com/MaxGramser/
- * homeassistant_espscreen, components/paper_glass/grey_parts.h, AGPL-3.0).
- * The frame counts of step 1 are this driver's own.
+ * this controller (MIT). The frame counts of both steps were set by camera
+ * on a reTerminal Sticky, against the levels the panel's own waveform prints;
+ * the numbers are below. The waveform itself is put together by
+ * fast_lut_build().
  *
  * What a code drives in a waveform's LAST frame it goes on driving after the
  * waveform, for as long as the controller keeps its voltages up: until the
@@ -1438,22 +1436,78 @@ static void set_ram_window(int cx0, int cx1, int cy0, int cy1)
 #define FAST_UPD_SHOW  0x0c   /* display, with what is already on */
 #define FAST_UPD_DOWN  0x03   /* analog off, clock off */
 
+/* Register 0x32 as this controller lays it out, 105 bytes:
+ *
+ *   0..49     what to drive. A row of ten bytes for each of the four codes,
+ *             then one for the common electrode. A byte is a group of four
+ *             slots, two bits a slot, the first slot in the top bits.
+ *   50..99    how long. Ten groups of five bytes: the frames each of the
+ *             group's four slots lasts, then how often the group repeats.
+ *   100..104  the frame rate, a byte for two groups.
+ *
+ * Every slot is used as one frame here, so slot n is frame n. */
+enum {
+    FAST_LUT_DRIVE      = 0,    /* first byte of code 0's row */
+    FAST_LUT_ROW        = 10,   /* bytes a row */
+    FAST_LUT_TIME       = 50,   /* first byte of group 0's timing */
+    FAST_LUT_TIME_GROUP = 5,    /* bytes a group */
+    FAST_LUT_RATE       = 100,
+    FAST_LUT_RATES      = 5,
+    FAST_LUT_SLOTS      = 4,    /* slots a group */
+};
+#define FAST_TO_BLACK   1       /* a slot's two bits, on this panel */
+#define FAST_TO_WHITE   2
+#define FAST_FRAME_RATE 0x8f
+
+/* One code's pulse: what it drives, and for how many frames from the start. */
+typedef struct {
+    uint8_t code;
+    uint8_t drive;
+    uint8_t frames;
+} fast_pulse_t;
+
+/* Set what `code` drives during frame `frame`. */
+static void fast_lut_slot(uint8_t *lut, int code, int frame, uint8_t drive)
+{
+    uint8_t *group = lut + FAST_LUT_DRIVE + code * FAST_LUT_ROW + frame / FAST_LUT_SLOTS;
+    const int shift = 2 * (FAST_LUT_SLOTS - 1 - frame % FAST_LUT_SLOTS);
+    *group = (uint8_t)((*group & ~(3u << shift)) | ((unsigned)drive << shift));
+}
+
+/* A waveform of `n` pulses that start together, followed by `idle` frames in
+ * which nothing is driven. A code without a pulse is not driven at all. */
+static void fast_lut_build(uint8_t lut[FAST_LUT_BYTES], const fast_pulse_t *pulses, int n, int idle)
+{
+    memset(lut, 0, FAST_LUT_BYTES);
+    int length = 0;
+    for (int i = 0; i < n; i++) {
+        for (int frame = 0; frame < pulses[i].frames; frame++)
+            fast_lut_slot(lut, pulses[i].code, frame, pulses[i].drive);
+        if (pulses[i].frames > length) length = pulses[i].frames;
+    }
+    length += idle;
+    for (int frame = 0; frame < length; frame++) {
+        uint8_t *timing = lut + FAST_LUT_TIME + (frame / FAST_LUT_SLOTS) * FAST_LUT_TIME_GROUP;
+        timing[frame % FAST_LUT_SLOTS] = 1;
+    }
+    memset(lut + FAST_LUT_RATE, FAST_FRAME_RATE, FAST_LUT_RATES);
+}
+
 /* Load a waveform that drives code 1 towards black and code 2 towards white
  * for the given numbers of frames, and refresh with it. */
 static void fast_refresh(int black, int white, bool rest, uint8_t update, const char *what)
 {
-    uint8_t lut[FAST_LUT_BYTES];
-    memset(lut, 0, sizeof lut);
     if (black > FAST_MAX_FRAMES - 1) black = FAST_MAX_FRAMES - 1;
     if (white > FAST_MAX_FRAMES - 1) white = FAST_MAX_FRAMES - 1;
-    for (int f = 0; f < black; f++) lut[10 + f / 4] |= (uint8_t)(1 << (6 - 2 * (f % 4)));
-    for (int f = 0; f < white; f++) lut[20 + f / 4] |= (uint8_t)(2 << (6 - 2 * (f % 4)));
+    const fast_pulse_t pulses[] = {
+        {.code = 1, .drive = FAST_TO_BLACK, .frames = (uint8_t)black},
+        {.code = 2, .drive = FAST_TO_WHITE, .frames = (uint8_t)white},
+    };
     /* `rest`: one more frame in which nothing is driven. Whatever a code
      * drives in the waveform's last frame, it goes on driving while the
      * controller keeps its voltages up afterwards, for as long as that is. */
-    const int frames = (black > white ? black : white) + (rest ? 1 : 0);
-    for (int f = 0; f < frames; f++) lut[50 + (f / 4) * 5 + f % 4] = 1;
-    for (int i = 100; i < 105; i++) lut[i] = 0x8f;
+    uint8_t lut[FAST_LUT_BYTES];
+    fast_lut_build(lut, pulses, 2, rest ? 1 : 0);
 
     static const uint8_t BORDER_HIZ[] = {0xc0};
     static const uint8_t VGH[] = {0x17};
