@@ -73,6 +73,7 @@ idf_component_register(
         "provisioning.c"
         "setup_fields.c"
         "serial_setup.c"
+        "panel_bench.c"
         "button_report.c"
         "buzzer.c"
         "net_rest.c"
