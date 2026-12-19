@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- reTerminal Sticky with the earlier controller (SSD1677): the short waveforms of the fast partial refresh are put together by a rewritten builder (`fast_lut_build()` in `src/panel/drivers/ssd1677_gray.c`) that works from the register's layout by name. The waveforms it loads are byte for byte the ones loaded before, so nothing changes on the glass.
+
 ## [1.74.0] - 2026-12-19
 
 ### Added
