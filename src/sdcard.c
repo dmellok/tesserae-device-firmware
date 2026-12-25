@@ -40,6 +40,14 @@ static const char *TAG = "sdcard";
 
 static sdmmc_card_t *s_card;
 
+/* A mount that failed earlier this wake, and the error it ended on. Plain RAM
+ * on purpose: a deep-sleep wake starts from reset and clears it, so a card
+ * put in while the board slept is found on the next wake. On a board with no
+ * card-detect line an empty slot costs every attempt in sdcard_mount(), and
+ * the decks and the albums each ask for the card at boot (firmware #168). */
+static bool      s_mount_failed;
+static esp_err_t s_mount_err;
+
 bool sdcard_mounted(void) { return s_card != NULL; }
 
 /* Release a slot-power latch left by sdcard_prepare_sleep(). A held pad
@@ -172,6 +180,13 @@ void sdcard_reserve_bus(void)
 bool sdcard_mount(void)
 {
     if (s_card) return true;
+    if (s_mount_failed) {
+        /* Nothing to undo: the failed attempt already parked the lines and
+         * cut the slot rail, and nothing below has run. */
+        ESP_LOGI(TAG, "mount skipped: the earlier attempt this wake failed (%s)",
+                 esp_err_to_name(s_mount_err));
+        return false;
+    }
 
 #ifdef BOARD_HAS_PMIC
     /* PhotoPainter: the TF slot is on the AXP2101's ALDO rail group, which
@@ -376,6 +391,11 @@ fail_power:
      * it a floating input, and the panel refresh that follows runs over the
      * same SCLK/MOSI lines with the card still fitted. */
     park_lines();
+    /* Remembered for the rest of this wake, so the next caller does not pay
+     * for the same attempts again. An empty slot seen on a card-detect line
+     * returns above and is not remembered: asking again costs nothing. */
+    s_mount_failed = true;
+    s_mount_err = err;
     return false;
 }
 
