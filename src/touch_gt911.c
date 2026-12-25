@@ -616,6 +616,13 @@ void touch_prepare_sleep(bool gesture_mode)
             s_int_wake_unsafe = true;
             ESP_LOGW(TAG, "prepare_sleep: INT still asserted after 100 ms; "
                           "touch wake skipped for this sleep");
+        } else {
+            /* Said out loud so a device log can tell "tap wake armed" from
+             * "touch off this sleep" (touch_park_idle() below). Only on this
+             * branch: touch_sleep_wake_mask() hands the caller the INT bit
+             * here and 0 after the warning above. */
+            ESP_LOGI(TAG, "tap sleep: INT=%d before sleep (idle), joins the ext1 wake mask",
+                     gpio_get_level((gpio_num_t)BOARD_TOUCH_INT_PIN));
         }
     }
 
@@ -722,6 +729,7 @@ void touch_park_idle(void)
     gpio_hold_en((gpio_num_t)BOARD_TOUCH_RST_PIN);
 #endif
     gpio_deep_sleep_hold_en();
+    ESP_LOGI(TAG, "touch disabled: off for this sleep, digitiser rail latched low; no touch wake");
 #else
     /* Permanently powered digitiser (E1003). The controller is scanning right
      * now and will keep scanning through the sleep unless it is told not to.

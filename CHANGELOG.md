@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- The log now says what touch will do in the sleep that follows. A tap-wake sleep logs `tap sleep: INT=1 before sleep (idle), joins the ext1 wake mask` once the touch line is seen idle (GT911 and FT6336), and a reTerminal Sticky going to sleep with touch off, or in quiet hours, logs `touch disabled: off for this sleep, digitiser rail latched low; no touch wake`. Both paths used to log nothing, so a device log could not tell a sleep with the tap wake armed from one with touch off. Logging only: nothing about the sleep itself changes. Built, not tried on a board.
+
 ## [1.74.0] - 2026-12-19
 
 ### Added

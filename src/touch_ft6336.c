@@ -389,6 +389,10 @@ void touch_prepare_sleep(bool gesture_mode)
         s_wake_armable = (lvl != 0);
         if (!s_wake_armable) {
             ESP_LOGW(TAG, "INT still low before sleep; touch wake withheld this cycle");
+        } else {
+            /* The matching line to the GT911's: touch_sleep_wake_mask() hands
+             * the caller the INT bit on this branch only. */
+            ESP_LOGI(TAG, "tap sleep: INT=%d before sleep (idle), joins the ext1 wake mask", lvl);
         }
     }
 }
