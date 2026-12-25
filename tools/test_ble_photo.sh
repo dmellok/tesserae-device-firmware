@@ -17,6 +17,14 @@ out="$(mktemp -d -t tesserae-ble-photo.XXXXXX)"
 trap 'rm -rf "$out"' EXIT HUP INT TERM
 cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -I src test/test_ble_photo.c src/ble_photo.c -o "$out/receiver"
 "$out/receiver"
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -I src test/test_ble_photo_interval.c -o "$out/interval"
+"$out/interval"
+cjson="$photo_core_dir/packages/framework-espidf/components/json/cJSON"
+# Build the SDK dependency separately. Apple SDKs deprecate its sprintf calls.
+cc -std=c11 -fsanitize=address,undefined -Wno-deprecated-declarations -c "$cjson/cJSON.c" -o "$out/cJSON.o"
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -I src -I "$cjson" \
+    test/test_ble_photo_transport.c "$out/cJSON.o" -lm -o "$out/transport"
+"$out/transport"
 cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -I test/ble_mode_stubs -I src test/test_ble_photo_mode.c src/ble_photo_mode.c -o "$out/mode"
 "$out/mode"
 

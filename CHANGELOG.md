@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- Experimental Bluetooth Photo builds for reTerminal E1001, E1003, E1004 and Sticky now request a faster link. Compatible senders can also use lossless compression and keep up to 16 packets in flight. Existing senders keep their original transfer format and acknowledgement behavior.
+
 ## [1.74.0] - 2026-12-19
 
 ### Added

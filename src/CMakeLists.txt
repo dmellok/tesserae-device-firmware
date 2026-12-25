@@ -69,6 +69,7 @@ idf_component_register(
         "ble_setup_protocol.c"
         "ble_setup.c"
         "ble_photo.c"
+        "ble_photo_deflate.c"
         "ble_photo_mode.c"
         "provisioning.c"
         "setup_fields.c"

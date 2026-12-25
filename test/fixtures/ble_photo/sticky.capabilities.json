@@ -15,5 +15,7 @@
   "row_order": "top_down",
   "lifecycle": "manual",
   "max_window": 4,
-  "write_without_response": true
+  "write_without_response": true,
+  "deflate_raw": true,
+  "wwr_window": 16
 }

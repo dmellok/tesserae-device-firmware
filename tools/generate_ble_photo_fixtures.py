@@ -14,7 +14,7 @@ def descriptor(kind, width, height, fmt, bpp):
                 x_offset=0, format=fmt, stride=stride, bytes=size, chunk_bytes=384,
                 digest=hashlib.sha256(canonical.encode()).hexdigest(),
                 row_order="top_down", lifecycle="manual", max_window=4,
-                write_without_response=True)
+                write_without_response=True, deflate_raw=True, wwr_window=16)
 
 def main():
     destination = Path(sys.argv[1])
@@ -32,7 +32,8 @@ def main():
     ]
     for name, kind, width, height, fmt, bpp, row in cases:
         cap = descriptor(kind, width, height, fmt, bpp)
-        assert len(json.dumps(cap, separators=(",", ":")).encode()) <= 512
+        reply = dict(cap, battery_mv=4200, battery_pct=None)
+        assert len(json.dumps(reply, separators=(",", ":")).encode()) <= 512
         frame = row * height
         assert len(frame) == cap["bytes"]
         (destination/f"{name}.capabilities.json").write_text(json.dumps(cap, indent=2)+"\n")
