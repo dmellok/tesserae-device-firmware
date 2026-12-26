@@ -12,6 +12,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The log now says what touch will do in the sleep that follows. A tap-wake sleep logs `tap sleep: INT=1 before sleep (idle), joins the ext1 wake mask` once the touch line is seen idle (GT911 and FT6336), and a reTerminal Sticky going to sleep with touch off, or in quiet hours, logs `touch disabled: off for this sleep, digitiser rail latched low; no touch wake`. Both paths used to log nothing, so a device log could not tell a sleep with the tap wake armed from one with touch off. Logging only: nothing about the sleep itself changes. Built, not tried on a board.
 ### Changed
 - reTerminal Sticky with the earlier controller (SSD1677): the short waveforms of the fast partial refresh are put together by a rewritten builder (`fast_lut_build()` in `src/panel/drivers/ssd1677_gray.c`) that works from the register's layout by name. The waveforms it loads are byte for byte the ones loaded before, so nothing changes on the glass.
+### Changed
+
+- Experimental Bluetooth Photo builds for reTerminal E1001, E1003, E1004 and Sticky now request a faster link. Compatible senders can also use lossless compression and keep up to 16 packets in flight. Existing senders keep their original transfer format and acknowledgement behavior.
 
 ## [1.74.0] - 2026-12-19
 

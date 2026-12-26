@@ -91,6 +91,11 @@ static const char *TAG = "ble_setup";
 #endif
 #define PHOTO_CHUNK_BYTES 384
 #define PHOTO_WINDOW_PACKETS COMMAND_QUEUE_LEN
+#if TESSERAE_BLE_PHOTO_ENABLED
+#include "ble_photo_deflate.h"
+#include "ble_photo_interval.h"
+#include "ble_photo_transport.h"
+#endif
 #if TESSERAE_BLE_PHOTO_ENABLED && !defined(TESSERAE_BOARD_SEEED_E1004) && \
     !defined(TESSERAE_BOARD_SEEED_E1001) && !defined(TESSERAE_BOARD_SEEED_STICKY) && \
     !defined(TESSERAE_BOARD_SEEED_E1003)
@@ -161,6 +166,9 @@ static ble_setup_reassembly_t s_native_reassembly;
 #if TESSERAE_BLE_PHOTO_ENABLED
 static ble_setup_reassembly_t s_photo_reassembly;
 static ble_photo_rx_t s_photo_rx;
+static ble_photo_transport_t s_photo_transport;
+static bool s_photo_extended_queue;
+static int64_t s_photo_started_us;
 static uint8_t s_photo_sha256[32];
 static auth_mode_t s_photo_auth;
 static atomic_bool s_mode_reboot;
@@ -676,6 +684,7 @@ static void apply_config(auth_mode_t auth)
 #if TESSERAE_BLE_PHOTO_ENABLED
 static void photo_discard(void)
 {
+    s_photo_transport = (ble_photo_transport_t){0};
     free(s_photo_rx.buffer);
     ble_photo_cancel(&s_photo_rx);
     memset(s_photo_sha256, 0, sizeof s_photo_sha256);
@@ -747,10 +756,11 @@ static bool prepare_photo_capabilities(void)
                  "\"x_offset\":0,\"format\":\"%s\",\"stride\":%u,\"bytes\":%u,"
                  "\"chunk_bytes\":384,\"digest\":\"%s\",\"row_order\":\"top_down\","
                  "\"lifecycle\":\"manual\",\"max_window\":%u,"
-                 "\"write_without_response\":true}",
+                 "\"write_without_response\":true,\"deflate_raw\":true%s}",
                  TESSERAE_DEVICE_KIND, info->width, info->height, info->width,
                  info->height, s_photo_format, (unsigned)stride,
-                 (unsigned)info->buf_bytes, s_photo_digest, (unsigned)PHOTO_WINDOW_PACKETS);
+                 (unsigned)info->buf_bytes, s_photo_digest, (unsigned)PHOTO_WINDOW_PACKETS,
+                 s_photo_extended_queue ? ",\"wwr_window\":" BLE_STR(BLE_PHOTO_WWR_WINDOW) : "");
     return n > 0 && (size_t)n <= BLE_SETUP_MESSAGE_MAX;
 }
 
@@ -783,6 +793,7 @@ static void photo_ack(auth_mode_t auth)
 
 static void process_photo_packet(const command_t *command)
 {
+    size_t before = s_photo_rx.received;
     if (s_mode != BLE_SETUP_MODE_PHOTO ||
         command->auth != s_photo_auth ||
         (!ble_photo_append(&s_photo_rx, (const uint8_t *)command->json, command->len,
@@ -792,7 +803,8 @@ static void process_photo_packet(const command_t *command)
         send_simple(command->auth, "error", "Invalid photo packet");
         return;
     }
-    photo_ack(command->auth);
+    if (ble_photo_ack_due(&s_photo_transport, before, s_photo_rx.received))
+        photo_ack(command->auth);
 }
 
 static void process_photo_command(const command_t *command, const cJSON *root, const char *op)
@@ -829,22 +841,31 @@ static void process_photo_command(const command_t *command, const cJSON *root, c
             send_simple(command->auth, "error", "Photo format or capabilities changed");
             return;
         }
+        ble_photo_transport_t transport;
+        if (!ble_photo_transport_parse(&transport, root, bytes, s_photo_extended_queue)) {
+            send_simple(command->auth, "error", "Unsupported photo transport");
+            return;
+        }
         int mv = battery_read_mv();
         if (mv >= BATTERY_PRESENT_MIN_MV && mv < BATTERY_RESUME_MV) {
             send_simple(command->auth, "error", "Charge this display before sending a photo");
             return;
         }
         photo_discard();
-        uint8_t *buffer = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        uint8_t *buffer = heap_caps_malloc(transport.wire_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!buffer) {
             send_simple(command->auth, "error", "Not enough memory to receive this photo");
             return;
         }
-        if (!ble_photo_begin(&s_photo_rx, buffer, bytes, id, command->generation)) {
+        if (!ble_photo_begin(&s_photo_rx, buffer, transport.wire_bytes, id, command->generation)) {
             free(buffer);
             send_simple(command->auth, "error", "Could not begin this photo");
             return;
         }
+        s_photo_transport = transport;
+        s_photo_started_us = esp_timer_get_time();
+        ESP_LOGI(TAG, "photo begin: frame=%u wire=%u ack_every=%u",
+                 (unsigned)bytes, (unsigned)transport.wire_bytes, transport.ack_every);
         memcpy(s_photo_sha256, expected, sizeof expected);
         s_photo_auth = command->auth;
         /* Disconnect may race allocation, but cannot bind this buffer to a
@@ -867,6 +888,7 @@ static void process_photo_command(const command_t *command, const cJSON *root, c
             send_simple(command->auth, "error", "Invalid photo status request");
             return;
         }
+        s_photo_transport.pending = 0;
         /* Ordered with binary data on the same worker queue: this reply is a
          * drain barrier before a client refills after a Write Command loss. */
         char json[96];
@@ -885,9 +907,28 @@ static void process_photo_command(const command_t *command, const cJSON *root, c
     }
     if (strcmp(op, "photo_end") == 0) {
         uint8_t actual[32];
-        if (s_photo_rx.received != s_photo_rx.size ||
-            mbedtls_sha256(s_photo_rx.buffer, s_photo_rx.size, actual, 0) != 0) {
+        if (s_photo_rx.received != s_photo_rx.size) {
             send_simple(command->auth, "error", "Photo is incomplete");
+            return;
+        }
+        const size_t frame_size = epd_active_driver()->info.buf_bytes;
+        if (s_photo_rx.size != frame_size) {
+            int64_t start = esp_timer_get_time();
+            uint8_t *frame = heap_caps_malloc(frame_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!frame || !ble_photo_inflate(s_photo_rx.buffer, s_photo_rx.size, frame, frame_size)) {
+                free(frame);
+                photo_discard();
+                send_simple(command->auth, "error", "Could not decode this photo");
+                return;
+            }
+            free(s_photo_rx.buffer);
+            s_photo_rx.buffer = frame;
+            s_photo_rx.received = s_photo_rx.size = frame_size;
+            ESP_LOGI(TAG, "photo inflated in %u ms", (unsigned)((esp_timer_get_time() - start) / 1000));
+        }
+        if (mbedtls_sha256(s_photo_rx.buffer, s_photo_rx.size, actual, 0) != 0) {
+            photo_discard();
+            send_simple(command->auth, "error", "Could not verify this photo");
             return;
         }
         /* Atomic with respect to disconnect/reconnect; a valid commit must
@@ -904,6 +945,8 @@ static void process_photo_command(const command_t *command, const cJSON *root, c
         char json[80];
         snprintf(json, sizeof json, "{\"event\":\"photo_received\",\"id\":%" PRIu32 "}", id);
         send_event(command->auth, json);
+        ESP_LOGI(TAG, "photo RX: wire=%u verified_ms=%u", (unsigned)s_photo_transport.wire_bytes,
+                 (unsigned)((esp_timer_get_time() - s_photo_started_us) / 1000));
         vTaskDelay(pdMS_TO_TICKS(200));
         finish(BLE_SETUP_RESULT_PHOTO_RECEIVED);
         return;
@@ -1275,17 +1318,57 @@ static void log_photo_link(uint16_t conn)
              (unsigned)ble_att_mtu(conn));
 }
 
+#if TESSERAE_BLE_PHOTO_ENABLED
+/* Only the collision signal crosses tasks. The setup loop owns the timer,
+ * so no callback can survive NimBLE shutdown or operate on a later session. */
+static atomic_uint s_photo_interval_busy;
+
+static void photo_interval_result(uint16_t conn, int rc)
+{
+    if (conn == atomic_load(&s_conn) &&
+        (rc == BLE_HS_EBUSY || rc == BLE_HS_EALREADY ||
+         rc == BLE_HS_HCI_ERR(BLE_ERR_DIFF_TRANS_COLL) ||
+         rc == BLE_HS_HCI_ERR(BLE_ERR_LMP_COLLISION))) {
+        atomic_store(&s_photo_interval_busy, atomic_load(&s_generation));
+    }
+}
+
+static void poll_photo_interval(ble_photo_interval_t *state)
+{
+    uint16_t conn = atomic_load(&s_conn);
+    if (conn == BLE_HS_CONN_HANDLE_NONE) return;
+    uint32_t generation = atomic_load(&s_generation);
+    if (!ble_photo_interval_due(state, esp_timer_get_time(), generation,
+                               atomic_exchange(&s_photo_interval_busy, 0))) return;
+    struct ble_gap_conn_desc desc;
+    if (ble_gap_conn_find(conn, &desc) != 0 || desc.conn_itvl <= 12 ||
+        generation != atomic_load(&s_generation)) return;
+    /* 12 x 1.25 ms. A central choosing 30 ms remains fully supported. */
+    const struct ble_gap_upd_params params = {
+        .itvl_min = 12, .itvl_max = 12, .latency = 0, .supervision_timeout = 400,
+    };
+    int rc = ble_gap_update_params(conn, &params);
+    ESP_LOGI(TAG, "photo interval 15 ms request %u: rc=%d", state->attempts, rc);
+    photo_interval_result(conn, rc);
+}
+#endif
+
 static void request_photo_link(uint16_t conn)
 {
     if (s_mode != BLE_SETUP_MODE_PHOTO) return;
-    /* 15–30 ms, zero peripheral latency, 4 s supervision timeout. This is a
-     * preference, not a throughput guarantee; the central may decline it. */
+#if TESSERAE_BLE_PHOTO_ENABLED
+    /* Negotiate packet length and PHY first. Issuing a simultaneous
+     * interval request can fail with Different Transaction Collision. */
+    int length_rc = ble_gap_set_data_len(conn, 251, 2120);
+    if (length_rc) ESP_LOGI(TAG, "photo data length preference not applied: %d", length_rc);
+#else
     const struct ble_gap_upd_params params = {
         .itvl_min = 12, .itvl_max = 24, .latency = 0,
         .supervision_timeout = 400,
     };
     int rc = ble_gap_update_params(conn, &params);
     if (rc != 0) ESP_LOGI(TAG, "photo connection preference not applied: %d", rc);
+#endif
     log_photo_link(conn);
 }
 
@@ -1349,12 +1432,41 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         return 0;
     case BLE_GAP_EVENT_CONN_UPDATE:
         if (s_mode == BLE_SETUP_MODE_PHOTO) {
+#if TESSERAE_BLE_PHOTO_ENABLED
+            photo_interval_result(event->conn_update.conn_handle, event->conn_update.status);
+#endif
             if (event->conn_update.status != 0)
                 ESP_LOGI(TAG, "photo connection update declined: %d", event->conn_update.status);
             log_photo_link(event->conn_update.conn_handle);
         }
         return 0;
+#if TESSERAE_BLE_PHOTO_ENABLED
+    case BLE_GAP_EVENT_DATA_LEN_CHG:
+        if (s_mode == BLE_SETUP_MODE_PHOTO)
+            ESP_LOGI(TAG, "photo data length: tx=%u rx=%u",
+                     event->data_len_chg.max_tx_octets, event->data_len_chg.max_rx_octets);
+        return 0;
+    case BLE_GAP_EVENT_PHY_UPDATE_COMPLETE:
+        if (s_mode == BLE_SETUP_MODE_PHOTO)
+            ESP_LOGI(TAG, "photo PHY: status=%d tx=%u rx=%u", event->phy_updated.status,
+                     event->phy_updated.tx_phy, event->phy_updated.rx_phy);
+        return 0;
+#endif
     case BLE_GAP_EVENT_MTU:
+#if TESSERAE_BLE_PHOTO_ENABLED
+        if (s_mode == BLE_SETUP_MODE_PHOTO) {
+            uint8_t tx, rx;
+            uint16_t handle = event->mtu.conn_handle;
+            if (ble_gap_read_le_phy(handle, &tx, &rx) == 0) {
+                ESP_LOGI(TAG, "photo current PHY: tx=%u rx=%u", tx, rx);
+                if (rx != BLE_GAP_LE_PHY_2M) {
+                    int rc = ble_gap_set_prefered_le_phy(handle, BLE_HCI_LE_PHY_2M_PREF_MASK,
+                                                          BLE_HCI_LE_PHY_2M_PREF_MASK, 0);
+                    if (rc) ESP_LOGI(TAG, "photo PHY preference not applied: %d", rc);
+                }
+            }
+        }
+#endif
         log_photo_link(event->mtu.conn_handle);
         return 0;
     case BLE_GAP_EVENT_SUBSCRIBE:
@@ -1523,6 +1635,10 @@ ble_setup_result_t ble_setup_run(ble_setup_mode_t mode, uint32_t timeout_s)
     ble_setup_reassembly_reset(&s_qr_reassembly);
     ble_setup_reassembly_reset(&s_native_reassembly);
     s_generation = 0;
+#if TESSERAE_BLE_PHOTO_ENABLED
+    s_photo_interval_busy = 0;
+    ble_photo_interval_t photo_interval = {0};
+#endif
     s_reply_generation = 0;
 #if TESSERAE_BLE_PHOTO_ENABLED
     s_mode_reboot = false;
@@ -1530,7 +1646,16 @@ ble_setup_result_t ble_setup_run(ble_setup_mode_t mode, uint32_t timeout_s)
 #endif
     s_session_mutex = xSemaphoreCreateMutex();
     s_events = xEventGroupCreate();
-    s_commands = xQueueCreate(COMMAND_QUEUE_LEN, sizeof(command_t));
+#if TESSERAE_BLE_PHOTO_ENABLED
+    /* Low-memory sessions can still use the original four-packet window. */
+    s_photo_extended_queue = false;
+    if (mode == BLE_SETUP_MODE_PHOTO) {
+        s_commands = xQueueCreate(BLE_PHOTO_WWR_WINDOW, sizeof(command_t));
+        s_photo_extended_queue = s_commands != NULL;
+    }
+    if (!s_photo_extended_queue)
+#endif
+        s_commands = xQueueCreate(COMMAND_QUEUE_LEN, sizeof(command_t));
     if (!s_session_mutex || !s_events || !s_commands || !prepare_session()
 #if TESSERAE_BLE_PHOTO_ENABLED
         || !prepare_photo_capabilities()
@@ -1562,6 +1687,16 @@ ble_setup_result_t ble_setup_run(ble_setup_mode_t mode, uint32_t timeout_s)
         led_set(false);
         return BLE_SETUP_RESULT_ERROR;
     }
+#if TESSERAE_BLE_PHOTO_ENABLED
+    /* Each cumulative ACK calls NimBLE while holding the same mutex as
+     * incoming writes. Avoid synchronous per-notify UART output there.
+     * Keep warnings, errors and our link/transfer summaries. */
+    esp_log_level_t previous_level = ESP_LOG_NONE;
+    if (mode == BLE_SETUP_MODE_PHOTO) {
+        previous_level = esp_log_level_get("NimBLE");
+        if (previous_level > ESP_LOG_WARN) esp_log_level_set("NimBLE", ESP_LOG_WARN);
+    }
+#endif
     buttons_poll_init();
     int64_t started = esp_timer_get_time();
     int64_t deadline = started + (int64_t)timeout_s * 1000000;
@@ -1573,6 +1708,7 @@ ble_setup_result_t ble_setup_run(ble_setup_mode_t mode, uint32_t timeout_s)
         if (bits & BIT_DONE) break;
 #if TESSERAE_BLE_PHOTO_ENABLED
         if (mode == BLE_SETUP_MODE_PHOTO) {
+            poll_photo_interval(&photo_interval);
             int64_t authenticated = atomic_load(&s_photo_last_authenticated);
             int64_t last = authenticated ? authenticated : started;
             int64_t idle_us = (authenticated ? 300LL : 90LL) * 1000000;
@@ -1587,6 +1723,9 @@ ble_setup_result_t ble_setup_run(ble_setup_mode_t mode, uint32_t timeout_s)
         }
     }
     stop_ble();
+#if TESSERAE_BLE_PHOTO_ENABLED
+    if (previous_level > ESP_LOG_WARN) esp_log_level_set("NimBLE", previous_level);
+#endif
     epd_light_sleep_set_ble(false);
     led_set(false);
     if (button_exit) s_result = BLE_SETUP_RESULT_CANCELLED;

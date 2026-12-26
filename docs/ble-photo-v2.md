@@ -142,7 +142,7 @@ Example exact E1004 descriptor (minified size is under the 512-byte control
 message limit):
 
 ```json
-{"event":"photo_capabilities","schema":2,"kind":"seeed_reterminal_e1004","width":1200,"height":1600,"visible_width":1200,"visible_height":1600,"x_offset":0,"format":"spectra6-msb","stride":600,"bytes":960000,"chunk_bytes":384,"digest":"e4a1365bc0232bd2666dbd403055fa710ab6cbe60cf2eaa2805140a7ea5f0f3f","row_order":"top_down","lifecycle":"manual","max_window":4,"write_without_response":true}
+{"event":"photo_capabilities","schema":2,"kind":"seeed_reterminal_e1004","width":1200,"height":1600,"visible_width":1200,"visible_height":1600,"x_offset":0,"format":"spectra6-msb","stride":600,"bytes":960000,"chunk_bytes":384,"digest":"e4a1365bc0232bd2666dbd403055fa710ab6cbe60cf2eaa2805140a7ea5f0f3f","row_order":"top_down","lifecycle":"manual","max_window":4,"write_without_response":true,"deflate_raw":true,"wwr_window":16}
 ```
 
 Rows are top to bottom. The left pixel occupies the most significant bit(s) or
@@ -192,14 +192,12 @@ the descriptor and echoes its digest; it does not reconstruct it from a catalog.
 
 ## Transfer
 
-The optional `max_window` extension accepts integers 1–4. The receiver
-advertises `max_window:4`, tied to its four-command queue.
-A client may keep up to four ordered logical packets outstanding after the
-begin ACK. If the field is absent, use window 1; existing clients may continue
-stop-and-wait and ignore the extra capability. This transport limit does not
-change the canonical pixel descriptor/digest, encoded bytes, begin/end messages,
-crypto envelope or per-packet cumulative ACK shape. It is an opt-in client
-pipeline, with no new ACK batching or compression format:
+### Default transfer
+
+The optional `max_window` field accepts integers 1–4. The receiver keeps
+`max_window:4` even if a larger Write Command window is available. If absent,
+use window 1. Existing clients can ignore new fields, send the packed frame
+and receive a cumulative ACK for every packet.
 
 ```json
 {"op":"photo_begin","id":123,"schema":2,"bytes":960000,"format":"spectra6-msb","capability_digest":"<descriptor digest>","sha256":"<whole frame SHA-256>"}
@@ -257,13 +255,51 @@ event. Cumulative ACK/retry recovers a missing data ACK. Existing non-photo
 notification pacing remains. This is bounded queue handling, not a measured
 BLE throughput or energy result.
 
-Photo sessions request a 15–30 ms connection interval, zero peripheral latency
-and a 4-second supervision timeout using NimBLE `ble_gap_update_params`. The
-central can refuse; refusal does not terminate the session. Connection/update/MTU
-logs report actual interval, latency, timeout and MTU for hardware comparisons.
-These preferences follow [Apple QA1931](https://developer.apple.com/library/archive/qa/qa1931/)
-and the [ESP-IDF NimBLE connection API](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-guides/ble/get-started/ble-connection.html);
-they do not determine or prove maximum throughput.
+### Optional lossless compression and grouped acknowledgements
+
+The four experimental profiles advertise two independent options. A sender
+must check the authenticated capability reply before requesting either one.
+The descriptor digest, panel geometry and SHA-256 of the packed frame stay
+the same. An E1003 transfer requesting both options could begin with
+
+```json
+{"op":"photo_begin","id":123,"schema":2,"bytes":1314144,"format":"gray4-msb","capability_digest":"<descriptor digest>","sha256":"<whole frame SHA-256>","encoding":"deflate-raw","wire_bytes":400000,"wwr_window":16}
+```
+
+- With `deflate_raw:true`, the sender may supply `encoding:"deflate-raw"` and
+  `wire_bytes` together. Send one raw RFC 1951 stream without a zlib or gzip
+  wrapper. Use a positive compressed length strictly smaller than `bytes`.
+  Otherwise omit both fields and send the original frame. Packet offsets,
+  ACKs and `photo_status` count bytes on the wire. The receiver keeps both
+  buffers in PSRAM during decoding. The ROM decoder must consume the input
+  and produce exactly one panel buffer before the original SHA-256 is checked.
+- With `wwr_window:16`, a Write Without Response sender may echo
+  `wwr_window:16` in `photo_begin` and keep up to 16 packets outstanding.
+  Limit each write to the smaller of the platform limit and 244 bytes
+  including framing, leaving at most 211 payload bytes. With this opt-in,
+  one cumulative ACK covers each group of four packets. Begin, final packet,
+  gaps and duplicates still get immediate replies. A status barrier clears
+  the partial group. If the larger photo queue cannot be allocated the
+  receiver omits this field. Maintenance keeps its four-entry queue.
+
+### Link preferences and timing
+
+Photo sessions request a 251-byte link data length and prefer the 2M PHY.
+After 1.2 seconds the receiver requests a 15 ms interval if the current
+interval is longer. It retries once after 750 ms on controller contention.
+Each connection has a separate retry budget. The central may keep a longer
+interval or decline a preference without interrupting the transfer.
+See [Apple QA1931](https://developer.apple.com/library/archive/qa/qa1931/)
+and the [ESP-IDF NimBLE connection API](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-guides/ble/get-started/ble-connection.html).
+
+During a photo session the device suppresses NimBLE informational messages
+to avoid per-notification UART traffic. Warnings, errors and link summaries
+remain visible. The previous log level returns at session end. The `photo RX`
+line reports payload bytes and milliseconds from accepting `photo_begin`
+through verification and sending the receipt. Divide `wire` by `verified_ms`
+for decimal KB/s. Record panel refresh separately.
+
+### Finish or cancel
 
 ```json
 {"op":"photo_end","id":123}
@@ -280,14 +316,7 @@ matching incomplete buffer and does not paint. Short frames, failed hashes,
 cancelled and disconnected transfers cannot paint. There is no cross-connection
 resume in this version.
 
-## Window versus packed-byte RLE
-
-This iteration chooses window 4, preserving the receiver and all existing
-wire/crypto/pixel contracts. Window 8 would exceed the current command-queue
-bound; increasing it has no demonstrated benefit yet. The pipeline overlaps
-application-level ACK waits; it does **not** divide the number of packets or
-notifications by four, and ATT writes still await responses. A fourfold speedup
-cannot be inferred.
+## Packed-byte RLE comparison
 
 A simple RLE alternative using `[count:1 byte (1..255), packed_byte:1 byte]`
 reduces flat content substantially but can double high-entropy/dithered data.
@@ -299,19 +328,16 @@ An offline model (no compression metadata) produces:
 | Existing palette bars | 960000 / 19200 | 1314144 / 67392 |
 | Deterministic valid-palette high-entropy surrogate | 960000 / 1866490 | 1314144 / 2618228 |
 
-These surrogates are not real photos. RLE is deferred: it needs explicit
-encoding negotiation, encoded versus decoded size/offset rules, bounded
-streaming decode, original-frame hashing, raw fallback and new adversarial
-coverage. Its additional protocol/code surface is unnecessary for the first
-window acceptance pass. A future RLE extension must never silently replace raw
-frames. Reproduce the counts with:
+These synthetic inputs illustrate why the sender should only compress when
+the result is smaller. The optional encoding above uses DEFLATE. RLE remains
+an offline comparison. Reproduce the counts with
 
 ```sh
 python3 tools/generate_ble_photo_fixtures.py /tmp/photo-v2-fixtures
 python3 tools/analyze_ble_photo_transport.py /tmp/photo-v2-fixtures
 ```
 
-E1004 still has 2500 logical data packets and E1003 3423. In the old code, the
+At 384 uncompressed bytes per packet, E1004 has 2500 packets and E1003 3423. In the old code, the
 fixed 15 ms delay alone accumulated to 37.500 s and 51.345 s respectively
 (excluding begin/end and fragmentation). Those are static lower-bound delay
 counts, **not measured transfer times**. Real elapsed time depends on MTU,
@@ -338,8 +364,9 @@ cancellation, bad hashes, short/oversized frames, immutable commit, generation
 isolation, a complete 4 MiB frame, NVS open/set/commit failures, one-shot prompt
 consumption, v1 migration, key reuse/revocation, corrupt/unreadable configuration
 recovery without reads, and the post-mode-commit command gate.
-Existing maintenance gesture and BLE
-crypto vectors remain covered.
+The transport tests cover malformed options, queue fallback, grouped and
+final ACKs, controller contention and reconnection. The ROM decoder requires
+on-device validation. Maintenance gesture and BLE crypto vectors remain covered.
 
 Small descriptor/hash goldens are in `test/fixtures/ble_photo`; the generator
 recreates raw bars without storing large binaries in Git. E1004 bars are black,
@@ -447,10 +474,12 @@ separate acceptance steps.
   mode blob, confirm explicit read-error diagnostics, then restore Automatic
   without erasing network/server credentials; verify actual NVS write failures
   remain errors. Host fault injection does not prove flash power-loss behavior.
-- Compare reliable writes/window 1 (older Companion) and negotiated Write
-  Commands/window 4 with identical frames, MTU, RSSI and connection conditions;
-  record transfer-only time, retries, refresh time and current separately. No
-  physical speed or power result is available.
+- Compare the original sender with a compatible sender on the same photo and
+  crop. Check `photo link`, `photo begin` and `photo RX` after two separate
+  wakes. Record the interval, wire bytes, verified time and refresh time.
+  Check the displayed pixels and repeat with compression disabled.
+- Exercise truncated, trailing and oversized decoded data and a wrong frame
+  hash. Confirm the previous image remains visible after each rejection.
 - Test low battery, charging/recovery, practical 960 KB/1.31 MB throughput, MTU/packet
   fragmentation, RSSI/retry behavior, panel refresh current and asleep current.
 - On E1003, check the asymmetric nibble/orientation pattern and memory headroom
