@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- An empty card slot is tried once per wake instead of twice. On a board with no card-detect line (the reTerminal Sticky) the firmware cannot tell an empty slot from a slow card without trying, so it makes three attempts, and it did so twice at every wake, once for offline decks and once for offline albums, a bit under half a second each. A mount that fails is now remembered for the rest of that wake: the second caller returns at once and the log says `mount skipped: the earlier attempt this wake failed`. Nothing is kept across deep sleep, so a card put in later is found at the next wake. Built, not tried on a board.
+
 ## [1.74.0] - 2026-12-19
 
 ### Added
