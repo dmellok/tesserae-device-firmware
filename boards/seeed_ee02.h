@@ -1,11 +1,13 @@
 /*
  * Board: Seeed Studio XIAO ePaper Driver Board EE02
  *   - MCU:   XIAO ESP32-S3 Plus (ESP32-S3 + PSRAM), native USB (no CH340)
- *   - Panel: 13.3" T133A01, dual-chip Spectra-6, 1200x1600 (six-colour E6)
+ *   - Panel: 13.3" T133A01 or 7.09" GDEB0709E01, dual-chip Spectra-6
  *
- * The panel is the SAME T133A01 as the reTerminal E1004, so this board REUSES
- * the spectra6_t133a01_dual driver unchanged (byte-identical init/refresh). Only
- * the pin map differs -- taken from Seeed's own Seeed_GFX
+ * Both use the E1004's init registers and left/right frame split. The 7.09"
+ * kit releases both selects before BUSY and sleeps via the primary controller.
+ * https://wiki.seeedstudio.com/7inch09_epaper_kit_with_esp_idf/
+ *
+ * Pin map from Seeed_GFX
  * (User_Setups/EPaper_Board_Pins_Setups.h, USE_XIAO_EPAPER_DISPLAY_BOARD_EE02):
  *   TFT_CS=44 (CS_M), TFT_CS1=41 (CS_S), TFT_DC=10, TFT_BUSY=4, TFT_RST=38,
  *   TFT_ENABLE=43, SCLK=D8=GPIO7, MOSI=D10=GPIO9.
@@ -47,17 +49,21 @@
 #define EPD_COL_BLUE    0x5
 #define EPD_COL_GREEN   0x6
 
-/* Board model -> default device id "Seeed_EE02_<mac-suffix>". */
+/* Separate registration and OTA identities for the two panel sizes. */
+#ifdef TESSERAE_BOARD_SEEED_EE02_709
+#define TESSERAE_DEVICE_MODEL  "Seeed_EE02_709"
+#define TESSERAE_DEVICE_KIND   "seeed_ee02_709"
+#define EPD_T133_GDEB0709E01   1
+#define EPD_T133_BUSY_WARN_MS  40000  /* ~27 s at room temperature */
+#else
 #define TESSERAE_DEVICE_MODEL  "Seeed_EE02"
-#define TESSERAE_BLE_HARDWARE_CODE  5
-
-/* Tesserae hardware-catalog kind. Same 1200x1600 4bpp Spectra-6 frame (960000
- * bytes) as the E1004, so the server maps this to the existing renderer. */
 #define TESSERAE_DEVICE_KIND   "seeed_ee02"
+#define TESSERAE_BLE_HARDWARE_CODE  5
+#endif
 
 /* Cloud-relay self-report (docs/relay/contract.md, POST /v1/pair).
  * Values come from this board's entry in the Tesserae hardware
- * catalog (hardware/<vendor>/seeed_ee02.json): "protocol" is the
+ * catalog (hardware/seeed/ee02*.json): "protocol" is the
  * device KIND that selects the renderer/.bin packer, and
  * "panel.gamut" is the palette the server quantizes to. Both are
  * hardware facts, so the panel reports them at pairing and the
@@ -97,5 +103,5 @@
 /* MCU tier: ESP32-S3 + octal PSRAM. */
 #define MCU_TIER_S3_OCTAL_PSRAM 1
 
-/* Selected panel driver: Family A variant, T133A01 dual-chip (shared w/ E1004). */
+/* Selected panel driver: Family A dual-chip (shared with E1004). */
 #define PANEL_DRIVER_SPECTRA6_T133A01_DUAL 1

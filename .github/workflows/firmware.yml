@@ -142,6 +142,7 @@ jobs:
           - seeed-reterminal-e1004
           - waveshare-photopainter-73
           - seeed-ee02
+          - seeed-ee02-709
           - gooddisplay-esp32-133c02
           - soldered-inkplate-13spectra
           - huessen-epf1301

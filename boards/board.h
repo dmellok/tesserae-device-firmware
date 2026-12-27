@@ -30,7 +30,7 @@
 #  include "seeed_reterminal_e1003.h"
 #elif defined(TESSERAE_BOARD_WAVESHARE_PHOTOPAINTER_73)
 #  include "waveshare_photopainter_73.h"
-#elif defined(TESSERAE_BOARD_SEEED_EE02)
+#elif defined(TESSERAE_BOARD_SEEED_EE02) || defined(TESSERAE_BOARD_SEEED_EE02_709)
 #  include "seeed_ee02.h"
 #elif defined(TESSERAE_BOARD_GOODDISPLAY_ESP32_133C02)
 #  include "gooddisplay_esp32_133c02.h"

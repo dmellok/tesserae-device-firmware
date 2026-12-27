@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- Experimental Seeed XIAO 7.09" ePaper DIY Kit (EE02, GDEB0709E01). Build `seeed-ee02-709` for Wi-Fi setup or `seeed-ee02-709-selftest` for colour bars. The new kind `seeed_ee02_709` keeps firmware updates separate from the 13.3" EE02. Awaiting a hardware test.
+
 ## [1.75.0] - 2026-12-26
 
 ### Changed
