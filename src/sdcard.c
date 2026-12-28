@@ -1,6 +1,9 @@
 /* sdcard.c -- runtime-probed microSD mount. See sdcard.h for the contract. */
 
 #include "sdcard.h"
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+#include "rest_config.h"
+#endif
 
 #if defined(TESSERAE_SD_SLOT)
 
@@ -180,6 +183,11 @@ void sdcard_reserve_bus(void)
 bool sdcard_mount(void)
 {
     if (s_card) return true;
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+    /* Do not even raise the rail when the user has no card. The shared
+     * display bus is still reserved independently before the first paint. */
+    if (rest_config_get()->skip_sd_card) return false;
+#endif
     if (s_mount_failed) {
         /* Nothing to undo: the failed attempt already parked the lines and
          * cut the slot rail, and nothing below has run. */

@@ -15,6 +15,7 @@
 #include "rest_config.h"
 #include "app_config.h"
 #include "battery.h"
+#include "buzzer.h"
 #include "button_report.h"
 #include "diag_run.h"     /* detected-failure report on /status */
 #include "log_capture.h"  /* logs capability on /status */
@@ -1178,10 +1179,16 @@ rest_status_t rest_post_status(int rssi, const char *ip,
     out->next_poll_s = -1;
     out->sleep_interval_s = -1;
     out->button_wake_s = -1;
+#if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
+    out->status_led_enabled = -1;
+#endif
 #if BOARD_HAS_TOUCH
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+    out->skip_sd_card = -1;
+#endif
     out->touch_enabled = -1;
     out->touch_linger_s = -1;
-    out->touch_gesture = -1;
+    out->touch_wake_mode = -1;
     out->touch_quiet = -1;
 #endif
 #ifdef BOARD_FRONTLIGHT_M5PM1
@@ -1357,7 +1364,15 @@ rest_status_t rest_post_status(int rssi, const char *ip,
     if (cfg) {
         out->sleep_interval_s = json_get_int(cfg, "sleep_interval_s", -1);
         out->button_wake_s    = json_get_int(cfg, "button_wake_s", -1);
+#if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
+        cJSON *led = cJSON_GetObjectItemCaseSensitive(cfg, "status_led_enabled");
+        if (cJSON_IsBool(led)) out->status_led_enabled = cJSON_IsTrue(led) ? 1 : 0;
+#endif
 #if BOARD_HAS_TOUCH
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+        cJSON *skip = cJSON_GetObjectItemCaseSensitive(cfg, "skip_sd_card");
+        if (cJSON_IsBool(skip)) out->skip_sd_card = cJSON_IsTrue(skip) ? 1 : 0;
+#endif
         cJSON *te = cJSON_GetObjectItemCaseSensitive(cfg, "touch_enabled");
         if (cJSON_IsBool(te))        out->touch_enabled = cJSON_IsTrue(te) ? 1 : 0;
         else if (cJSON_IsNumber(te)) out->touch_enabled = te->valueint ? 1 : 0;
@@ -1373,8 +1388,11 @@ rest_status_t rest_post_status(int rssi, const char *ip,
          * an older server never flips a panel. */
         char tw[12] = {0};
         json_get_str(cfg, "touch_wake", tw, sizeof tw);
-        if (strcmp(tw, "gesture") == 0)  out->touch_gesture = 1;
-        else if (strcmp(tw, "tap") == 0) out->touch_gesture = 0;
+        if (strcmp(tw, "gesture") == 0)  out->touch_wake_mode = TOUCH_WAKE_GESTURE;
+        else if (strcmp(tw, "tap") == 0) out->touch_wake_mode = TOUCH_WAKE_TAP;
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+        else if (strcmp(tw, "button") == 0) out->touch_wake_mode = TOUCH_WAKE_BUTTON;
+#endif
 #endif
 #ifdef BOARD_FRONTLIGHT_M5PM1
         out->frontlight_pct = json_get_int(cfg, "frontlight_pct", -1);
@@ -1385,6 +1403,15 @@ rest_status_t rest_post_status(int rssi, const char *ip,
         else if (cJSON_IsNumber(be)) out->beep_enabled = be->valueint ? 1 : 0;
         out->beep_volume = json_get_int(cfg, "beep_volume", -1);
         json_get_str(cfg, "beep_pattern", out->beep_pattern, sizeof out->beep_pattern);
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+        /* Only this heartbeat. Never persist the command or play a
+         * missed alert later, and honour a muted volume. */
+        if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(r, "buzzer_alert")) &&
+            cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cfg, "ha_alert_enabled"))) {
+            int volume = out->beep_volume >= 0 ? out->beep_volume : c->beep_volume;
+            if (volume > 0) buzzer_play("1800:80,0:70,2200:80", volume);
+        }
+#endif
 #endif
         char tz[40] = {0};
         json_get_str(cfg, "tz", tz, sizeof tz);

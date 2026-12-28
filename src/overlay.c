@@ -509,6 +509,43 @@ bool overlay_patch_parse(const char *json, size_t len, int panel_w,
     return ok;
 }
 
+bool overlay_patch_fast_2bpp(const overlay_patch_doc_t *doc, const uint8_t *fb,
+                            int width, int height, const uint8_t *blob,
+                            size_t len, bool partial_greys)
+{
+    if (!doc || !fb || !blob || width <= 0 || width % 4 || height <= 0 ||
+        len != doc->bytes || doc->n_rects < 1 || doc->n_rects > OVERLAY_MAX_PATCH_RECTS)
+        return false;
+
+    /* One third of the panel, counting overlaps twice. The enclosing
+     * window can be much larger for clocks and sensors at opposite ends. */
+    int64_t area = 0;
+    for (int i = 0; i < doc->n_rects; i++) {
+        const overlay_patch_rect_t *r = &doc->rects[i];
+        if (!patch_rect_ok(r, width, height, 2, doc->bytes)) return false;
+        area += (int64_t)r->w * r->h;
+        if (area * 3 > (int64_t)width * height) return false;
+        if (partial_greys) continue;
+
+        /* A two-tone shadow only records black and white. Unchanged
+         * anti-aliased pixels are fine, but a change to or from either
+         * middle grey cannot be represented by this partial. */
+        const uint8_t *src = blob + r->offset;
+        for (int y = 0; y < r->h; y++) {
+            const uint8_t *dst = fb + (size_t)(r->y + y) * (width / 4) + r->x / 4;
+            for (int x = 0; x < r->w / 4; x++) {
+                unsigned old = dst[x], next = *src++;
+                if (old == next) continue;
+                for (int k = 0; k < 4; k++, old >>= 2, next >>= 2) {
+                    unsigned a = old & 3, b = next & 3;
+                    if (a != b && (a == 1 || a == 2 || b == 1 || b == 2)) return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 bool overlay_patch_apply_rect(uint8_t *fb, int fb_w, int fb_h, int bpp,
                               const overlay_patch_rect_t *r,
                               const uint8_t *blob, size_t blob_len)

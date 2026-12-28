@@ -44,7 +44,7 @@ static const char *TAG = "rest_cfg";
 #if BOARD_HAS_TOUCH
 #define NVS_KEY_TOUCH_EN   "touch_en"
 #define NVS_KEY_TOUCH_LIN  "touch_lin"
-#define NVS_KEY_TOUCH_GEST "touch_gest"  /* touch_wake == "gesture" */
+#define NVS_KEY_TOUCH_GEST "touch_gest"  /* touch wake mode, originally a bool */
 #endif
 #ifdef BOARD_BUZZER_PIN
 /* Separate from the touch block on purpose: the mono reTerminals carry the
@@ -123,15 +123,24 @@ void rest_config_load(void)
         load_str(h, NVS_KEY_ETAG,    s_cfg.last_frame_etag,sizeof s_cfg.last_frame_etag);
         int32_t s = 0;
         if (nvs_get_i32(h, NVS_KEY_SLEEP_S, &s) == ESP_OK && s > 0) s_cfg.sleep_s = s;
+#if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
+        uint8_t off = 0;
+        if (nvs_get_u8(h, "led_off", &off) == ESP_OK) s_cfg.status_led_off = (off == 1);
+#endif
         int32_t bw = 0;
         if (nvs_get_i32(h, NVS_KEY_BTN_WAKE, &bw) == ESP_OK && bw >= 0) s_cfg.button_wake_s = bw;
 #if BOARD_HAS_TOUCH
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+        uint8_t skip = 0;
+        if (nvs_get_u8(h, "skip_sd", &skip) == ESP_OK) s_cfg.skip_sd_card = (skip == 1);
+#endif
         uint8_t te = 0;
         if (nvs_get_u8(h, NVS_KEY_TOUCH_EN, &te) == ESP_OK) s_cfg.touch_enabled = (te != 0);
         int32_t tl = 0;
         if (nvs_get_i32(h, NVS_KEY_TOUCH_LIN, &tl) == ESP_OK && tl >= 0) s_cfg.touch_linger_s = tl;
         uint8_t tg = 0;
-        if (nvs_get_u8(h, NVS_KEY_TOUCH_GEST, &tg) == ESP_OK) s_cfg.touch_gesture = (tg != 0);
+        if (nvs_get_u8(h, NVS_KEY_TOUCH_GEST, &tg) == ESP_OK)
+            s_cfg.touch_wake_mode = tg <= TOUCH_WAKE_BUTTON ? tg : TOUCH_WAKE_TAP;
 #endif
 #ifdef BOARD_FRONTLIGHT_M5PM1
         int32_t fl = 0;
@@ -242,11 +251,17 @@ esp_err_t rest_config_save(void)
     if (err == ESP_OK) err = nvs_set_str(h, NVS_KEY_DEVID,   s_cfg.device_id);
     if (err == ESP_OK) err = nvs_set_str(h, NVS_KEY_ETAG,    s_cfg.last_frame_etag);
     if (err == ESP_OK) err = nvs_set_i32(h, NVS_KEY_SLEEP_S, s_cfg.sleep_s);
+#if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
+    if (err == ESP_OK) err = nvs_set_u8(h, "led_off", s_cfg.status_led_off ? 1 : 0);
+#endif
     if (err == ESP_OK) err = nvs_set_i32(h, NVS_KEY_BTN_WAKE, s_cfg.button_wake_s);
 #if BOARD_HAS_TOUCH
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+    if (err == ESP_OK) err = nvs_set_u8(h, "skip_sd", s_cfg.skip_sd_card ? 1 : 0);
+#endif
     if (err == ESP_OK) err = nvs_set_u8(h, NVS_KEY_TOUCH_EN, s_cfg.touch_enabled ? 1 : 0);
     if (err == ESP_OK) err = nvs_set_i32(h, NVS_KEY_TOUCH_LIN, s_cfg.touch_linger_s);
-    if (err == ESP_OK) err = nvs_set_u8(h, NVS_KEY_TOUCH_GEST, s_cfg.touch_gesture ? 1 : 0);
+    if (err == ESP_OK) err = nvs_set_u8(h, NVS_KEY_TOUCH_GEST, s_cfg.touch_wake_mode);
 #endif
     /* A sibling of the touch block, not nested in it: a button-only board
      * (E1001/E1002) has a buzzer and no digitizer, and nesting these left it
@@ -358,6 +373,15 @@ void rest_config_set_device_token(const char *tok) { set_str(s_cfg.device_token,
 void rest_config_set_frame_etag(const char *etag)  { set_str(s_cfg.last_frame_etag, sizeof s_cfg.last_frame_etag, etag); }
 void rest_config_set_sleep_s(int32_t s)            { if (s > 0) s_cfg.sleep_s = s; }
 
+#if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
+bool rest_config_update_status_led(int enabled)
+{
+    if (enabled < 0 || s_cfg.status_led_off == (enabled == 0)) return false;
+    s_cfg.status_led_off = (enabled == 0);
+    return true;
+}
+
+#endif
 void rest_config_set_button_wake_s(int32_t s)
 {
     if (s < 0)  s = 0;
@@ -366,13 +390,22 @@ void rest_config_set_button_wake_s(int32_t s)
 }
 
 #if BOARD_HAS_TOUCH
-void rest_config_set_touch(bool enabled, int32_t linger_s, bool gesture)
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+bool rest_config_update_skip_sd(int skip)
+{
+    if (skip < 0 || s_cfg.skip_sd_card == (skip != 0)) return false;
+    s_cfg.skip_sd_card = (skip != 0);
+    return true;
+}
+#endif
+
+void rest_config_set_touch(bool enabled, int32_t linger_s, uint8_t wake_mode)
 {
     if (linger_s < 0)  linger_s = 0;
     if (linger_s > 60) linger_s = 60;
     s_cfg.touch_enabled  = enabled;
     s_cfg.touch_linger_s = linger_s;
-    s_cfg.touch_gesture  = gesture;
+    s_cfg.touch_wake_mode = wake_mode;
 }
 #endif
 

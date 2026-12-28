@@ -203,6 +203,14 @@ widgets (touch v3), tap echo and frame patches: the E1003's IT8951 has hardware
 DU and GC16 partial modes, and the Sticky's SSD1677 driver paints two-tone
 windowed partials from a shadow of the 4-gray frame.
 
+On Sticky, **Button only** parks the touch controller during sleep.
+Enable touch and set a nonzero button wake window for follow-up taps.
+**Skip SD card** skips the slot probe on future wakes until turned off.
+Leave it off for offline albums. **Home Assistant buzzer alerts** allows
+a double beep on a REST check-in within 30 seconds of a Play alert press.
+The alarm does not wake the board. Set volume to zero to silence it.
+These options require a matching server and are off by default.
+
 ## Architecture
 
 ```
@@ -271,7 +279,10 @@ never a black box:
   device sleeps and retries (it does **not** reopen the portal).
 - **Wi-Fi drops on a set-up panel** (router off overnight, out of range) —
   the panel retries every minute for about 12 minutes, then opens the setup
-  portal once (15 minutes). If nobody uses it, the panel shows *"Wi-Fi
+  portal once. On automatic retries it scans all channels and allows one
+  retry per wake (up to 30 seconds of connection waiting). The automatic
+  portal closes after 15 minutes even if a nearby phone joins and stays
+  connected. If no settings are saved, the panel shows *"Wi-Fi
   unavailable"* and from then on retries the stored network every 12 minutes
   (every 30 after about two hours) with the radio off in between, and does
   not reopen the portal for that outage. It rejoins on its own when the
@@ -283,6 +294,15 @@ never a black box:
 
 To avoid re-refreshing the slow panel on every retry, these status splashes
 paint only on a cold / post-setup boot, not on timer wakes.
+
+### A panel very close to its access point
+
+If the panel repeatedly reports `auth expired` with a strong signal and
+the correct credentials, try moving it farther from the access point.
+For a fixed installation, add `-DWIFI_TX_POWER_DBM=10` to the board's
+PlatformIO build flags and rebuild. This limits station transmit power
+after Wi-Fi starts. The driver selects a supported power step. A low
+limit can reduce range. Omit the flag for the normal driver setting.
 
 ## Tesserae REST protocol
 

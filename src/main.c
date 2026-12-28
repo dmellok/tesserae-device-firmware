@@ -973,8 +973,9 @@ static void sleep_forever_or_until_timer(void)
      * mode and arms ext0 itself, and the mask below stays 0 (#327). Off by
      * default -> touch_wake_mask stays 0 and this is just the buttons. */
     uint64_t touch_wake_mask = 0;
-    if ((rest_config_get()->touch_enabled || s_native_sleep) && !s_touch_quiet) {
-        touch_prepare_sleep(rest_config_get()->touch_gesture);
+    if ((rest_config_get()->touch_enabled || s_native_sleep) && !s_touch_quiet &&
+        rest_config_get()->touch_wake_mode != TOUCH_WAKE_BUTTON) {
+        touch_prepare_sleep(rest_config_get()->touch_wake_mode == TOUCH_WAKE_GESTURE);
         touch_wake_mask = touch_sleep_wake_mask();   /* 0 when INT is armed as ext0 */
     } else {
         /* Touch off is not the same as touch quiet: a digitiser on an ungated
@@ -1054,6 +1055,11 @@ static void show_wifi_unavailable_screen(void)
 static void run_provisioning_then_reboot(const char *note)
 {
     const char *portal_note = note;
+    /* An automatically offered setup AP should not stay awake all night
+     * when a nearby phone rejoins it. Manual and first setup stay idle-based. */
+    bool outage_portal = s_wifi_fail_count >= WIFI_FAIL_AP_THRESHOLD &&
+                         !s_outage_user_reopen &&
+                         (rest_config_get()->device_token[0] || relay_ready());
     /* The portal is being offered now; outage mode starts again only if it
      * expires unused (below). */
     outage_clear();
@@ -1074,7 +1080,7 @@ static void run_provisioning_then_reboot(const char *note)
         if (portal_note) splash_show_portal_note(portal_note);
         else             splash_show_portal();
 #endif
-        provisioning_result_t result = provisioning_serve();
+        provisioning_result_t result = provisioning_serve(outage_portal);
         led_set(false);
         if (result == PROVISIONING_RESULT_SAVED) {
             ESP_LOGI(TAG, "creds saved; rebooting to use them");
@@ -1082,6 +1088,7 @@ static void run_provisioning_then_reboot(const char *note)
             /* not reached */
         }
         if (result == PROVISIONING_RESULT_BLE_REQUESTED) {
+            outage_portal = false;  /* physical setup request */
             ble_setup_result_t ble_result = ble_setup_run(
                 setup_ble_mode(), BLE_SETUP_TIMEOUT_S);
             if (apply_ble_result(ble_result)) return;
@@ -2678,6 +2685,9 @@ bool native_beat(native_beat_t *out)
         return false;
     }
     bool dirty = false;
+#if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
+    if (rest_config_update_status_led(so->status_led_enabled)) dirty = true;
+#endif
     if (so->logs_upload) log_capture_upload();
     ota_log_flush_if_due();
     if (so->sleep_interval_s > 0 && so->sleep_interval_s != rest_config_get()->sleep_s) {
@@ -2685,13 +2695,16 @@ bool native_beat(native_beat_t *out)
         dirty = true;
     }
 #if BOARD_HAS_TOUCH
-    if (so->touch_enabled >= 0 || so->touch_linger_s >= 0 || so->touch_gesture >= 0) {
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+    if (rest_config_update_skip_sd(so->skip_sd_card)) dirty = true;
+#endif
+    if (so->touch_enabled >= 0 || so->touch_linger_s >= 0 || so->touch_wake_mode >= 0) {
         const rest_config_t *tc = rest_config_get();
         bool    en  = (so->touch_enabled  >= 0) ? (so->touch_enabled != 0) : tc->touch_enabled;
         int32_t lin = (so->touch_linger_s >= 0) ? so->touch_linger_s       : tc->touch_linger_s;
-        bool    ges = (so->touch_gesture  >= 0) ? (so->touch_gesture != 0) : tc->touch_gesture;
-        if (en != tc->touch_enabled || lin != tc->touch_linger_s || ges != tc->touch_gesture) {
-            rest_config_set_touch(en, lin, ges);
+        uint8_t mode = so->touch_wake_mode >= 0 ? (uint8_t)so->touch_wake_mode : tc->touch_wake_mode;
+        if (en != tc->touch_enabled || lin != tc->touch_linger_s || mode != tc->touch_wake_mode) {
+            rest_config_set_touch(en, lin, mode);
             dirty = true;
         }
     }
@@ -2867,7 +2880,6 @@ void app_main(void)
     /* Log capture next, so the uploadable log covers as much of the wake as
      * it can. UART output is unchanged. */
     log_capture_init();
-    led_init();   /* on: "booting" (off again below unless this is a cold boot) */
 
     /* Park the SD card's chip-select before ANY code touches the shared SPI
      * bus (selftests included) -- a floating CS with a card fitted disturbs
@@ -2889,6 +2901,8 @@ void app_main(void)
     if (nvs_early != ESP_OK)
         ESP_LOGW(TAG, "early nvs init: %s (config reads defaults until wifi init)",
                  esp_err_to_name(nvs_early));
+    /* Read the saved LED preference before driving the pin, even at boot. */
+    led_init();
     /* Setup over the console port (serial_setup.h): a flasher or the cloud
      * console can hand the board its Wi-Fi and server right after writing the
      * firmware, and any time it is plugged in. Needs NVS, hence here. */
@@ -4085,7 +4099,17 @@ void app_main(void)
         return;
     }
 
-    esp_err_t err = wifi_sta_connect_stored();
+    const bool onboarded = bc->device_token[0] != '\0' || relay_ready();
+    const bool retry = onboarded && (s_wifi_fail_count || s_outage_portal_fp) &&
+                       !woke_by_button && !s_outage_user_reopen &&
+                       esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER;
+    int64_t join_start = esp_timer_get_time();
+    esp_err_t err = retry ? wifi_sta_retry_stored() : wifi_sta_connect_stored();
+    if (retry || err != ESP_OK)
+        ESP_LOGI(TAG, "Wi-Fi %s: %s in %lld ms (misses=%lu outage retries=%lu)",
+                 retry ? "timed retry" : "join", esp_err_to_name(err),
+                 (long long)((esp_timer_get_time() - join_start) / 1000),
+                 (unsigned long)s_wifi_fail_count, (unsigned long)s_outage_retries);
     if (err != ESP_OK) {
 #if BOARD_HAS_TOUCH
         /* Couldn't send this wake's touch -- queue it (RTC) to replay once WiFi
@@ -4107,8 +4131,6 @@ void app_main(void)
          * successful connect, never here. A never-onboarded device goes
          * straight to the portal, since there the creds themselves are the
          * likely problem. */
-        bool onboarded = rest_config_get()->device_token[0] != '\0' ||
-                         relay_ready();
         if (s_outage_portal_fp && s_outage_portal_fp != wifi_creds_fingerprint()) {
             ESP_LOGI(TAG, "Wi-Fi credentials changed since the portal expired; "
                           "leaving outage retry mode");
@@ -4595,6 +4617,9 @@ void app_main(void)
             /* A confirmed / rolled_back resolved at boot went out with this
              * heartbeat; its OTA log follows. */
             ota_log_flush_if_due();
+#if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
+            if (rest_config_update_status_led(so.status_led_enabled)) cfg_dirty = true;
+#endif
             if (so.sleep_interval_s > 0 && so.sleep_interval_s != rest_config_get()->sleep_s) {
                 rest_config_set_sleep_s(so.sleep_interval_s);
                 cfg_dirty = true;
@@ -4614,16 +4639,20 @@ void app_main(void)
 #if BOARD_HAS_TOUCH
             /* Touch config arrives in the same "config" object as sleep_interval_s.
              * -1 means the field was absent; keep the current value then. */
-            if (so.touch_enabled >= 0 || so.touch_linger_s >= 0 || so.touch_gesture >= 0) {
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+            if (rest_config_update_skip_sd(so.skip_sd_card)) cfg_dirty = true;
+#endif
+            if (so.touch_enabled >= 0 || so.touch_linger_s >= 0 || so.touch_wake_mode >= 0) {
                 const rest_config_t *tc = rest_config_get();
                 bool    en  = (so.touch_enabled  >= 0) ? (so.touch_enabled != 0) : tc->touch_enabled;
                 int32_t lin = (so.touch_linger_s >= 0) ? so.touch_linger_s       : tc->touch_linger_s;
-                bool    ges = (so.touch_gesture  >= 0) ? (so.touch_gesture != 0) : tc->touch_gesture;
-                if (en != tc->touch_enabled || lin != tc->touch_linger_s || ges != tc->touch_gesture) {
-                    rest_config_set_touch(en, lin, ges);
+                uint8_t mode = so.touch_wake_mode >= 0 ? (uint8_t)so.touch_wake_mode : tc->touch_wake_mode;
+                if (en != tc->touch_enabled || lin != tc->touch_linger_s || mode != tc->touch_wake_mode) {
+                    rest_config_set_touch(en, lin, mode);
                     cfg_dirty = true;
                     ESP_LOGI(TAG, "touch config: enabled=%d linger=%lds wake=%s",
-                             en, (long)lin, ges ? "gesture" : "tap");
+                             en, (long)lin, mode == TOUCH_WAKE_BUTTON ? "button" :
+                             mode == TOUCH_WAKE_GESTURE ? "gesture" : "tap");
                 }
             }
 #endif

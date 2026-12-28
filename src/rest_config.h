@@ -27,15 +27,18 @@ typedef struct {
     char    device_id[33];        /* canonical id (server-assigned, MAC-matched) */
     char    last_frame_etag[80];  /* cached across wakes for If-None-Match */
     int32_t sleep_s;              /* deep-sleep interval, seconds */
+#if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
+    bool    status_led_off;         /* default false, so older installs retain the indicator */
+#endif
     int32_t button_wake_s;        /* server config: stay awake N s after a button
                                      press listening for more (0-60, 0 = off) */
 #if BOARD_HAS_TOUCH
-    bool    touch_enabled;        /* server config: arm GT911 touch wake (default false) */
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+    bool    skip_sd_card;
+#endif
+    bool    touch_enabled;        /* server config: enable awake touch (default false) */
     int32_t touch_linger_s;       /* server config: stay awake N s after a touch (0-60) */
-    bool    touch_gesture;        /* server config touch_wake == "gesture": park the
-                                   * digitiser in gesture mode across sleep (a double
-                                   * tap or swipe wakes it, ~1 mA) instead of the tap
-                                   * wake that keeps it scanning (default false) */
+    uint8_t touch_wake_mode;      /* TOUCH_WAKE_* below, independent of awake input */
 #endif
 #ifdef BOARD_FRONTLIGHT_M5PM1
     int32_t frontlight_pct;       /* server config: panel frontlight, 0-100 (0 = off) */
@@ -168,13 +171,20 @@ void rest_config_set_sleep_s(int32_t s);
 /* Post-button stay-awake window (issue #123), delivered in the /frame 200 body
  * and the register/status "config" objects. Clamped to 0-60 s. Persist with
  * rest_config_save. */
+#if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
+bool rest_config_update_status_led(int enabled);
+#endif
 void rest_config_set_button_wake_s(int32_t s);
 
 #if BOARD_HAS_TOUCH
 /* Touch config, delivered in the status response's "config" object (like
- * sleep_interval_s). linger is clamped to 0-60 s; gesture is touch_wake ==
- * "gesture". Persist with rest_config_save. */
-void rest_config_set_touch(bool enabled, int32_t linger_s, bool gesture);
+ * sleep_interval_s). Linger is clamped to 0-60 s. Persist with rest_config_save. */
+/* Keep the old NVS tap/gesture byte values on upgrade. */
+enum { TOUCH_WAKE_TAP = 0, TOUCH_WAKE_GESTURE = 1, TOUCH_WAKE_BUTTON = 2 };
+void rest_config_set_touch(bool enabled, int32_t linger_s, uint8_t wake_mode);
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+bool rest_config_update_skip_sd(int skip);
+#endif
 #endif
 #ifdef BOARD_BUZZER_PIN
 /* Buzzer feedback (#258). An empty/NULL pattern leaves the stored one alone,
