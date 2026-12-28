@@ -85,6 +85,9 @@ typedef struct {
     uint32_t server_time;       /* unix seconds, 0 if absent */
     int      retry_after_s;     /* set on REST_RATELIMIT */
 #if BOARD_HAS_TOUCH
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+    int      skip_sd_card;      /* -1 absent, else 0/1 */
+#endif
     int      touch_enabled;     /* config.touch_enabled: -1 absent, else 0/1 */
     int32_t  touch_linger_s;    /* config.touch_linger_s: -1 absent */
     int      touch_wake_mode;     /* config.touch_wake: -1 absent/unknown, 0 "tap", 1 "gesture", 2 "button" */

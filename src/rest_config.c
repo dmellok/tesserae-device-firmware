@@ -126,6 +126,10 @@ void rest_config_load(void)
         int32_t bw = 0;
         if (nvs_get_i32(h, NVS_KEY_BTN_WAKE, &bw) == ESP_OK && bw >= 0) s_cfg.button_wake_s = bw;
 #if BOARD_HAS_TOUCH
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+        uint8_t skip = 0;
+        if (nvs_get_u8(h, "skip_sd", &skip) == ESP_OK) s_cfg.skip_sd_card = (skip == 1);
+#endif
         uint8_t te = 0;
         if (nvs_get_u8(h, NVS_KEY_TOUCH_EN, &te) == ESP_OK) s_cfg.touch_enabled = (te != 0);
         int32_t tl = 0;
@@ -245,6 +249,9 @@ esp_err_t rest_config_save(void)
     if (err == ESP_OK) err = nvs_set_i32(h, NVS_KEY_SLEEP_S, s_cfg.sleep_s);
     if (err == ESP_OK) err = nvs_set_i32(h, NVS_KEY_BTN_WAKE, s_cfg.button_wake_s);
 #if BOARD_HAS_TOUCH
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+    if (err == ESP_OK) err = nvs_set_u8(h, "skip_sd", s_cfg.skip_sd_card ? 1 : 0);
+#endif
     if (err == ESP_OK) err = nvs_set_u8(h, NVS_KEY_TOUCH_EN, s_cfg.touch_enabled ? 1 : 0);
     if (err == ESP_OK) err = nvs_set_i32(h, NVS_KEY_TOUCH_LIN, s_cfg.touch_linger_s);
     if (err == ESP_OK) err = nvs_set_u8(h, NVS_KEY_TOUCH_GEST, s_cfg.touch_wake_mode);
@@ -367,6 +374,15 @@ void rest_config_set_button_wake_s(int32_t s)
 }
 
 #if BOARD_HAS_TOUCH
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+bool rest_config_update_skip_sd(int skip)
+{
+    if (skip < 0 || s_cfg.skip_sd_card == (skip != 0)) return false;
+    s_cfg.skip_sd_card = (skip != 0);
+    return true;
+}
+#endif
+
 void rest_config_set_touch(bool enabled, int32_t linger_s, uint8_t wake_mode)
 {
     if (linger_s < 0)  linger_s = 0;

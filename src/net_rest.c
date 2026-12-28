@@ -1179,6 +1179,9 @@ rest_status_t rest_post_status(int rssi, const char *ip,
     out->sleep_interval_s = -1;
     out->button_wake_s = -1;
 #if BOARD_HAS_TOUCH
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+    out->skip_sd_card = -1;
+#endif
     out->touch_enabled = -1;
     out->touch_linger_s = -1;
     out->touch_wake_mode = -1;
@@ -1358,6 +1361,10 @@ rest_status_t rest_post_status(int rssi, const char *ip,
         out->sleep_interval_s = json_get_int(cfg, "sleep_interval_s", -1);
         out->button_wake_s    = json_get_int(cfg, "button_wake_s", -1);
 #if BOARD_HAS_TOUCH
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+        cJSON *skip = cJSON_GetObjectItemCaseSensitive(cfg, "skip_sd_card");
+        if (cJSON_IsBool(skip)) out->skip_sd_card = cJSON_IsTrue(skip) ? 1 : 0;
+#endif
         cJSON *te = cJSON_GetObjectItemCaseSensitive(cfg, "touch_enabled");
         if (cJSON_IsBool(te))        out->touch_enabled = cJSON_IsTrue(te) ? 1 : 0;
         else if (cJSON_IsNumber(te)) out->touch_enabled = te->valueint ? 1 : 0;

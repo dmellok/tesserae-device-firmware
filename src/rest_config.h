@@ -30,6 +30,9 @@ typedef struct {
     int32_t button_wake_s;        /* server config: stay awake N s after a button
                                      press listening for more (0-60, 0 = off) */
 #if BOARD_HAS_TOUCH
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+    bool    skip_sd_card;
+#endif
     bool    touch_enabled;        /* server config: enable awake touch (default false) */
     int32_t touch_linger_s;       /* server config: stay awake N s after a touch (0-60) */
     uint8_t touch_wake_mode;      /* TOUCH_WAKE_* below, independent of awake input */
@@ -173,6 +176,9 @@ void rest_config_set_button_wake_s(int32_t s);
 /* Keep the old NVS tap/gesture byte values on upgrade. */
 enum { TOUCH_WAKE_TAP = 0, TOUCH_WAKE_GESTURE = 1, TOUCH_WAKE_BUTTON = 2 };
 void rest_config_set_touch(bool enabled, int32_t linger_s, uint8_t wake_mode);
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+bool rest_config_update_skip_sd(int skip);
+#endif
 #endif
 #ifdef BOARD_BUZZER_PIN
 /* Buzzer feedback (#258). An empty/NULL pattern leaves the stored one alone,

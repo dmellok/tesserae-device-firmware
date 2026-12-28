@@ -2692,6 +2692,9 @@ bool native_beat(native_beat_t *out)
         dirty = true;
     }
 #if BOARD_HAS_TOUCH
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+    if (rest_config_update_skip_sd(so->skip_sd_card)) dirty = true;
+#endif
     if (so->touch_enabled >= 0 || so->touch_linger_s >= 0 || so->touch_wake_mode >= 0) {
         const rest_config_t *tc = rest_config_get();
         bool    en  = (so->touch_enabled  >= 0) ? (so->touch_enabled != 0) : tc->touch_enabled;
@@ -4629,6 +4632,9 @@ void app_main(void)
 #if BOARD_HAS_TOUCH
             /* Touch config arrives in the same "config" object as sleep_interval_s.
              * -1 means the field was absent; keep the current value then. */
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+            if (rest_config_update_skip_sd(so.skip_sd_card)) cfg_dirty = true;
+#endif
             if (so.touch_enabled >= 0 || so.touch_linger_s >= 0 || so.touch_wake_mode >= 0) {
                 const rest_config_t *tc = rest_config_get();
                 bool    en  = (so.touch_enabled  >= 0) ? (so.touch_enabled != 0) : tc->touch_enabled;
