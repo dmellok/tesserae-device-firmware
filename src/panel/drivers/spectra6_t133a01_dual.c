@@ -279,6 +279,10 @@ static bool update_phase(const char *tag, uint8_t cmd, const uint8_t *data,
     }
 
     gpio_set_level(EPD_PIN_CS_M, 1);
+#ifdef EPD_T133_GDEB0709E01
+    /* Seeed's 7.09" EE02 ends the broadcast before polling BUSY. */
+    gpio_set_level(EPD_PIN_CS_S, 1);
+#endif
     if (!wait_busy_asserted()) {
         /* A missed assert only matters where the work is long: on DRF it
          * means the idle wait below may return before the refresh has
@@ -291,7 +295,9 @@ static bool update_phase(const char *tag, uint8_t cmd, const uint8_t *data,
                      tag, BUSY_ASSERT_TIMEOUT_MS);
     }
     bool ok = wait_idle(tag, timeout_ms);
+#ifndef EPD_T133_GDEB0709E01
     gpio_set_level(EPD_PIN_CS_S, 1);
+#endif
     vTaskDelay(pdMS_TO_TICKS(30));
     return ok;
 }
@@ -612,14 +618,20 @@ static void t133_show_palette_sweep(void)
  * (0x07,0xA5), then drop the power rail. */
 static void t133_sleep(void)
 {
+    uint8_t magic = 0xA5;
+#ifdef EPD_T133_GDEB0709E01
+    /* trigger_refresh already broadcast POF. Sleep through CS1 only. */
+    tx_cmd_data(DEEP_SLEEP, &magic, 1, true, false);
+    wait_idle("DSLP", BUSY_POF_TIMEOUT_MS);
+#else
     tx_cmd_data(POF, POF_V, sizeof(POF_V), true,  false);  /* primary (CS_M) */
     tx_cmd_data(POF, POF_V, sizeof(POF_V), false, true);   /* second  (CS_S) */
     wait_busy_asserted();                    /* POF's BUSY pulse is short; best effort */
     wait_idle("POF", BUSY_POF_TIMEOUT_MS);   /* bounded: DSLP + EN-low always follow */
 
-    uint8_t magic = 0xA5;
     tx_cmd_data(DEEP_SLEEP, &magic, 1, true,  false);      /* primary (CS_M) */
     tx_cmd_data(DEEP_SLEEP, &magic, 1, false, true);       /* second  (CS_S) */
+#endif
 
     vTaskDelay(pdMS_TO_TICKS(100));
     gpio_set_level(EPD_PIN_PWR, 0);   /* EN low: cut panel power */
@@ -630,7 +642,11 @@ static void t133_sleep(void)
 
 const epd_driver_t spectra6_t133a01_dual_driver = {
     .info = {
+#ifdef EPD_T133_GDEB0709E01
+        .name      = "Spectra-6 7.09\" GDEB0709E01 dual (1200x1600)",
+#else
         .name      = "Spectra-6 13.3\" T133A01 dual (1200x1600)",
+#endif
         .width     = EPD_WIDTH,
         .height    = EPD_HEIGHT,
         .bpp       = 4,

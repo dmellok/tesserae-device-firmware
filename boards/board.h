@@ -30,7 +30,7 @@
 #  include "seeed_reterminal_e1003.h"
 #elif defined(TESSERAE_BOARD_WAVESHARE_PHOTOPAINTER_73)
 #  include "waveshare_photopainter_73.h"
-#elif defined(TESSERAE_BOARD_SEEED_EE02)
+#elif defined(TESSERAE_BOARD_SEEED_EE02) || defined(TESSERAE_BOARD_SEEED_EE02_709)
 #  include "seeed_ee02.h"
 #elif defined(TESSERAE_BOARD_GOODDISPLAY_ESP32_133C02)
 #  include "gooddisplay_esp32_133c02.h"
@@ -58,6 +58,8 @@
 #  include "m5stack_papers3.h"
 #elif defined(TESSERAE_BOARD_LILYGO_T5S3_PRO)
 #  include "lilygo_t5s3_pro.h"
+#elif defined(TESSERAE_BOARD_LILYGO_T5S3_EPD47)
+#  include "lilygo_t5s3_epd47.h"
 #elif defined(TESSERAE_BOARD_M5STACK_PAPERDIY)
 #  include "m5stack_paperdiy.h"
 #elif defined(TESSERAE_BOARD_M5STACK_M5PAPER)
@@ -82,6 +84,20 @@
 #  include "elecrow_crowpanel_579.h"
 #elif defined(TESSERAE_BOARD_WAVESHARE_RLCD_42)
 #  include "waveshare_rlcd_42.h"
+#elif defined(TESSERAE_BOARD_ESP32_32E_CYD)
+#  include "esp32_32e_cyd.h"
+#elif defined(TESSERAE_BOARD_WAVESHARE_ESP32S3_TOUCH_LCD_4)
+#  include "waveshare_esp32s3_touch_lcd_4.h"
+#elif defined(TESSERAE_BOARD_ELECROW_CROWPANEL_ADVANCE_70)
+#  include "elecrow_crowpanel_advance_70.h"
+#elif defined(TESSERAE_BOARD_ELECROW_CROWPANEL_70)
+#  include "elecrow_crowpanel_70.h"
+#elif defined(TESSERAE_BOARD_GUITION_ESP32S3_4848S040)
+#  include "guition_esp32s3_4848s040.h"
+#elif defined(TESSERAE_BOARD_SEEED_RETERMINAL_D1001)
+#  include "seeed_reterminal_d1001.h"
+#elif defined(TESSERAE_BOARD_GUITION_JC8012P4A1) || defined(TESSERAE_BOARD_GUITION_JC8012P4A1_V1)
+#  include "guition_jc8012p4a1.h"
 #else
 #  error "No TESSERAE_BOARD_* selected. Set one in platformio.ini build_flags."
 #endif

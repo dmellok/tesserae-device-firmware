@@ -62,7 +62,10 @@ void sdcard_quiesce(void);
 void sdcard_reserve_bus(void);
 
 /* Probe + mount the card (idempotent). False when no card is present, the
- * mount fails, or FATFS is unreadable -- callers just skip the cache. */
+ * mount fails, or FATFS is unreadable -- callers just skip the cache. A
+ * failed mount is remembered until the next boot or deep-sleep wake: a
+ * second call in the same wake returns false at once, without touching the
+ * slot. */
 bool sdcard_mount(void);
 
 /* True while a card is mounted. */

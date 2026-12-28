@@ -95,3 +95,44 @@ const char *diag_reset_name(diag_reset_t r)
     default:                  return NULL;
     }
 }
+
+/* ---- a restart someone asked for ---- */
+
+static bool restart_valid(const diag_restart_t *r)
+{
+    return r->magic == DIAG_RESTART_MAGIC &&
+           r->magic_inv == (uint32_t)~DIAG_RESTART_MAGIC && r->pending <= 1 &&
+           r->has_psram <= 1;
+}
+
+void diag_restart_boot(diag_restart_t *r, bool power_on)
+{
+    if (power_on || !restart_valid(r)) memset(r, 0, sizeof *r);
+}
+
+void diag_restart_note(diag_restart_t *r, uint32_t id, uint32_t at,
+                       const diag_memory_t *memory, bool has_psram)
+{
+    memset(r, 0, sizeof *r);
+    r->magic = DIAG_RESTART_MAGIC;
+    r->magic_inv = (uint32_t)~DIAG_RESTART_MAGIC;
+    r->id = id;
+    r->at = at;
+    r->pending = 1;
+    r->has_psram = has_psram ? 1 : 0;
+    if (memory) r->memory = *memory;
+    if (!has_psram) r->memory.psram_free = r->memory.psram_largest = 0;
+}
+
+bool diag_restart_get(const diag_restart_t *r, diag_restart_t *out)
+{
+    if (!restart_valid(r) || !r->pending) return false;
+    if (out) *out = *r;
+    return true;
+}
+
+void diag_restart_clear(diag_restart_t *r, uint32_t id)
+{
+    if (!restart_valid(r) || !r->pending || r->id != id) return;
+    r->pending = 0;
+}

@@ -1045,8 +1045,10 @@ void provisioning_begin(void)
     memory_diag("portal ready");
 }
 
-provisioning_result_t provisioning_serve(void)
+provisioning_result_t provisioning_serve(bool outage_portal)
 {
+    const int64_t budget_end = esp_timer_get_time() +
+        (int64_t)PROVISION_PORTAL_TIMEOUT_S * 1000000LL;
     /* The save handler and physical-button monitor run in their own tasks, so
      * either event can already be waiting after the slow panel splash. */
     EventBits_t bits = 0;
@@ -1055,6 +1057,10 @@ provisioning_result_t provisioning_serve(void)
                                    pdFALSE, pdFALSE, pdMS_TO_TICKS(1000));
         if (bits & (BIT_CREDS_SAVED | BIT_BLE_REQUESTED)) break;
 
+        if (outage_portal && esp_timer_get_time() >= budget_end) {
+            ESP_LOGW(TAG, "Wi-Fi outage portal reached %ds limit", PROVISION_PORTAL_TIMEOUT_S);
+            break;
+        }
         if (s_idle_deadline_us != 0 &&
             esp_timer_get_time() > s_idle_deadline_us) {
             ESP_LOGW(TAG, "captive portal idle for %ds with no client; giving up",
@@ -1095,7 +1101,7 @@ provisioning_result_t provisioning_serve(void)
 provisioning_result_t provisioning_run_blocking(void)
 {
     provisioning_begin();
-    return provisioning_serve();
+    return provisioning_serve(false);
 }
 
 esp_err_t settings_server_run_blocking(void)

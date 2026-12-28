@@ -4,9 +4,8 @@
  * sequence in panel/drivers/spectra6_spi_single.h).
  *
  * EXPERIMENTAL. A custom waveform can permanently damage an e-paper panel.
- * Nothing here acts unless the server has the device opted in: without an
- * offer on /frame or "enabled" on /status, every call below is a no-op and
- * the panel is painted exactly as before.
+ * A custom paint requires both a /frame offer and a subsequent /status
+ * response confirming the opt-in for this wake. Otherwise paint stock.
  *
  * Compiled to no-op stubs on boards without EPD_S6_WAVEFORM.
  */

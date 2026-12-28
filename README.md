@@ -25,7 +25,8 @@ one board (and thus one driver) per PlatformIO environment.
 | [Seeed reTerminal **E1002**](https://www.seeedstudio.com/reTerminal-E1002-p-6533.html) | Spectra-6, single | UC81xx | 800×480, 4bpp | `spectra6_spi_single` | `seeed-reterminal-e1002` |
 | [Seeed reTerminal **E1003**](https://www.seeedstudio.com/reTerminal-E1003-p-6731.html) | Grayscale (10.3") | IT8951 | 1872×1404, 4bpp gray | `it8951_gray` | `seeed-reterminal-e1003` |
 | [Seeed reTerminal **E1004**](https://www.seeedstudio.com/reTerminal-E1004-p-6692.html) | Spectra-6, dual-chip | T133A01 | 1200×1600, 4bpp | `spectra6_t133a01_dual` | `seeed-reterminal-e1004` |
-| [Seeed **XIAO ePaper Kit — EE02**](https://www.seeedstudio.com/XIAO-ePaper-DIY-Kit-EE02-for-13-3-Spectratm-6-E-Ink.html) | Spectra-6, dual-chip | T133A01 | 1200×1600, 4bpp | `spectra6_t133a01_dual` | `seeed-ee02` |
+| [Seeed **XIAO ePaper Kit — 13.3" EE02**](https://www.seeedstudio.com/XIAO-ePaper-DIY-Kit-EE02-for-13-3-Spectratm-6-E-Ink.html) | Spectra-6, dual-chip | T133A01 | 1200×1600, 4bpp | `spectra6_t133a01_dual` | `seeed-ee02` |
+| [Seeed **XIAO ePaper DIY Kit — 7.09" EE02**](https://www.seeedstudio.com/XIAO-ePaper-DIY-Kit-7-09inch-Color-ePaper-Display-p-7074.html) (experimental) | Spectra-6, dual-chip | GDEB0709E01 | 1200×1600, 4bpp | `spectra6_t133a01_dual` | `seeed-ee02-709` |
 | [Good Display **ESP32-133C02**](https://www.good-display.com/product/546.html) | Spectra-6, dual-chip | GDEP133C02 / T133A01 | 1200×1600, 4bpp | `spectra6_t133a01_dual` | `gooddisplay-esp32-133c02` |
 | [Soldered **Inkplate 13SPECTRA**](https://soldered.com/product/inkplate-13spectra/) | Spectra-6, dual-chip | EL133UF1 | 1200×1600, 4bpp | `spectra6_t133a01_dual` | `soldered-inkplate-13spectra` |
 | Huessen 13.3" WiFi frame (**EPF1301**) | Spectra-6, dual-chip, no DC line | EL133UF1 | 1200×1600, 4bpp | `huessen_epf1301_dual` | `huessen-epf1301` |
@@ -47,11 +48,12 @@ one board (and thus one driver) per PlatformIO environment.
 | [**M5Stack PaperS3**](https://docs.m5stack.com/en/core/PaperS3) | Grayscale (4.7") | none (raw parallel glass) | 960×540, 4bpp gray | `parallel_epd_gray` | `m5stack-papers3` |
 | [**M5Stack PaperDIY**](https://docs.m5stack.com/en/core/PaperDIY_Complete_Kit) (Complete / Assembly Kit) | Grayscale (4.7") | none (raw parallel glass; panel rail on the M5PM1 PMIC) | 960×540, 4bpp gray | `parallel_epd_gray` (`EPD_PWR_M5PM1_PIN`) | `m5stack-paperdiy` |
 | [**LILYGO T5 E-Paper S3 Pro / Pro Lite**](https://github.com/Xinyuan-LilyGO/T5S3-4.7-e-paper-PRO) | Grayscale (4.7") | none (raw parallel glass; TPS65185 PMIC + PCA9535 on I2C) | 960×540, 4bpp gray | `parallel_epd_gray` (epdiy v7 path) | `lilygo-t5s3-pro` |
+| [**LILYGO T5 4.7" E-Paper S3 V2.4**](https://github.com/Xinyuan-LilyGO/LilyGo-EPD47/tree/esp32s3) | Grayscale (4.7") | none (raw parallel glass; control lines and panel supplies on a 74HCT4094) | 960×540, 4bpp gray | `parallel_epd_gray` (74HCT4094 path) | `lilygo-t5s3-epd47` |
 | [**M5Stack M5Paper**](https://docs.m5stack.com/en/core/m5paper) (the original, pre-S3) | Grayscale (4.7") | IT8951 | 960×540, 4bpp gray | `it8951_gray` | `m5stack-m5paper` |
 | [**M5Stack PaperMono**](https://docs.m5stack.com/en/core/PaperMono) (Pro and Lite) | Grayscale (3.97") | SSD1677 | 480×800 portrait, 2bpp gray | `ssd1677_gray` | `m5stack-papermono` |
-| **Xteink X4** | Mono B/W (4.26") | SSD1677 | 800×480, 1bpp | `ssd1677_gray` (`EPD_MONO`) | `xteink-x4` |
+| **Xteink X4** | Mono B/W (4.26") | SSD1677 | 800×480, 1bpp, or 2bpp gray (4 levels) when set to grey | `ssd1677_gray` (`EPD_MONO`) | `xteink-x4` |
 
-The four reTerminals, the PhotoPainter, the EE02, the TRMNL 7.5" kit, the
+The four reTerminals, the PhotoPainter, the 13.3" EE02, the TRMNL 7.5" kit, the
 Good Display ESP32-133C02, the Waveshare 10.85-inch G, and the M5Stack M5Paper
 have been verified end-to-end on real hardware; the Waveshare 13.3E6 is the
 seed target and builds green. The EE04 pair builds green but is **not yet hardware-verified**
@@ -108,7 +110,15 @@ board header:
   ED2208-GCA init is byte-identical); two board flags tailor it: `EPD_ROTATE_180`
   (panel mounted upside-down) and `BOARD_HAS_PMIC` (panel power + battery from an
   **AXP2101 PMIC over I2C**, not a GPIO gate / ADC divider — see `src/pmic.c`).
-- The **XIAO ePaper Kit — EE02** and **Good Display ESP32-133C02** share the
+- The **7.09" XIAO ePaper DIY Kit** (EE02, Seeed 7074) opened the Wi-Fi
+  setup portal and painted the setup screen on one unit. Its [GDEB0709E01](https://wiki.seeedstudio.com/7inch09_epaper_kit_with_esp_idf/)
+  shares the 13.3" kit's pins and frame format. It releases both chip
+  selects before waiting on BUSY and sleeps through the primary controller.
+  Flashing replaces Seeedash. Try `pio run -e seeed-ee02-709-selftest -t upload`
+  first. Allow about 30 seconds for six horizontal colour bands spanning both
+  halves. Then flash `seeed-ee02-709` and pair over Wi-Fi with a server that
+  knows `seeed_ee02_709`. Check orientation with an asymmetric picture.
+- The **XIAO ePaper Kit — 13.3" EE02** and **Good Display ESP32-133C02** share the
   E1004's `spectra6_t133a01_dual` driver (same T133A01/GDEP133C02-class panel),
   with different pin maps. The Good Display carrier also differs in its
   dedicated SD SPI bus and active-high Ref2 buttons.
@@ -193,6 +203,14 @@ widgets (touch v3), tap echo and frame patches: the E1003's IT8951 has hardware
 DU and GC16 partial modes, and the Sticky's SSD1677 driver paints two-tone
 windowed partials from a shadow of the 4-gray frame.
 
+On Sticky, **Button only** parks the touch controller during sleep.
+Enable touch and set a nonzero button wake window for follow-up taps.
+**Skip SD card** skips the slot probe on future wakes until turned off.
+Leave it off for offline albums. **Home Assistant buzzer alerts** allows
+a double beep on a REST check-in within 30 seconds of a Play alert press.
+The alarm does not wake the board. Set volume to zero to silence it.
+These options require a matching server and are off by default.
+
 ## Architecture
 
 ```
@@ -261,7 +279,10 @@ never a black box:
   device sleeps and retries (it does **not** reopen the portal).
 - **Wi-Fi drops on a set-up panel** (router off overnight, out of range) —
   the panel retries every minute for about 12 minutes, then opens the setup
-  portal once (15 minutes). If nobody uses it, the panel shows *"Wi-Fi
+  portal once. On automatic retries it scans all channels and allows one
+  retry per wake (up to 30 seconds of connection waiting). The automatic
+  portal closes after 15 minutes even if a nearby phone joins and stays
+  connected. If no settings are saved, the panel shows *"Wi-Fi
   unavailable"* and from then on retries the stored network every 12 minutes
   (every 30 after about two hours) with the radio off in between, and does
   not reopen the portal for that outage. It rejoins on its own when the
@@ -273,6 +294,15 @@ never a black box:
 
 To avoid re-refreshing the slow panel on every retry, these status splashes
 paint only on a cold / post-setup boot, not on timer wakes.
+
+### A panel very close to its access point
+
+If the panel repeatedly reports `auth expired` with a strong signal and
+the correct credentials, try moving it farther from the access point.
+For a fixed installation, add `-DWIFI_TX_POWER_DBM=10` to the board's
+PlatformIO build flags and rebuild. This limits station transmit power
+after Wi-Fi starts. The driver selects a supported power step. A low
+limit can reduce range. Omit the flag for the normal driver setting.
 
 ## Tesserae REST protocol
 
@@ -311,7 +341,7 @@ format the firmware expects for that kind:
 
 | Kind | Frame format | Size |
 | --- | --- | --- |
-| `waveshare_133e6`, `seeed_reterminal_e1004`, `seeed_ee02`, `gooddisplay_esp32_133c02`, `soldered_inkplate_13spectra`, `huessen_epf1301` | 4bpp packed Spectra-6 | 960000 B |
+| `waveshare_133e6`, `seeed_reterminal_e1004`, `seeed_ee02`, `seeed_ee02_709`, `gooddisplay_esp32_133c02`, `soldered_inkplate_13spectra`, `huessen_epf1301` | 4bpp packed Spectra-6 | 960000 B |
 | `seeed_reterminal_e1002`, `waveshare_photopainter_73`, `seeed_ee04_73e6` | 4bpp packed Spectra-6 | 192000 B |
 | `seeed_reterminal_e1001`, `xiao_epaper_75`, `seeed_ee04_75`, `seeed_ee05_426`, `xteink_x4` | 1bpp packed mono (bit 1 = white) | 48000 B |
 | `elecrow_crowpanel_579` | 1bpp packed mono (bit 1 = white) | 26928 B |
@@ -319,7 +349,7 @@ format the firmware expects for that kind:
 | `xiao_epaper_75_bwr` | 2bpp packed BWR (4 px/byte, MSB-first, 0=black 1=white 2=red, 3 reserved) | 96000 B |
 | `waveshare_1085g` | 2bpp packed B/W/Y/R (4 px/byte, MSB-first, 0=black 1=white 2=yellow 3=red) | 163200 B |
 | `seeed_reterminal_e1003`, `seeed_ee03` | 4bpp packed grayscale (0=black…0xF=white) | 1314144 B |
-| `m5stack_papers3`, `m5stack_m5paper`, `m5stack_paperdiy`, `lilygo_t5s3_pro` | 4bpp packed grayscale (0=black…0xF=white) | 259200 B |
+| `m5stack_papers3`, `m5stack_m5paper`, `m5stack_paperdiy`, `lilygo_t5s3_pro`, `lilygo_t5s3_epd47` | 4bpp packed grayscale (0=black…0xF=white) | 259200 B |
 
 The PhotoPainter reuses the E1002's 800×480 4bpp format exactly (render normally
 — the **180° rotation is done on-device**, so do not pre-rotate on the server).
@@ -539,6 +569,39 @@ artifact / `.bin` names. Local builds fall back to `0.0.0-dev`. Tagged releases
 version with the leading `v` stripped, so tag `v1.2.0` reports `FW_VERSION`
 `1.2.0` in the heartbeat while the artifact paths keep the `v` prefix.
 
+### Guition JC8012P4A1 original panel (experimental)
+
+The V1 target pairs the original 10.1-inch display (ESPHome model
+`JC8012P4A1`) with a pre-v3 ESP32-P4. Check both before choosing an image.
+V2 uses a different display sequence. The existing `guition-jc8012p4a1`
+target is for the V3 panel and v3 silicon.
+
+```sh
+git submodule update --init --recursive external/tesserae-native
+pio run -e guition-jc8012p4a1-v1-selftest
+python3 tools/check_guition_v1.py .pio/build/guition-jc8012p4a1-v1-selftest
+```
+
+The USB self-test skips networking and saved settings. After the colour
+bars, touch the four corners and the centre of the gradient screen. A
+press within 15 pixels of the cross turns it green. The serial log reports
+coordinates, finger releases and display refresh counts.
+
+The optional `guition-jc8012p4a1-v1-linktest` also starts the SDIO link and
+requests three firmware version replies from the C6. This tests the
+coprocessor connection without joining a Wi-Fi network or updating the C6.
+This V1 profile targets C6 firmware 3.1.0 and uses ESP-Hosted 3.1.0 on
+the P4. The existing P4 targets keep ESP-Hosted 2.12.3. Build one target
+at a time per checkout because ESP-IDF shares its managed components.
+
+The `guition-jc8012p4a1-v1` build needs a matching server hardware profile
+(`guition_jc8012p4a1_v1`, esp32_client, 1280×800 landscape, rgb16, touch).
+Automatic firmware updates are disabled. Before migrating, back up the
+whole flash and inspect the installed partition table. A full native
+installation uses the P4 bootloader at `0x2000`, the table at `0x8000`
+and the first app at `0x20000`. Follow the build's flash arguments for
+that layout. EspControl installations can have entirely different offsets.
+
 ## Flash
 
 ### Web flasher — easiest, no toolchain
@@ -593,6 +656,43 @@ esptool --chip esp32s3 --port <PORT> --baud 460800 write-flash --flash-size dete
 - **E1003 only:** its 32 MB flash trips esptool's stub loader (`attach_flash`
   fails); flash with `--no-stub` (the env pins this via `upload_flags`).
 - App logs (and panic backtraces) come out the CH340/UART0 at 115200.
+
+### Xteink X4 buttons
+
+Hold the reader upright with the screen facing you. In **Devices → Controls →
+Button map**, use these names for short presses.
+
+| Position | Button names in physical order |
+| --- | --- |
+| Below the screen, left to right | `back`, `refresh` (Confirm), `left`, `right` |
+| Side, top to bottom | `up`, `down` |
+| Power | `power` |
+
+Earlier builds sent `right` for Power. A Tesserae server from 0.579.0
+advances the rotation on `power` by default, so a Power press goes on to the
+next step as before. On an older server, add `"power": "rotate_next"` to
+your map. If you had customised
+`right` for Power, move that action to `power`. The physical Right key now
+sends `right`. This example extends the server defaults for `left`, `right`
+and `refresh` on a device with a rotation.
+
+```json
+{
+  "power": "rotate_next",
+  "back": "step:0",
+  "up": "rotate_prev",
+  "down": "rotate_next"
+}
+```
+
+Only Power wakes the reader from deep sleep. Set **Button wake window** to
+10 or 30 seconds to use the other six keys after waking it. Wait for the
+display to finish refreshing between presses. Holding Power still controls
+maintenance and factory reset.
+
+For continuous polling on a powered reader, enable **Stay awake** in the
+device settings. A USB connection alone can leave the device in the
+development restart loop, which does not poll the keys.
 
 ### Flashing the Xteink X4
 
@@ -678,6 +778,9 @@ work of several open-source projects, with thanks:
 - **[waveshareteam/ESP32-S3-PhotoPainter](https://github.com/waveshareteam/ESP32-S3-PhotoPainter)**
   and **[aitjcize/esp32-photoframe](https://github.com/aitjcize/esp32-photoframe)**
   for the PhotoPainter's ED2208-GCA panel and AXP2101 PMIC bring-up.
+- **[Free-Ink/freeink-sdk](https://github.com/Free-Ink/freeink-sdk)** — the
+  Xteink X4's pin map and SSD1677 sequences, and its 4-level grey waveform
+  table (`src/panel/drivers/ssd1677_x4_lut.h`, MIT).
 
 Bundled third-party code: the public-domain font8x8, and the MIT
 [qrcodegen](https://github.com/nayuki/QR-Code-generator) (`src/vendor/`).

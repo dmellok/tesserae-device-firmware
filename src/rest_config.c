@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "soc/soc_caps.h"
 #include "esp_mac.h"
 #include "nvs.h"
 
@@ -28,6 +29,7 @@ static const char *TAG = "rest_cfg";
 #define NVS_KEY_COL_RV     "col_rv"     /* last server-announced version */
 #define NVS_KEY_TZ         "tz"         /* IANA timezone (proto2) */
 #define NVS_KEY_KIOSK      "kiosk"      /* always-on power policy */
+#define NVS_KEY_NATIVE     "native"     /* the device draws its own screen */
 #define NVS_KEY_AWAKE_S    "awake_s"    /* poll cadence while always-on */
 /* Cloud relay (docs/relay/contract.md). Short keys: NVS caps them at 15 chars. */
 #define NVS_KEY_RLY_URL    "rly_url"
@@ -42,7 +44,7 @@ static const char *TAG = "rest_cfg";
 #if BOARD_HAS_TOUCH
 #define NVS_KEY_TOUCH_EN   "touch_en"
 #define NVS_KEY_TOUCH_LIN  "touch_lin"
-#define NVS_KEY_TOUCH_GEST "touch_gest"  /* touch_wake == "gesture" */
+#define NVS_KEY_TOUCH_GEST "touch_gest"  /* touch wake mode, originally a bool */
 #endif
 #ifdef BOARD_BUZZER_PIN
 /* Separate from the touch block on purpose: the mono reTerminals carry the
@@ -121,15 +123,24 @@ void rest_config_load(void)
         load_str(h, NVS_KEY_ETAG,    s_cfg.last_frame_etag,sizeof s_cfg.last_frame_etag);
         int32_t s = 0;
         if (nvs_get_i32(h, NVS_KEY_SLEEP_S, &s) == ESP_OK && s > 0) s_cfg.sleep_s = s;
+#if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
+        uint8_t off = 0;
+        if (nvs_get_u8(h, "led_off", &off) == ESP_OK) s_cfg.status_led_off = (off == 1);
+#endif
         int32_t bw = 0;
         if (nvs_get_i32(h, NVS_KEY_BTN_WAKE, &bw) == ESP_OK && bw >= 0) s_cfg.button_wake_s = bw;
 #if BOARD_HAS_TOUCH
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+        uint8_t skip = 0;
+        if (nvs_get_u8(h, "skip_sd", &skip) == ESP_OK) s_cfg.skip_sd_card = (skip == 1);
+#endif
         uint8_t te = 0;
         if (nvs_get_u8(h, NVS_KEY_TOUCH_EN, &te) == ESP_OK) s_cfg.touch_enabled = (te != 0);
         int32_t tl = 0;
         if (nvs_get_i32(h, NVS_KEY_TOUCH_LIN, &tl) == ESP_OK && tl >= 0) s_cfg.touch_linger_s = tl;
         uint8_t tg = 0;
-        if (nvs_get_u8(h, NVS_KEY_TOUCH_GEST, &tg) == ESP_OK) s_cfg.touch_gesture = (tg != 0);
+        if (nvs_get_u8(h, NVS_KEY_TOUCH_GEST, &tg) == ESP_OK)
+            s_cfg.touch_wake_mode = tg <= TOUCH_WAKE_BUTTON ? tg : TOUCH_WAKE_TAP;
 #endif
 #ifdef BOARD_FRONTLIGHT_M5PM1
         int32_t fl = 0;
@@ -162,6 +173,8 @@ void rest_config_load(void)
         load_str(h, NVS_KEY_TZ, s_cfg.tz, sizeof s_cfg.tz);
         uint8_t ko = 0;
         if (nvs_get_u8(h, NVS_KEY_KIOSK, &ko) == ESP_OK) s_cfg.always_on = (ko != 0);
+        uint8_t nat = 0;
+        if (nvs_get_u8(h, NVS_KEY_NATIVE, &nat) == ESP_OK) s_cfg.native_ui = (nat != 0);
         int32_t aw = 0;
         /* Re-clamp on the way IN as well as on the way in from the server: a
          * value written by an older build (or a corrupted page) must not be
@@ -238,11 +251,17 @@ esp_err_t rest_config_save(void)
     if (err == ESP_OK) err = nvs_set_str(h, NVS_KEY_DEVID,   s_cfg.device_id);
     if (err == ESP_OK) err = nvs_set_str(h, NVS_KEY_ETAG,    s_cfg.last_frame_etag);
     if (err == ESP_OK) err = nvs_set_i32(h, NVS_KEY_SLEEP_S, s_cfg.sleep_s);
+#if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
+    if (err == ESP_OK) err = nvs_set_u8(h, "led_off", s_cfg.status_led_off ? 1 : 0);
+#endif
     if (err == ESP_OK) err = nvs_set_i32(h, NVS_KEY_BTN_WAKE, s_cfg.button_wake_s);
 #if BOARD_HAS_TOUCH
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+    if (err == ESP_OK) err = nvs_set_u8(h, "skip_sd", s_cfg.skip_sd_card ? 1 : 0);
+#endif
     if (err == ESP_OK) err = nvs_set_u8(h, NVS_KEY_TOUCH_EN, s_cfg.touch_enabled ? 1 : 0);
     if (err == ESP_OK) err = nvs_set_i32(h, NVS_KEY_TOUCH_LIN, s_cfg.touch_linger_s);
-    if (err == ESP_OK) err = nvs_set_u8(h, NVS_KEY_TOUCH_GEST, s_cfg.touch_gesture ? 1 : 0);
+    if (err == ESP_OK) err = nvs_set_u8(h, NVS_KEY_TOUCH_GEST, s_cfg.touch_wake_mode);
 #endif
     /* A sibling of the touch block, not nested in it: a button-only board
      * (E1001/E1002) has a buzzer and no digitizer, and nesting these left it
@@ -270,6 +289,7 @@ esp_err_t rest_config_save(void)
                                          s_cfg.collection_srv_ver);
     if (err == ESP_OK) err = nvs_set_str(h, NVS_KEY_TZ, s_cfg.tz);
     if (err == ESP_OK) err = nvs_set_u8(h, NVS_KEY_KIOSK, s_cfg.always_on ? 1 : 0);
+    if (err == ESP_OK) err = nvs_set_u8(h, NVS_KEY_NATIVE, s_cfg.native_ui ? 1 : 0);
     if (err == ESP_OK) err = nvs_set_i32(h, NVS_KEY_AWAKE_S, s_cfg.awake_poll_s);
     if (err == ESP_OK) err = nvs_set_str(h, NVS_KEY_RLY_URL,  s_cfg.relay_url);
     if (err == ESP_OK) err = nvs_set_str(h, NVS_KEY_RLY_CODE, s_cfg.relay_code);
@@ -300,6 +320,19 @@ esp_err_t rest_config_save(void)
     return err;
 }
 
+/* The address a device is known by: its Wi-Fi station's, which every board
+ * with a radio has burnt in. A chip with no radio of its own (the ESP32-P4,
+ * whose Wi-Fi is another chip beside it) has none, and is known by its base
+ * address: as fixed, and there before the other chip has been spoken to. */
+static void own_mac(uint8_t mac[6])
+{
+#if SOC_WIFI_SUPPORTED
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+#else
+    esp_read_mac(mac, ESP_MAC_BASE);
+#endif
+}
+
 const char *rest_config_device_id(void)
 {
     if (s_cfg.device_id[0]) return s_cfg.device_id;
@@ -309,7 +342,7 @@ const char *rest_config_device_id(void)
          * id must not change across wakes) and unique enough to distinguish
          * units; the full MAC is still sent separately for the server match. */
         uint8_t mac[6] = {0};
-        esp_read_mac(mac, ESP_MAC_WIFI_STA);
+        own_mac(mac);
         snprintf(s_devid, sizeof s_devid, "%s_%02x%02x%02x",
                  TESSERAE_DEVICE_MODEL, mac[3], mac[4], mac[5]);
     }
@@ -319,7 +352,7 @@ const char *rest_config_device_id(void)
 void rest_config_mac(char *out, size_t cap)
 {
     uint8_t mac[6] = {0};
-    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    own_mac(mac);
     snprintf(out, cap, "%02x:%02x:%02x:%02x:%02x:%02x",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
@@ -340,6 +373,15 @@ void rest_config_set_device_token(const char *tok) { set_str(s_cfg.device_token,
 void rest_config_set_frame_etag(const char *etag)  { set_str(s_cfg.last_frame_etag, sizeof s_cfg.last_frame_etag, etag); }
 void rest_config_set_sleep_s(int32_t s)            { if (s > 0) s_cfg.sleep_s = s; }
 
+#if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
+bool rest_config_update_status_led(int enabled)
+{
+    if (enabled < 0 || s_cfg.status_led_off == (enabled == 0)) return false;
+    s_cfg.status_led_off = (enabled == 0);
+    return true;
+}
+
+#endif
 void rest_config_set_button_wake_s(int32_t s)
 {
     if (s < 0)  s = 0;
@@ -348,13 +390,22 @@ void rest_config_set_button_wake_s(int32_t s)
 }
 
 #if BOARD_HAS_TOUCH
-void rest_config_set_touch(bool enabled, int32_t linger_s, bool gesture)
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+bool rest_config_update_skip_sd(int skip)
+{
+    if (skip < 0 || s_cfg.skip_sd_card == (skip != 0)) return false;
+    s_cfg.skip_sd_card = (skip != 0);
+    return true;
+}
+#endif
+
+void rest_config_set_touch(bool enabled, int32_t linger_s, uint8_t wake_mode)
 {
     if (linger_s < 0)  linger_s = 0;
     if (linger_s > 60) linger_s = 60;
     s_cfg.touch_enabled  = enabled;
     s_cfg.touch_linger_s = linger_s;
-    s_cfg.touch_gesture  = gesture;
+    s_cfg.touch_wake_mode = wake_mode;
 }
 #endif
 
@@ -421,6 +472,11 @@ void rest_config_set_tz(const char *tz)
 void rest_config_set_always_on(bool on)
 {
     s_cfg.always_on = on;
+}
+
+void rest_config_set_native_ui(bool on)
+{
+    s_cfg.native_ui = on;
 }
 
 void rest_config_set_awake_poll_s(int32_t seconds)

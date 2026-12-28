@@ -51,9 +51,13 @@
 #include "proto2_run.h"     /* protocol v2: device-owned touch (no-op w/o touch) */
 #include "touch3_run.h"     /* touch v3: device-drawn primitives (no-op w/o touch) */
 #include "sse_client.h"     /* proto2 push transport (kiosk mode only) */
+#include "panel_bench.h"
 #include "overlay.h"        /* pure overlay engine (used by OVERLAY_SELFTEST) */
 #include "s6_probe.h"       /* experimental waveform bench probe (EPD_S6_LUT_PROBE) */
 #include "waveform_run.h"   /* experimental custom-waveform refresh */
+#ifdef NATIVE_UI
+#include "native_run.h"
+#endif
 #include "touch3.h"         /* pure touch-v3 engine (used by TOUCH3_SELFTEST) */
 #include "deck_cache.h"     /* + sdcard.h/deck.h: DECK_SD_SELFTEST round trip */
 #include "sdcard.h"
@@ -62,6 +66,9 @@
 #include "touch_gt911.h"    /* GT911 touch wake (guarded by BOARD_HAS_TOUCH) */
 #include "m5pm1.h"          /* PaperMono frontlight (BOARD_FRONTLIGHT_M5PM1) */
 #include "panel/epd_panel.h" /* epd_active_driver()->info.bpp (selftests) */
+#if defined(BOARD_LIT_GLASS)
+#include "lit_glass.h"       /* the selftest's light and touch on a lit glass */
+#endif
 #include "touch_queue.h"    /* RTC replay queue for unsent touches (guarded) */
 #include "touch_wakestub.h" /* RTC wake-stub early touch capture (guarded) */
 #include "battery.h"
@@ -245,6 +252,34 @@ static int effective_sleep_s(void)
     return v;
 }
 
+/* Bring up the panel's port, or say why not. A port that will not come up (a
+ * panel power path that does not answer, as when a board runs another board's
+ * build) used to be an ESP_ERROR_CHECK: a panic, a reboot, the same fetch and
+ * the same panic again every sleep interval. Now it is a detected paint failure
+ * (reported on /status like any other) and the caller skips the paint and goes
+ * on to sleep as usual. */
+static bool panel_port_ready(void)
+{
+    esp_err_t err = epd_port_init();
+    if (err == ESP_OK) return true;
+    ESP_LOGE(TAG, "panel port init failed (%s); not painting this wake",
+             esp_err_to_name(err));
+    diag_note_paint(DIAG_PAINT_INIT_FAILED);
+    return false;
+}
+
+#if defined(EPD_SELFTEST) || defined(EPD_PARTIAL_SELFTEST) || \
+    defined(OVERLAY_SELFTEST) || defined(TOUCH3_SELFTEST)
+/* The bench self-tests end by halting; one whose panel will not come up halts
+ * at once with the reason on the console rather than panicking into a loop. */
+static __attribute__((unused)) void panel_port_or_halt(const char *what)
+{
+    if (panel_port_ready()) return;
+    ESP_LOGE(TAG, "%s: panel did not come up; halting. Press RESET to repeat.", what);
+    while (1) vTaskDelay(pdMS_TO_TICKS(1000));
+}
+#endif
+
 /* A downloaded, decoded frame that has not been put on the glass yet.
  *
  * Fetching and painting used to be one indivisible step, which was fine while
@@ -263,8 +298,8 @@ typedef struct {
 /* Streamed grey: a dual-depth board with no PSRAM holds a mono frame easily
  * and cannot hold a grey one beside a TLS session (96000 bytes on the XIAO
  * 7.5" C3 left the download about 16 KB short). Where the driver can take a
- * grey frame a row at a time, the download goes straight to the panel and only
- * the second bit plane is kept: see frame_fetch_gray_aware(). */
+ * grey frame a row at a time, the download goes straight to the panel. Only
+ * sequential-plane drivers keep the second bit plane in RAM. */
 #if defined(EPD_GRAY_BUF_BYTES) && !CONFIG_SPIRAM && !defined(TESSERAE_STREAM_FRAMES)
 #define TESSERAE_GRAY_STREAM 1
 #else
@@ -322,6 +357,20 @@ static int32_t awake_poll_s(int32_t server_next_poll_s)
 }
 
 static void enter_ble_maintenance_from_awake_window(void);   /* defined below */
+
+/* Whether this device stays awake between check-ins. The server's always_on
+ * says so for paper; a lit glass always does, because it shows nothing while
+ * the chip sleeps or restarts, and a screen that goes dark between check-ins
+ * is not showing a picture. */
+static bool stays_awake(const rest_config_t *c)
+{
+#ifdef BOARD_LIT_GLASS
+    (void)c;
+    return true;
+#else
+    return c->always_on;
+#endif
+}
 
 static void always_on_loop(void)
 {
@@ -384,7 +433,7 @@ static void always_on_loop(void)
         /* Server config, re-read every loop: the heartbeat below adopts the
          * latest config.always_on, so turning it off takes effect on the next
          * poll with no reboot. */
-        if (!c->always_on) { ESP_LOGI(TAG, "always-on off (config)"); break; }
+        if (!stays_awake(c)) { ESP_LOGI(TAG, "always-on off (config)"); break; }
         if (power_battery_critical()) {
             ESP_LOGW(TAG, "always-on: battery %d%%; resuming sleep cycles",
                      battery_read_pct());
@@ -825,6 +874,25 @@ static void rails_wake(void)
 #endif
 }
 
+#ifdef NATIVE_UI
+/* Set by native_deep_sleep(): the native UI decides for itself whether to stay
+ * awake, and always wants a tap to wake it. */
+static bool s_native_sleep;
+#else
+#define s_native_sleep false
+#endif
+
+#if defined(NATIVE_UI) && BOARD_HAS_TOUCH
+/* The last heartbeat said quiet hours ask for touch to be off
+ * (config.touch_quiet). The native UI arms its tap wake whatever touch_enabled
+ * says, so without this it woke to a finger all night (#157). Kept in RAM:
+ * every native wake hears the server before it sleeps, and one that does not
+ * keeps its tap wake, which is the safe way to be wrong. */
+static bool s_touch_quiet;
+#else
+#define s_touch_quiet false
+#endif
+
 static void sleep_forever_or_until_timer(void)
 {
     buzzer_idle();   /* never leave the piezo driven across a sleep (#258) */
@@ -832,7 +900,7 @@ static void sleep_forever_or_until_timer(void)
      * (config.always_on, read on every /status poll). Runs until config or a
      * draining cell says otherwise, then falls through to the normal sleep
      * below on sleep_interval_s -- no reboot needed either way. */
-    if (rest_config_get()->always_on) always_on_loop();
+    if (stays_awake(rest_config_get()) && !s_native_sleep) always_on_loop();
 
     /* Card off before every deep sleep (and before a dev-loop restart);
      * no-op when nothing is mounted. */
@@ -907,8 +975,9 @@ static void sleep_forever_or_until_timer(void)
      * mode and arms ext0 itself, and the mask below stays 0 (#327). Off by
      * default -> touch_wake_mask stays 0 and this is just the buttons. */
     uint64_t touch_wake_mask = 0;
-    if (rest_config_get()->touch_enabled) {
-        touch_prepare_sleep(rest_config_get()->touch_gesture);
+    if ((rest_config_get()->touch_enabled || s_native_sleep) && !s_touch_quiet &&
+        rest_config_get()->touch_wake_mode != TOUCH_WAKE_BUTTON) {
+        touch_prepare_sleep(rest_config_get()->touch_wake_mode == TOUCH_WAKE_GESTURE);
         touch_wake_mask = touch_sleep_wake_mask();   /* 0 when INT is armed as ext0 */
     } else {
         /* Touch off is not the same as touch quiet: a digitiser on an ungated
@@ -965,14 +1034,18 @@ static ble_setup_mode_t setup_ble_mode(void)
 static void show_wifi_unavailable_screen(void)
 {
     char body[160];
+    /* The screen is painted once and stays through the whole outage, so it
+     * gives both paces: it said "every 12 minutes" long after the retries had
+     * slowed to every 30 (dmellok/tesserae#270). */
     snprintf(body, sizeof body,
-             "Retrying every %d minutes. "
+             "Retrying every %d minutes, then every %d after %d hours. "
 #if defined(BOARD_HAS_BUTTONS)
              "Press a button or restart the panel to open Wi-Fi setup.",
 #else
              "Restart the panel to open Wi-Fi setup.",
 #endif
-             WIFI_OUTAGE_RETRY_SLEEP_S / 60);
+             WIFI_OUTAGE_RETRY_SLEEP_S / 60, WIFI_OUTAGE_RETRY_SLOW_S / 60,
+             WIFI_OUTAGE_BACKOFF_AFTER * WIFI_OUTAGE_RETRY_SLEEP_S / 3600);
     splash_show_message("Wi-Fi unavailable", body);
     rest_config_set_frame_etag("");
     rest_config_set_relay_etag("");
@@ -984,6 +1057,11 @@ static void show_wifi_unavailable_screen(void)
 static void run_provisioning_then_reboot(const char *note)
 {
     const char *portal_note = note;
+    /* An automatically offered setup AP should not stay awake all night
+     * when a nearby phone rejoins it. Manual and first setup stay idle-based. */
+    bool outage_portal = s_wifi_fail_count >= WIFI_FAIL_AP_THRESHOLD &&
+                         !s_outage_user_reopen &&
+                         (rest_config_get()->device_token[0] || relay_ready());
     /* The portal is being offered now; outage mode starts again only if it
      * expires unused (below). */
     outage_clear();
@@ -1004,7 +1082,7 @@ static void run_provisioning_then_reboot(const char *note)
         if (portal_note) splash_show_portal_note(portal_note);
         else             splash_show_portal();
 #endif
-        provisioning_result_t result = provisioning_serve();
+        provisioning_result_t result = provisioning_serve(outage_portal);
         led_set(false);
         if (result == PROVISIONING_RESULT_SAVED) {
             ESP_LOGI(TAG, "creds saved; rebooting to use them");
@@ -1012,6 +1090,7 @@ static void run_provisioning_then_reboot(const char *note)
             /* not reached */
         }
         if (result == PROVISIONING_RESULT_BLE_REQUESTED) {
+            outage_portal = false;  /* physical setup request */
             ble_setup_result_t ble_result = ble_setup_run(
                 setup_ble_mode(), BLE_SETUP_TIMEOUT_S);
             if (apply_ble_result(ble_result)) return;
@@ -1222,9 +1301,9 @@ static bootstrap_res_t rest_bootstrap(uint16_t pw, uint16_t ph, const char *mac,
  *
  * One request, two outcomes, chosen from the Content-Length the server sends:
  * a mono frame is buffered exactly as before, and a grey frame is painted as
- * it arrives. The driver wants a grey frame as two 1bpp planes in turn, so
- * each 2bpp row is split on arrival: plane 1 goes straight into the panel and
- * plane 2 is kept, EPD_BUF_BYTES in all, the same block a mono frame needs.
+ * it arrives. The driver splits each 2bpp row into two 1bpp planes. Drivers
+ * that must write the planes in sequence keep the second (EPD_BUF_BYTES);
+ * row-addressable drivers can send both as they receive each row.
  *
  * Fetch and paint are therefore one step for grey here, which the buffered
  * path's hold-then-paint cannot be. A caller that may not paint yet (the
@@ -1249,7 +1328,7 @@ typedef struct {
     bool     deferred;
     bool     begun;      /* the panel is inside the grey transfer */
     bool     bad;
-    uint8_t *plane2;     /* EPD_BUF_BYTES: plane 2, sent after the last row */
+    uint8_t *plane2;     /* optional EPD_BUF_BYTES for sequential-plane drivers */
     size_t   total;      /* body bytes accepted so far */
     size_t   fill;       /* bytes of the current row collected */
     int      y;          /* rows handed to the panel */
@@ -1267,17 +1346,22 @@ static esp_err_t gray_stream_sink(void *user, const uint8_t *data, size_t len,
             c->deferred = true;
             return ESP_FAIL;
         }
-        c->plane2 = heap_caps_malloc(EPD_BUF_BYTES, TESSERAE_FB_CAPS);
-        if (!c->plane2) {
-            ESP_LOGE(TAG, "grey stream: no %u B for the second plane "
-                     "(free %u B, largest block %u B)", (unsigned)EPD_BUF_BYTES,
-                     (unsigned)heap_caps_get_free_size(TESSERAE_FB_CAPS),
-                     (unsigned)heap_caps_get_largest_free_block(TESSERAE_FB_CAPS));
+        if (epd_gray_stream_buffers_plane2()) {
+            c->plane2 = heap_caps_malloc(EPD_BUF_BYTES, TESSERAE_FB_CAPS);
+            if (!c->plane2) {
+                ESP_LOGE(TAG, "grey stream: no %u B for the second plane "
+                         "(free %u B, largest block %u B)", (unsigned)EPD_BUF_BYTES,
+                         (unsigned)heap_caps_get_free_size(TESSERAE_FB_CAPS),
+                         (unsigned)heap_caps_get_largest_free_block(TESSERAE_FB_CAPS));
+                c->bad = true;
+                return ESP_FAIL;
+            }
+        }
+        ESP_LOGI(TAG, "grey frame: streaming into the panel as it downloads");
+        if (!panel_port_ready()) {
             c->bad = true;
             return ESP_FAIL;
         }
-        ESP_LOGI(TAG, "grey frame: streaming into the panel as it downloads");
-        ESP_ERROR_CHECK(epd_port_init());
         epd_init();
         if (!epd_gray_stream_begin()) {
             ESP_LOGE(TAG, "panel refused a streamed grey frame");
@@ -1302,8 +1386,13 @@ static esp_err_t gray_stream_sink(void *user, const uint8_t *data, size_t len,
         data     += n;
         len      -= n;
         if (c->fill == GRAY_ROW_IN_BYTES) {
-            epd_gray_stream_row(c->row,
-                                c->plane2 + (size_t)c->y * GRAY_ROW_OUT_BYTES);
+            uint8_t *plane2_row = c->plane2
+                ? c->plane2 + (size_t)c->y * GRAY_ROW_OUT_BYTES : NULL;
+            if (!epd_gray_stream_row(c->row, c->y, plane2_row)) {
+                ESP_LOGE(TAG, "panel refused grey frame row %d", c->y);
+                c->bad = true;
+                return ESP_FAIL;
+            }
             c->y++;
             c->fill = 0;
         }
@@ -1339,7 +1428,7 @@ static gray_fetch_t frame_fetch_gray_aware(const char *url, bool may_paint,
             ESP_LOGE(TAG, "grey frame incomplete (%u of %u bytes, err %s); "
                      "leaving the current image", (unsigned)c.total,
                      (unsigned)EPD_GRAY_BUF_BYTES, esp_err_to_name(err));
-        epd_gray_stream_end(ok ? c.plane2 : NULL);
+        ok = epd_gray_stream_end(c.plane2, ok);
         epd_sleep();
     }
     free(c.plane2);
@@ -1414,7 +1503,13 @@ static bool frame_fetch(const char *server_url, const char *held_etag,
 /* Put a fetched frame on the glass and release it. Consumes `p`. */
 static void frame_paint(pending_frame_t *p)
 {
-    ESP_ERROR_CHECK(epd_port_init());
+    if (!panel_port_ready()) {
+        /* Nothing reached the glass: keep the old ETag so the next wake
+         * fetches and tries this frame again. */
+        free(p->frame);
+        p->frame = NULL;
+        return;
+    }
     epd_init();
     /* v3 draws its controls INTO the frame the server left blank there, so one
      * refresh shows image + controls together (touch-v3 firmware-spec §4). */
@@ -1548,7 +1643,10 @@ static bool stream_fetch_and_paint(const char *url)
         return false;
     }
 
-    ESP_ERROR_CHECK(epd_port_init());
+    if (!panel_port_ready()) {
+        free(c.block);
+        return false;
+    }
     epd_init();
     if (!epd_stream_begin()) {
         ESP_LOGE(TAG, "panel refused a streamed frame");
@@ -2169,7 +2267,10 @@ static bool openpaper_l_paint_cached_frame_if_pending(void)
     openpaper_l_bus_deselect_sd();
     openpaper_l_panel_hard_off();
     vTaskDelay(pdMS_TO_TICKS(OPENPAPER_L_PANEL_OFF_SETTLE_MS));
-    ESP_ERROR_CHECK(epd_port_init());
+    if (!panel_port_ready()) {
+        free(c.block);
+        return false;
+    }
     epd_init();
     openpaper_l_sd_quiesce();   /* the rail came up again with the panel */
     vTaskDelay(pdMS_TO_TICKS(OPENPAPER_L_PAINT_SETTLE_MS));
@@ -2523,13 +2624,14 @@ static bool relay_poll_and_paint(void)
         if (epd_frame_bytes_ok(plain_len)) {
             ESP_LOGI(TAG, "relay frame %u bytes; painting (~30 s)...",
                      (unsigned)plain_len);
-            ESP_ERROR_CHECK(epd_port_init());
-            epd_init();
-            epd_display_frame(plain, plain_len);
-            epd_sleep();
-            rest_config_set_ui_state(UI_CONNECTED);
-            relay_commit_frame();   /* only now is the ETag truthful */
-            painted = true;
+            if (panel_port_ready()) {
+                epd_init();
+                epd_display_frame(plain, plain_len);
+                epd_sleep();
+                rest_config_set_ui_state(UI_CONNECTED);
+                relay_commit_frame();   /* only now is the ETag truthful */
+                painted = true;
+            }
         } else {
             ESP_LOGE(TAG, "relay frame is %u bytes, panel expects %u; "
                           "not painting",
@@ -2550,8 +2652,222 @@ static bool relay_poll_and_paint(void)
     return painted;
 }
 
+#ifdef NATIVE_UI
+/* ---------- the native UI's share of the wake cycle (native_run.h) ----------
+ *
+ * The native UI does not run the cycle below it in app_main, so what that
+ * cycle does for every device on each wake is done here on its heartbeat: the
+ * status report, the config it brings back, a queued log upload, and a firmware
+ * update. The frame path's own code is left as it is; this repeats the few
+ * steps it needs rather than reshaping them. */
+bool native_beat(native_beat_t *out)
+{
+    memset(out, 0, sizeof *out);
+    out->local_hh = out->local_mm = -1;
+    out->tz_offset_s = REST_NO_TZ;
+#if TESSERAE_OTA_CAPABILITY_ENABLED
+    /* As on the frame path: an image on its first boot is confirmed once
+     * Wi-Fi is up, before the heartbeat that reports it. */
+    static bool resolved;
+    if (!resolved) {
+        ota_boot_confirm_if_pending();
+        ota_report_resolve_boot(FW_VERSION);
+        resolved = true;
+    }
+#endif
+    rest_status_out_t *so = calloc(1, sizeof *so);   /* too large for a task's stack */
+    if (!so) return false;
+    char ip[16] = {0};
+    wifi_manager_get_sta_ip(ip, sizeof ip);
+    rest_status_t ss = rest_post_status(current_rssi(), ip, EPD_WIDTH, EPD_HEIGHT,
+                                        rest_config_get()->sleep_s, 0, FW_VERSION, so, 8000);
+    if (ss != REST_OK) {
+        ESP_LOGW(TAG, "native: status post failed (%d)", ss);
+        free(so);
+        return false;
+    }
+    bool dirty = false;
+#if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
+    if (rest_config_update_status_led(so->status_led_enabled)) dirty = true;
+#endif
+    if (so->logs_upload) log_capture_upload();
+    ota_log_flush_if_due();
+    if (so->sleep_interval_s > 0 && so->sleep_interval_s != rest_config_get()->sleep_s) {
+        rest_config_set_sleep_s(so->sleep_interval_s);
+        dirty = true;
+    }
+#if BOARD_HAS_TOUCH
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+    if (rest_config_update_skip_sd(so->skip_sd_card)) dirty = true;
+#endif
+    if (so->touch_enabled >= 0 || so->touch_linger_s >= 0 || so->touch_wake_mode >= 0) {
+        const rest_config_t *tc = rest_config_get();
+        bool    en  = (so->touch_enabled  >= 0) ? (so->touch_enabled != 0) : tc->touch_enabled;
+        int32_t lin = (so->touch_linger_s >= 0) ? so->touch_linger_s       : tc->touch_linger_s;
+        uint8_t mode = so->touch_wake_mode >= 0 ? (uint8_t)so->touch_wake_mode : tc->touch_wake_mode;
+        if (en != tc->touch_enabled || lin != tc->touch_linger_s || mode != tc->touch_wake_mode) {
+            rest_config_set_touch(en, lin, mode);
+            dirty = true;
+        }
+    }
+    if ((so->touch_quiet > 0) != s_touch_quiet) {
+        s_touch_quiet = so->touch_quiet > 0;
+        ESP_LOGI(TAG, "native: quiet hours %s", s_touch_quiet ? "ask for touch off: no tap wake this sleep"
+                                                               : "no longer ask for touch off");
+    }
+#endif
+    out->server_time = so->server_time;
+    out->tz_offset_s = so->tz_offset_s;
+#if BOARD_OVERLAY_PARTIAL
+    out->local_hh = so->local_hh;
+    out->local_mm = so->local_mm;
+#endif
+#if TESSERAE_OTA_CAPABILITY_ENABLED
+    if (so->ota_present && so->ota_reason == OTA_VERIFY_OK) {
+        char attempt[8];
+        snprintf(attempt, sizeof attempt, "%02x%02x%02x", so->ota_manifest.sha256[0],
+                 so->ota_manifest.sha256[1], so->ota_manifest.sha256[2]);
+        ota_report_set(OTA_REPORT_DOWNLOADING, "", so->ota_manifest.fw_version, attempt);
+        ESP_LOGI(TAG, "native: installing firmware %s", so->ota_manifest.fw_version);
+        ota_install_result_t install = ota_install_apply(&so->ota_manifest);
+        if (install == OTA_INSTALL_APPLIED) {
+            ota_report_set(OTA_REPORT_PENDING_CONFIRM, "", so->ota_manifest.fw_version, attempt);
+            rest_config_save();
+            ESP_LOGI(TAG, "rebooting into verified OTA image");
+            ota_log_flush_if_due();
+            esp_restart();
+        }
+        ota_report_install_failure(&so->ota_manifest, install, attempt);
+        ESP_LOGW(TAG, "OTA install failed: %s", ota_install_result_name(install));
+        ota_log_flush_if_due();
+    } else if (so->ota_present) {
+        ota_report_set(OTA_REPORT_REJECTED, ota_verify_reason_name(so->ota_reason),
+                       so->ota_manifest.fw_version, NULL);
+        ESP_LOGW(TAG, "OTA descriptor rejected: %s", ota_verify_reason_name(so->ota_reason));
+    }
+#endif
+    if (dirty) rest_config_save();
+    free(so);
+    return true;
+}
+
+/* Set by native_enter_maintenance(), read once by the boot after it. Kept in
+ * RTC memory, which a restart leaves alone and a power-on does not. */
+#define NATIVE_MAINT_MAGIC 0x4d41494eu   /* "MAIN" */
+RTC_NOINIT_ATTR static uint32_t s_native_maint;
+
+void native_enter_maintenance(void)
+{
+    ESP_LOGI(TAG, "native: Refresh held; restarting into BLE maintenance");
+    s_native_maint = NATIVE_MAINT_MAGIC;
+    wifi_sta_stop();
+    esp_restart();
+    while (1) vTaskDelay(pdMS_TO_TICKS(1000));   /* not reached */
+}
+
+/* True, once, on the boot that follows native_enter_maintenance(). */
+static bool native_maintenance_asked(esp_reset_reason_t reason)
+{
+    const bool asked = reason == ESP_RST_SW && s_native_maint == NATIVE_MAINT_MAGIC;
+    s_native_maint = 0;
+    return asked;
+}
+
+/* Deep sleep until the server's interval is up, a tap or a key. The glass
+ * keeps its picture; native_run() has put away what it needs to pick up from. */
+void native_deep_sleep(void)
+{
+    s_native_sleep = true;
+    epd_sleep();
+    wifi_sta_stop();
+    sleep_forever_or_until_timer();
+    esp_restart();   /* not reached: every way out of the call above sleeps or restarts */
+}
+#endif /* NATIVE_UI */
+
+#if BOARD_HAS_TOUCH
+/* One idle pass of an awake window with touch up (the touch linger, and the
+ * button window since #138): values slots and schema-2 patches poll ~1 s ONLY
+ * while awake in a window, and changed rects partial-refresh in place. A patch
+ * the poll couldn't honour falls back to one normal /frame poll (the contract's
+ * only fallback). Returns true when it went to the server for a frame, so the
+ * config may have changed. A repaint pushes *deadline out to at least 6 s. */
+static bool awake_touch_idle(int64_t *deadline)
+{
+    overlay_linger_poll();
+    proto2_flush_reports();
+    touch3_flush_reports();
+    proto2_linger_tick();   /* local:clock minute re-blit */
+    bool forced = overlay_take_refetch();
+    bool stale  = overlay_take_stale();
+    if (!forced && !stale) return false;
+    /* The digest never changes under schema 2, so a forced repaint needs the
+     * cached ETag dropped to get a 200. A stale-frame refetch keeps its ETag:
+     * the digest moved, so the conditional GET answers 200 on its own, and
+     * holding it means a frame that lands back on the old digest mid-fetch
+     * still 304s. */
+    if (forced) rest_config_set_frame_etag("");
+    if (fetch_and_paint_current(rest_config_get()->server_url)) {
+        /* The fallback full repaint can outlive the window; keep it open a few
+         * more polls so the patch that forced the refetch can now apply onto
+         * the live buffers (and taps latched during the paint still get
+         * serviced). */
+        int64_t floor_us = esp_timer_get_time() + 6 * 1000000LL;
+        if (*deadline < floor_us) *deadline = floor_us;
+    }
+    return true;
+}
+
+/* Capture the stroke under a raised touch INT and dispatch it the way a touch
+ * wake's is: touch v3, then protocol v2, then the v1 chain (echo, coordinate
+ * dispatch, frame poll). Returns false when no stroke came of it. Sets *dirty
+ * when a frame poll may have changed the config. `where` names the window in
+ * the log. */
+static bool awake_touch_take(bool *dirty, const char *where)
+{
+    touch_stroke_t st;
+    touch_capture_stroke_cb(&st, TOUCH_FIRST_POINT_MS, TOUCH_CAP_MS,
+                            touch3_stroke_sample, NULL);
+    if (!st.valid) return false;
+    buzzer_feedback();   /* same reason as the wake path (#258) */
+    bool p2_poll = false;
+    if (touch3_try_touch(st.x0, st.y0, st.x1, st.y1, st.ms, &p2_poll)) {
+        /* v3 owned it: feedback is already on glass and the report is sent.
+         * Only a tier-2/nav action needs a fresh frame. */
+        if (p2_poll && fetch_and_paint_current(rest_config_get()->server_url))
+            *dirty = true;
+    } else if (proto2_try_touch(st.x0, st.y0, st.x1, st.y1, st.ms, &p2_poll)) {
+        /* v2 owned it. Tier 0/1 results ride the 1 s patch polls; nav/refresh/
+         * tier-2 want an actual frame poll. */
+        if (p2_poll && fetch_and_paint_current(rest_config_get()->server_url))
+            *dirty = true;
+    } else {
+        /* v1 chain: echo, coordinate dispatch, frame poll. */
+        overlay_try_echo(st.x1, st.y1);
+        uint64_t ev = ++s_button_event_seq;
+        ESP_LOGI(TAG, "%s touch (%d,%d)->(%d,%d) %ums (event %llu)", where,
+                 st.x0, st.y0, st.x1, st.y1, (unsigned)st.ms,
+                 (unsigned long long)ev);
+        rest_set_touch(st.x0, st.y0, st.x1, st.y1, st.ms,
+                       rest_config_get()->last_frame_etag, ev);
+        if (fetch_and_paint_current(rest_config_get()->server_url))
+            *dirty = true;
+    }
+    return true;
+}
+#endif /* BOARD_HAS_TOUCH */
+
+#if defined(TESSERAE_BOARD_GUITION_JC8012P4A1_V1) && defined(EPD_SELFTEST)
+#include "guition_v1_selftest.h"
+#endif
+
 void app_main(void)
 {
+#if defined(TESSERAE_BOARD_GUITION_JC8012P4A1_V1) && defined(EPD_SELFTEST)
+    /* Keep the hardware test independent of the installed NVS contents. */
+    guition_v1_selftest();
+    return;
+#endif
     /* Hold our own power on before anything else: on a latched board (Xteink
      * X4) a unit that does not self-latch stays up only while the button is
      * held, so every line below would be racing the user's thumb. No-op
@@ -2566,7 +2882,6 @@ void app_main(void)
     /* Log capture next, so the uploadable log covers as much of the wake as
      * it can. UART output is unchanged. */
     log_capture_init();
-    led_init();   /* on: "booting" (off again below unless this is a cold boot) */
 
     /* Park the SD card's chip-select before ANY code touches the shared SPI
      * bus (selftests included) -- a floating CS with a card fitted disturbs
@@ -2588,9 +2903,15 @@ void app_main(void)
     if (nvs_early != ESP_OK)
         ESP_LOGW(TAG, "early nvs init: %s (config reads defaults until wifi init)",
                  esp_err_to_name(nvs_early));
+    /* Read the saved LED preference before driving the pin, even at boot. */
+    led_init();
     /* Setup over the console port (serial_setup.h): a flasher or the cloud
      * console can hand the board its Wi-Fi and server right after writing the
      * firmware, and any time it is plugged in. Needs NVS, hence here. */
+#ifdef EPD_BENCH
+    /* The panel bench takes the console for itself and never returns. */
+    panel_bench_run();
+#endif
     serial_setup_start();
 
 #ifdef BOARD_FRONTLIGHT_M5PM1
@@ -2683,7 +3004,7 @@ void app_main(void)
      * the expected ink, the driver + panel + LUT are healthy. Enable with
      * -DEPD_SELFTEST in the env's build_flags. */
     ESP_LOGW(TAG, "EPD_SELFTEST: painting colour bars (no networking)");
-    ESP_ERROR_CHECK(epd_port_init());
+    panel_port_or_halt("EPD_SELFTEST");
     epd_init();
     epd_show_color_bars();
     epd_sleep();
@@ -2713,6 +3034,19 @@ void app_main(void)
         }
     }
     ESP_LOGW(TAG, "EPD_SELFTEST: GT911 not found; halting. Press RESET to repeat.");
+#elif defined(BOARD_LIT_GLASS)
+    /* A lit glass: the bars, then four bands of ramps (red, green, blue, grey
+     * from the top, dark at the left), which say which way up the picture
+     * is, and every touch as the driver reads it. */
+    lit_glass_brightness(100);
+    vTaskDelay(pdMS_TO_TICKS(5000));
+    epd_show_palette_sweep();
+    ESP_LOGW(TAG, "EPD_SELFTEST: lit glass; touch it (driver reading -> page point)");
+    while (1) {
+        int x = 0, y = 0;
+        if (lit_glass_touch(&x, &y)) ESP_LOGI(TAG, "touch page=(%d,%d)", x, y);
+        vTaskDelay(pdMS_TO_TICKS(30));
+    }
 #else
     ESP_LOGW(TAG, "EPD_SELFTEST: done; halting. Press RESET to repeat.");
 #endif
@@ -2766,7 +3100,7 @@ void app_main(void)
         PT_FILL(ax, ty, tw, th, 3);
         PT_FILL(bbx, ty, tw, th, 11);
 
-        ESP_ERROR_CHECK(epd_port_init());
+        panel_port_or_halt("EPD_PARTIAL_SELFTEST");
         epd_init();
         int64_t t0 = esp_timer_get_time();
         epd_display(fb);
@@ -2916,7 +3250,7 @@ void app_main(void)
                 else               { fill = ((yy * 2) / EPD_HEIGHT) ? 0xFF : 0x00; }
                 memset(base + (size_t)yy * pitch, fill, pitch);
             }
-            ESP_ERROR_CHECK(epd_port_init());
+            panel_port_or_halt("OVERLAY_SELFTEST");
             epd_init();
             ESP_LOGW(TAG, "OVERLAY_SELFTEST: painting base (GC16 full)...");
             epd_display(base);
@@ -3094,7 +3428,7 @@ void app_main(void)
              * the control rects left blank. Panel scale, so 0xF = white. */
             memset(base, 0xFF, EPD_BUF_BYTES);
 
-            ESP_ERROR_CHECK(epd_port_init());
+            panel_port_or_halt("TOUCH3_SELFTEST");
             epd_init();
             int64_t t0 = esp_timer_get_time();
             for (int i = 0; i < sp->n_prims; i++)
@@ -3491,6 +3825,12 @@ void app_main(void)
      * init so the erase path is race-free. */
     battery_goodbye_check(settings_mode);
     bool maintenance_requested = maybe_factory_reset_hold(woke_btn, first_boot);
+#ifdef NATIVE_UI
+    /* The native UI saw the hold while it was up and restarted for it. The
+     * check above has already run on a key still held: on into the factory
+     * reset, or back here on its release. */
+    if (native_maintenance_asked(reset_reason)) maintenance_requested = true;
+#endif
 
 #if TESSERAE_BLE_PHOTO_ENABLED
     rest_config_load();
@@ -3512,6 +3852,18 @@ void app_main(void)
 
     ESP_ERROR_CHECK(wifi_manager_init());
     rest_config_load();
+#ifdef NATIVE_UI
+    /* A build with the native UI runs one of two ways, as its server says
+     * (config "native", kept in rest_config): drawing its own screen from here
+     * on, or everything below, which is the frame firmware unchanged. A device
+     * that has never been told draws frames, so setup, pairing and a server
+     * that knows nothing of native screens all work as on any other build. */
+    if (!maintenance_requested && !settings_mode && rest_config_get()->native_ui &&
+        !native_run(woke_btn == BTN_LEFT ? -1 : woke_btn == BTN_RIGHT ? 1 : 0))
+        /* Only back here when the panel did not come up (latched for
+         * /status): the frame cycle below reports it and sleeps. */
+        ESP_LOGW(TAG, "native UI could not start; running the frame cycle this wake");
+#endif
     if (splash_shown) forget_etags_after_splash();
 
     if (maintenance_requested) {
@@ -3526,6 +3878,14 @@ void app_main(void)
         /* The maintenance screen replaced the last frame. Force the ordinary
          * cycle below to restore display content even when its ETag is unchanged. */
         rest_config_set_frame_etag("");
+#ifdef NATIVE_UI
+        /* A device that draws its own screen goes back to drawing it: a
+         * restart, which finds no key held and nothing asked. */
+        if (rest_config_get()->native_ui) {
+            ESP_LOGI(TAG, "maintenance over; back to the native screen");
+            esp_restart();
+        }
+#endif
     }
 
 #if TESSERAE_BLE_PHOTO_ENABLED
@@ -3599,6 +3959,12 @@ void app_main(void)
      * decision: a touch wake with touch_linger_s, or a button wake with
      * button_wake_s (issue #123). Always false for timer/scheduled wakes. */
     bool will_linger = false; (void)will_linger;
+    /* Which window that is. A button wake keeps one window, the button's, and
+     * takes taps in it as well as presses (#138): it used to run the touch
+     * linger first, with the controller never started and Wi-Fi off at its
+     * end, then the button window. */
+    bool touch_linger  = false; (void)touch_linger;
+    bool button_window = false; (void)button_window;
 
 #if BOARD_HAS_TOUCH
     /* Touch wake (GT911, EXT0). Capture the stroke ASAP -- before the multi-second
@@ -3740,7 +4106,17 @@ void app_main(void)
         return;
     }
 
-    esp_err_t err = wifi_sta_connect_stored();
+    const bool onboarded = bc->device_token[0] != '\0' || relay_ready();
+    const bool retry = onboarded && (s_wifi_fail_count || s_outage_portal_fp) &&
+                       !woke_by_button && !s_outage_user_reopen &&
+                       esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER;
+    int64_t join_start = esp_timer_get_time();
+    esp_err_t err = retry ? wifi_sta_retry_stored() : wifi_sta_connect_stored();
+    if (retry || err != ESP_OK)
+        ESP_LOGI(TAG, "Wi-Fi %s: %s in %lld ms (misses=%lu outage retries=%lu)",
+                 retry ? "timed retry" : "join", esp_err_to_name(err),
+                 (long long)((esp_timer_get_time() - join_start) / 1000),
+                 (unsigned long)s_wifi_fail_count, (unsigned long)s_outage_retries);
     if (err != ESP_OK) {
 #if BOARD_HAS_TOUCH
         /* Couldn't send this wake's touch -- queue it (RTC) to replay once WiFi
@@ -3762,8 +4138,6 @@ void app_main(void)
          * successful connect, never here. A never-onboarded device goes
          * straight to the portal, since there the creds themselves are the
          * likely problem. */
-        bool onboarded = rest_config_get()->device_token[0] != '\0' ||
-                         relay_ready();
         if (s_outage_portal_fp && s_outage_portal_fp != wifi_creds_fingerprint()) {
             ESP_LOGI(TAG, "Wi-Fi credentials changed since the portal expired; "
                           "leaving outage retry mode");
@@ -4060,6 +4434,13 @@ void app_main(void)
     if (c->device_token[0] == '\0') {
         char note[80] = {0};
         bootstrap_res_t br = rest_bootstrap(pw, ph, mac, &cfg_dirty, note, sizeof note);
+        /* A token from a code register is saved now, not at the end of the
+         * cycle: the code is spent on the server, so a reset or a dropped
+         * first frame before then would leave a panel that can never pair. */
+        if (br == BOOTSTRAP_OK && cfg_dirty) {
+            rest_config_save();
+            cfg_dirty = false;
+        }
         if (br != BOOTSTRAP_OK) {
             /* No token yet; rest_config sleep_s holds the backoff. The common
              * "waiting for admin" retry is not persisted (avoid flash wear);
@@ -4251,6 +4632,9 @@ void app_main(void)
             /* A confirmed / rolled_back resolved at boot went out with this
              * heartbeat; its OTA log follows. */
             ota_log_flush_if_due();
+#if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
+            if (rest_config_update_status_led(so.status_led_enabled)) cfg_dirty = true;
+#endif
             if (so.sleep_interval_s > 0 && so.sleep_interval_s != rest_config_get()->sleep_s) {
                 rest_config_set_sleep_s(so.sleep_interval_s);
                 cfg_dirty = true;
@@ -4270,16 +4654,20 @@ void app_main(void)
 #if BOARD_HAS_TOUCH
             /* Touch config arrives in the same "config" object as sleep_interval_s.
              * -1 means the field was absent; keep the current value then. */
-            if (so.touch_enabled >= 0 || so.touch_linger_s >= 0 || so.touch_gesture >= 0) {
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+            if (rest_config_update_skip_sd(so.skip_sd_card)) cfg_dirty = true;
+#endif
+            if (so.touch_enabled >= 0 || so.touch_linger_s >= 0 || so.touch_wake_mode >= 0) {
                 const rest_config_t *tc = rest_config_get();
                 bool    en  = (so.touch_enabled  >= 0) ? (so.touch_enabled != 0) : tc->touch_enabled;
                 int32_t lin = (so.touch_linger_s >= 0) ? so.touch_linger_s       : tc->touch_linger_s;
-                bool    ges = (so.touch_gesture  >= 0) ? (so.touch_gesture != 0) : tc->touch_gesture;
-                if (en != tc->touch_enabled || lin != tc->touch_linger_s || ges != tc->touch_gesture) {
-                    rest_config_set_touch(en, lin, ges);
+                uint8_t mode = so.touch_wake_mode >= 0 ? (uint8_t)so.touch_wake_mode : tc->touch_wake_mode;
+                if (en != tc->touch_enabled || lin != tc->touch_linger_s || mode != tc->touch_wake_mode) {
+                    rest_config_set_touch(en, lin, mode);
                     cfg_dirty = true;
                     ESP_LOGI(TAG, "touch config: enabled=%d linger=%lds wake=%s",
-                             en, (long)lin, ges ? "gesture" : "tap");
+                             en, (long)lin, mode == TOUCH_WAKE_BUTTON ? "button" :
+                             mode == TOUCH_WAKE_GESTURE ? "gesture" : "tap");
                 }
             }
 #endif
@@ -4428,17 +4816,18 @@ void app_main(void)
      * page needs the radio, and a few seconds of it is cheaper than a full
      * reconnect per press. Timer/scheduled wakes never linger. */
 #if BOARD_HAS_TOUCH
-    will_linger = woke_by_touch && rest_config_get()->touch_linger_s > 0;
+    touch_linger = woke_by_touch && rest_config_get()->touch_linger_s > 0;
 #endif
     /* A v3 switch / bound-button tap: its confirmed state only arrives on a
      * later values poll (the /interact reply carries none), so linger for it
      * even when the configured window is 0. */
     bool v3_state_linger = touch3_take_linger();
-    will_linger = will_linger || v3_state_linger;
+    touch_linger = touch_linger || v3_state_linger;
 #ifdef BOARD_HAS_BUTTONS
-    will_linger = will_linger ||
-                  (woke_by_button && rest_config_get()->button_wake_s > 0);
+    button_window = woke_by_button && rest_config_get()->button_wake_s > 0;
+    if (button_window) touch_linger = false;   /* one window: the button's */
 #endif
+    will_linger = touch_linger || button_window;
     /* A pending deck sync keeps the radio up through the paint so the sync
      * tail can run afterwards (contract: sync after painting + reporting). */
     if (!will_linger && !deck_sync_needed && !collection_sync_needed &&
@@ -4459,10 +4848,15 @@ void app_main(void)
         collection_network_painted(album_digest);
     } else
 #endif
-    if (frame != NULL) {
+    if (frame != NULL && !panel_port_ready()) {
+        /* The panel never came up (logged and latched for /status). Nothing
+         * reached the glass, so the ETag is not stored and the next wake
+         * fetches this frame again; this one still goes to sleep as usual. */
+        led_set(false);
+        free(frame);
+    } else if (frame != NULL) {
         ESP_LOGI(TAG, "painting downloaded frame (~30 s)...");
         led_set(false);
-        ESP_ERROR_CHECK(epd_port_init());
         epd_init();
         touch3_compose(frame);   /* draw v3 controls into their blank rects */
         bool paint_failed = false;
@@ -4560,8 +4954,9 @@ void app_main(void)
     /* Touch linger: stay awake touch_linger_s after the interaction, polling the
      * GT911 INT and firing further touch GETs at full responsiveness (no deep
      * sleep + boot + reconnect between rapid touches). WiFi is still up here.
-     * The window resets on each interaction; it ends when idle for the window. */
-    if (will_linger) {
+     * The window resets on each interaction; it ends when idle for the window.
+     * A button wake does not come here: its window takes taps too (below). */
+    if (touch_linger) {
         int linger_s = rest_config_get()->touch_linger_s;
 #if BOARD_OVERLAY_PARTIAL
         /* Schema 2: the post-action patch lands a couple of seconds after
@@ -4576,69 +4971,13 @@ void app_main(void)
         int64_t deadline = esp_timer_get_time() + (int64_t)linger_s * 1000000;
         while (esp_timer_get_time() < deadline) {
             if (!touch_int_asserted()) {
-                /* Values slots + schema-2 patches (overlay): poll ~1 s ONLY
-                 * while awake in this window; changed rects partial-refresh
-                 * in place. A patch the poll couldn't honour falls back to
-                 * one normal /frame poll (the contract's only fallback). */
-                overlay_linger_poll();
-                proto2_flush_reports();
-                touch3_flush_reports();
-                proto2_linger_tick();   /* local:clock minute re-blit */
-                bool forced = overlay_take_refetch();
-                bool stale  = overlay_take_stale();
-                if (forced || stale) {
-                    /* The digest never changes under schema 2, so a forced
-                     * repaint needs the cached ETag dropped to get a 200. A
-                     * stale-frame refetch keeps its ETag: the digest moved,
-                     * so the conditional GET answers 200 on its own, and
-                     * holding it means a frame that lands back on the old
-                     * digest mid-fetch still 304s. */
-                    if (forced) rest_config_set_frame_etag("");
-                    cfg_dirty = true;
-                    if (fetch_and_paint_current(rest_config_get()->server_url)) {
-                        /* The fallback full repaint can outlive the linger
-                         * window; keep it open a few more polls so the patch
-                         * that forced the refetch can now apply onto the live
-                         * buffers (and taps latched during the paint still
-                         * get serviced). */
-                        int64_t floor_us = esp_timer_get_time() + 6 * 1000000LL;
-                        if (deadline < floor_us) deadline = floor_us;
-                    }
-                }
+                if (awake_touch_idle(&deadline)) cfg_dirty = true;
                 vTaskDelay(pdMS_TO_TICKS(20));
                 continue;
             }
-            touch_stroke_t st;
-            touch_capture_stroke_cb(&st, TOUCH_FIRST_POINT_MS, TOUCH_CAP_MS,
-                                    touch3_stroke_sample, NULL);
-            if (!st.valid) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
-            buzzer_feedback();   /* same reason as the wake path (#258) */
-            bool p2_poll = false;
-            if (touch3_try_touch(st.x0, st.y0, st.x1, st.y1, st.ms,
-                                 &p2_poll)) {
-                /* v3 owned it: feedback is already on glass and the report is
-                 * sent. Only a tier-2/nav action needs a fresh frame. */
-                if (p2_poll &&
-                    fetch_and_paint_current(rest_config_get()->server_url))
-                    cfg_dirty = true;
-            } else if (proto2_try_touch(st.x0, st.y0, st.x1, st.y1, st.ms,
-                                 &p2_poll)) {
-                /* v2 owned it. Tier 0/1 results ride the 1 s patch polls;
-                 * nav/refresh/tier-2 want an actual frame poll. */
-                if (p2_poll &&
-                    fetch_and_paint_current(rest_config_get()->server_url))
-                    cfg_dirty = true;
-            } else {
-                /* v1 chain: echo, coordinate dispatch, frame poll. */
-                overlay_try_echo(st.x1, st.y1);
-                uint64_t ev = ++s_button_event_seq;
-                ESP_LOGI(TAG, "linger touch (%d,%d)->(%d,%d) %ums (event %llu)",
-                         st.x0, st.y0, st.x1, st.y1, (unsigned)st.ms,
-                         (unsigned long long)ev);
-                rest_set_touch(st.x0, st.y0, st.x1, st.y1, st.ms,
-                               rest_config_get()->last_frame_etag, ev);
-                if (fetch_and_paint_current(rest_config_get()->server_url))
-                    cfg_dirty = true;
+            if (!awake_touch_take(&cfg_dirty, "linger")) {
+                vTaskDelay(pdMS_TO_TICKS(20));
+                continue;
             }
             deadline = esp_timer_get_time() + (int64_t)linger_s * 1000000;   /* reset */
         }
@@ -4656,17 +4995,56 @@ void app_main(void)
      * window elapsing resumes the normal sleep_interval_s cadence. A hard cap
      * bounds total awake time client-side (a faulty bouncing button otherwise
      * could re-trigger indefinitely; a merely held/stuck one fires only one
-     * edge in buttons_poll_pressed()). */
-    if (woke_by_button && rest_config_get()->button_wake_s > 0) {
+     * edge in buttons_poll_pressed()).
+     *
+     * On a touch board the window takes taps as well (#138), handled as in the
+     * touch linger, and a tap resets the countdown like a press. A button wake
+     * never started the touch controller, so it starts here. */
+    if (button_window) {
         int32_t win_s = rest_config_get()->button_wake_s;
-        ESP_LOGI(TAG, "button wake window: up to %ld s awake for further presses",
-                 (long)win_s);
+        bool win_touch = false; (void)win_touch;
+#if BOARD_HAS_TOUCH
+        win_touch = rest_config_get()->touch_enabled && touch_init() == ESP_OK;
+        /* A tap whose state arrives later wants 10 s to see it land (same
+         * floors as the touch linger). */
+#if BOARD_OVERLAY_PARTIAL
+        const int32_t tap_floor_s = 10;
+#else
+        const int32_t tap_floor_s = 0;
+#endif
+        if (v3_state_linger && win_s < 10) win_s = 10;
+#endif
+        ESP_LOGI(TAG, "button wake window: up to %ld s awake for further presses%s",
+                 (long)win_s, win_touch ? " and taps" : "");
         buttons_poll_init();
         int64_t hard_cap = esp_timer_get_time() + BUTTON_WINDOW_CAP_S * 1000000LL;
         int64_t deadline = esp_timer_get_time() + (int64_t)win_s * 1000000;
         while (esp_timer_get_time() < deadline && esp_timer_get_time() < hard_cap) {
+#if BOARD_HAS_TOUCH
+            if (win_touch && touch_int_asserted()) {
+                /* The last press's report must not ride the tap's frame poll. */
+                rest_set_button(NULL, 0);
+                if (awake_touch_take(&cfg_dirty, "window")) {
+                    win_s = rest_config_get()->button_wake_s;
+                    if (win_s <= 0) break;
+                    int32_t tap_s = win_s;
+                    if (tap_s < tap_floor_s) tap_s = tap_floor_s;
+                    if (touch3_take_linger() && tap_s < 10) tap_s = 10;
+                    deadline = esp_timer_get_time() + (int64_t)tap_s * 1000000;
+                } else {
+                    vTaskDelay(pdMS_TO_TICKS(20));
+                }
+                continue;
+            }
+#endif
             button_id_t b = buttons_poll_pressed();
-            if (b == BTN_NONE) { vTaskDelay(pdMS_TO_TICKS(20)); continue; }
+            if (b == BTN_NONE) {
+#if BOARD_HAS_TOUCH
+                if (win_touch && awake_touch_idle(&deadline)) cfg_dirty = true;
+#endif
+                vTaskDelay(pdMS_TO_TICKS(20));
+                continue;
+            }
             if (buttons_is_maintenance_button(b)) {
                 if (buttons_maintenance_held_for_activation()) {
                     enter_ble_maintenance_from_awake_window();
@@ -4676,6 +5054,10 @@ void app_main(void)
             uint64_t ev = ++s_button_event_seq;
             ESP_LOGI(TAG, "window press '%s' (event %llu)", button_name(b),
                      (unsigned long long)ev);
+#if BOARD_HAS_TOUCH
+            /* Nor a tap's report this press's. */
+            if (win_touch) rest_set_touch(0, 0, 0, 0, 0, NULL, 0);
+#endif
             rest_set_button(button_name(b), ev);
             buzzer_feedback();
             /* Like the wake press: a manual press forces a repaint (200, not 304). */
@@ -4688,6 +5070,9 @@ void app_main(void)
             deadline = esp_timer_get_time() + (int64_t)win_s * 1000000;
         }
         rest_set_button(NULL, 0);   /* clear so it doesn't leak into later requests */
+#if BOARD_HAS_TOUCH
+        if (win_touch) rest_set_touch(0, 0, 0, 0, 0, NULL, 0);
+#endif
         wifi_sta_stop();
     }
 #endif

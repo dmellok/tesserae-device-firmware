@@ -1,0 +1,3 @@
+# Production P4. These clocks require revision 3.
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=n
+CONFIG_SPIRAM_SPEED_250M=y

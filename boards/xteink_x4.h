@@ -38,15 +38,16 @@
  * px/byte MSB-first, 0b00 = black .. 0b11 = white, 96000 bytes. The frame's
  * length picks the path, and the server sends grey only to devices that
  * advertise it ("gamuts" on register and status) and are set to grey, so a
- * mono frame paints exactly as before. The grey path is unverified on this
- * glass; the -selftest env paints the grey ramp.
- * No PSRAM here: a grey frame needs twice the mono buffer of internal RAM,
- * which has not been checked next to WiFi and TLS. A frame that does not
- * fit fails to download and the panel keeps its image; set the device back
- * to mono on the server.
+ * mono frame paints exactly as before. The -selftest env paints the grey ramp.
+ * The normal REST frame download streams both grey planes into the panel
+ * row by row to fit beside WiFi without PSRAM.
  */
 #define EPD_DUAL_DEPTH      1
 #define EPD_GRAY_BUF_BYTES  ((EPD_WIDTH * EPD_HEIGHT) / 4)   /* 2bpp = 96000 */
+/* X4's factory grayscale waveform expects complemented LSB in RAM 0x24 and
+ * complemented MSB in RAM 0x26. The regular X4 OTP refresh is black and white. */
+#define EPD_SSD1677_X4_FACTORY_GRAY  1
+#define EPD_SSD1677_GRAY_MID_SWAP    1
 
 /* MONO is the native frame: it halves the buffer to 48000 bytes, the same
  * size the proven XIAO C3 board carries, which matters on a part with no PSRAM
@@ -86,19 +87,12 @@
 #define BOARD_BATTERY_ADC_CHANNEL  ADC_CHANNEL_0
 #define BOARD_BATTERY_DIVIDER      2
 
-/* The power button is the only real GPIO key, and it is inside GPIO0-5, the
- * pads the C3 can wake from deep sleep on. The six nav keys are not GPIOs at
- * all -- they sit on ADC resistor ladders (GPIO1, GPIO2) read by voltage band,
- * which buttons.h has no backend for. */
-#define BOARD_BTN_REFRESH_PIN  3    /* power button, active-low */
-
-/* ...reported as "right", not "refresh". The names are conventions the server
- * maps to actions, and Tesserae's built-in map binds "right" to rotate_next
- * while "refresh" only re-renders the step already up. On a one-key panel
- * showing a rotation, advance is the useful gesture -- and this way a stock
- * server needs no per-device button map. Set to "refresh" to get a re-render
- * instead. Confirmed: a press logs `trigger=right spec=rotate_next -> step=1`. */
-#define BOARD_BTN_REFRESH_WIRE_NAME  "right"
+/* Only Power wakes from deep sleep. Preserve its maintenance gestures,
+ * but give it a distinct event so the front Right can use "right". */
+#define BOARD_BTN_REFRESH_PIN  3
+#define BOARD_BTN_REFRESH_WIRE_NAME  "power"
+#define BOARD_BTN_REFRESH_LABEL  "Power"
+#define BOARD_X4_ADC_KEYS 1
 
 /* GPIO13 gates the battery MOSFET. Most units self-latch through a pull once
  * the button bridges the rail, but at least one field revision does not and

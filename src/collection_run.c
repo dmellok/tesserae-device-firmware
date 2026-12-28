@@ -10,6 +10,9 @@
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_sleep.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 #include "app_config.h"
 #include "collection_cache.h"
@@ -292,6 +295,60 @@ static void resolve_collection_url(const char *relative, char *out, size_t cap)
              relative ? relative : "");
 }
 
+/* Fetch the manifest, waiting out a server that is still rendering the album
+ * (policy and limits: fc_manifest_retry_delay_ms in frame_collection.h). On a
+ * failure *reason is the short cause to report: "manifest_rendering" when the
+ * server said it was not ready, "manifest_fetch" for everything else. */
+static rest_status_t fetch_manifest(char *json, size_t *len, const char **reason)
+{
+    int64_t first_us = esp_timer_get_time();
+    for (int attempt = 1;; attempt++) {
+        int64_t began_us = esp_timer_get_time();
+        rest_status_t st = rest_get_collection_manifest(
+            json, COLLECTION_MANIFEST_BUF, len, FC_MANIFEST_TIMEOUT_MS);
+        if (st == REST_OK || st == REST_NO_CONTENT) {
+            if (attempt > 1)
+                ESP_LOGI(TAG, "collection manifest arrived on attempt %d, %u ms after the first request",
+                         attempt,
+                         (unsigned)((esp_timer_get_time() - first_us) / 1000));
+            return st;
+        }
+
+        int64_t now_us = esp_timer_get_time();
+        uint32_t took_ms = (uint32_t)((now_us - began_us) / 1000);
+        uint32_t spent_ms = (uint32_t)((now_us - first_us) / 1000);
+        int http = rest_last_http_status();
+        int retry_after_s = rest_last_retry_after_s();
+        int32_t wait_ms = fc_manifest_retry_delay_ms(http, retry_after_s,
+                                                     attempt, spent_ms);
+        bool rendering = http == FC_MANIFEST_RENDERING_HTTP;
+        *reason = rendering ? "manifest_rendering" : "manifest_fetch";
+
+        /* Everything needed to tell a slow server from a short timeout from a
+         * lost connection, on one line (#88): the status (0 = no response),
+         * how long this request took against its timeout, and how long the
+         * wake has now spent on the manifest. */
+        char next[48];
+        if (wait_ms < 0)
+            snprintf(next, sizeof next, "giving up until the next wake");
+        else
+            snprintf(next, sizeof next, "asking again in %ld ms", (long)wait_ms);
+        if (rendering)
+            ESP_LOGW(TAG, "server is still rendering the album (http=503, Retry-After %d s) "
+                          "after %u ms, attempt %d, %u ms in total; %s",
+                     retry_after_s, (unsigned)took_ms, attempt,
+                     (unsigned)spent_ms, next);
+        else
+            ESP_LOGW(TAG, "collection manifest fetch failed (%d): http=%d after %u ms "
+                          "(timeout %u ms), attempt %d, %u ms in total; %s",
+                     st, http, (unsigned)took_ms,
+                     (unsigned)FC_MANIFEST_TIMEOUT_MS, attempt,
+                     (unsigned)spent_ms, next);
+        if (wait_ms < 0) return st;
+        vTaskDelay(pdMS_TO_TICKS(wait_ms));
+    }
+}
+
 void collection_sync_tail(bool present, const char *id, const char *kind,
                           const char *version)
 {
@@ -300,17 +357,16 @@ void collection_sync_tail(bool present, const char *id, const char *kind,
     char *json = malloc(COLLECTION_MANIFEST_BUF);
     if (!json) { fail("no_memory"); return; }
     size_t len = 0;
-    rest_status_t st = rest_get_collection_manifest(
-        json, COLLECTION_MANIFEST_BUF, &len, 15000);
+    const char *reason = "manifest_fetch";
+    rest_status_t st = fetch_manifest(json, &len, &reason);
     if (st == REST_NO_CONTENT) {
         free(json);
         clear_assignment();
         return;
     }
     if (st != REST_OK) {
-        ESP_LOGW(TAG, "collection manifest fetch failed (%d)", st);
         free(json);
-        fail("manifest_fetch");
+        fail(reason);
         return;
     }
 

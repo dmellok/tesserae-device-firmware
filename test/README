@@ -16,6 +16,10 @@ Physical-button frame/status delivery contract:
 
     cc -std=c11 -Wall -Wextra -Werror -I src test/test_button_report.c src/button_report.c -o /tmp/tbr && /tmp/tbr
 
+E1003 Native Screen refresh bounds and packed frame output:
+
+    cc -std=c11 -Wall -Wextra -Werror -I src test/test_native_it8951_ink.c src/native_it8951_ink.c -o /tmp/test-native-it8951-ink && /tmp/test-native-it8951-ink
+
 Persisted clock high-water mark (the mark that stops a clock being wound back
 below a time the device has already seen from a verified response):
 

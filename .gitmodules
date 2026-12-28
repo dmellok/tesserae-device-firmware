@@ -1,0 +1,3 @@
+[submodule "external/tesserae-native"]
+	path = external/tesserae-native
+	url = https://github.com/dmellok/tesserae-native.git

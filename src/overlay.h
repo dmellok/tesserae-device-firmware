@@ -186,6 +186,13 @@ bool overlay_patch_apply_rect(uint8_t *fb, int fb_w, int fb_h, int bpp,
                               const overlay_patch_rect_t *r,
                               const uint8_t *blob, size_t blob_len);
 
+/* Sticky: decide before applying a validated 2 bpp document. A missing
+ * previous frame, a large patch, or greys the partial cannot draw require
+ * a quality refresh. */
+bool overlay_patch_fast_2bpp(const overlay_patch_doc_t *doc, const uint8_t *fb,
+                            int width, int height, const uint8_t *blob,
+                            size_t len, bool partial_greys);
+
 /* True iff rect r intersects the axis-aligned box (x,y,w,h). */
 bool overlay_patch_rect_intersects(const overlay_patch_rect_t *r,
                                    int x, int y, int w, int h);

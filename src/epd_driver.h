@@ -89,13 +89,13 @@ bool epd_stream_rows(const uint8_t *rows, int y0, int nrows);
 bool epd_stream_rows_side(int side, const uint8_t *rows, int y0, int nrows);
 bool epd_stream_end(bool refresh);
 
-/* Streamed 4-level grey for dual-depth boards that cannot hold a 2bpp frame
- * (epd_panel.h gray_stream_*): the first plane goes to the panel as the rows
- * arrive and the caller keeps only the second, EPD_BUF_BYTES long. */
+/* Streamed 4-level grey for dual-depth boards that cannot hold a 2bpp frame.
+ * See the gray_stream callbacks in epd_panel.h. */
 bool epd_supports_gray_stream(void);
+bool epd_gray_stream_buffers_plane2(void);
 bool epd_gray_stream_begin(void);
-void epd_gray_stream_row(const uint8_t *row2bpp, uint8_t *plane2_row);
-void epd_gray_stream_end(const uint8_t *plane2);
+bool epd_gray_stream_row(const uint8_t *row2bpp, int y, uint8_t *plane2_row);
+bool epd_gray_stream_end(const uint8_t *plane2, bool complete);
 
 /* Override the 4-gray register-LUT tuning at runtime (EPD_GRAY_TUNER builds).
  * A no-op on panels that do not use register LUTs. Applied at the next

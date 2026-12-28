@@ -396,6 +396,30 @@ int main(void)
         CHECK(!overlay_frame_stale(OK_DOC, sizeof OK_DOC - 1, d, OVERLAY_DIGEST_HEX));
     }
 
+    /* Scattered black/white edits on a Sticky span the full panel. */
+    {
+        uint8_t fb[12] = {0};  /* 12 x 4, four pixels per byte */
+        uint8_t blob[5] = {0xff, 0xff, 0xff, 0xff, 0xff};
+        overlay_patch_doc_t doc = {
+            .n_rects = 2, .bytes = 4,
+            .rects = {{0,0,4,2,0,2}, {8,2,4,2,2,2}},
+        };
+        CHECK(overlay_patch_fast_2bpp(&doc, fb, 12, 4, blob, 4, false));
+        CHECK(!overlay_patch_fast_2bpp(&doc, NULL, 12, 4, blob, 4, false));
+        CHECK(!overlay_patch_fast_2bpp(&doc, fb, 12, 4, blob, 3, true));
+        blob[3] = 0xfe;  /* last pixel changes to grey */
+        CHECK(!overlay_patch_fast_2bpp(&doc, fb, 12, 4, blob, 4, false));
+        CHECK(overlay_patch_fast_2bpp(&doc, fb, 12, 4, blob, 4, true));
+        fb[11] = 0x02;   /* unchanged grey, other pixels change */
+        CHECK(overlay_patch_fast_2bpp(&doc, fb, 12, 4, blob, 4, false));
+        blob[3] = 0xff;
+        CHECK(!overlay_patch_fast_2bpp(&doc, fb, 12, 4, blob, 4, false));
+        doc.n_rects = 3;
+        doc.bytes = 5;
+        doc.rects[2] = (overlay_patch_rect_t){4,0,4,1,4,1};
+        CHECK(!overlay_patch_fast_2bpp(&doc, fb, 12, 4, blob, 5, true));
+    }
+
     printf("%d tests, %d failures\n", tests, fails);
     return fails ? 1 : 0;
 }

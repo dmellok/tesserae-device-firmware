@@ -33,3 +33,12 @@ bool diag_run_report(diag_report_t *out);
 
 /* A status body carrying report `id` was accepted (2xx). */
 void diag_run_clear(uint32_t id);
+
+/* A restart was asked for (the sheet's Restart key): say what memory there is,
+ * in the log and in a note kept across the restart (diag.h), just before
+ * esp_restart(). */
+void diag_run_note_restart(void);
+
+/* The restart note waiting for delivery, if any, and its delivery (2xx). */
+bool diag_run_restart_report(diag_restart_t *out);
+void diag_run_restart_clear(uint32_t id);

@@ -97,6 +97,8 @@ static void drop_offer(void)
 
 void waveform_run_frame_meta(const char *offer_json, const char *server_url)
 {
+    /* Only the status response following this frame can authorise a paint. */
+    s_enabled = false;
     drop_offer();
     if (!offer_json || !offer_json[0]) return;
     if (!wf_offer_parse(offer_json, strlen(offer_json), &s_offer)) {
@@ -203,7 +205,9 @@ static void read_panel(void)
 
 bool waveform_run_paint(const uint8_t *frame, size_t len)
 {
-    if (!s_enabled && !s_have_table) return false;
+    /* A staged table is not permission. A missing or disabled /status
+     * response must leave the panel on its stock waveform. */
+    if (!s_enabled) return false;
     if (len != (size_t)EPD_BUF_BYTES) return false;
     wf_rtc_t *r = rtc();
     read_panel();
