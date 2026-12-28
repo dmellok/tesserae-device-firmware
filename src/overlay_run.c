@@ -19,6 +19,9 @@
 
 #include "deck.h"          /* deck_sha256 / deck_digest_hex16 (mbedTLS-backed) */
 #include "epd_driver.h"
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+#include "panel/drivers/ssd1677_gray.h"
+#endif
 #if BOARD_HAS_TOUCH
 #include "touch_gt911.h"   /* echo preemption: a tap outranks a patch paint */
 #endif
@@ -569,6 +572,14 @@ void overlay_ingest_patches(const char *json, size_t len)
      * over a pending tap-echo inversion is the point -- the patch IS the
      * action's result and supersedes the echo; never re-invert. */
     int64_t t0 = esp_timer_get_time();
+    bool fast_patch = false;
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+    /* The Sticky's quality path always flashes the entire screen, even
+     * for a tiny patch. Compare with the old frame before overwriting it. */
+    fast_patch = EPD_BPP_NUM == 2 &&
+        overlay_patch_fast_2bpp(&doc, s_work, EPD_WIDTH, EPD_HEIGHT,
+                                img.data, img.len, ssd1677_gray_partial_greys());
+#endif
     bool applied = true;
     for (int i = 0; i < doc.n_rects; i++) {
         applied &= overlay_patch_apply_rect(s_work, EPD_WIDTH, EPD_HEIGHT,
@@ -639,7 +650,10 @@ void overlay_ingest_patches(const char *json, size_t len)
          * echo that triggered the push. At this size the full refresh costs
          * about the same and guarantees clean glass; it needs the full frame,
          * which a sparse (cold-wake) buffer doesn't have. */
-        if (!s_sparse && s_work &&
+        if (fast_patch && !slots_hit && epd_partial_is_rect_safe(EPD_RF_DU)) {
+            ESP_LOGI(TAG, "small patch across %dx%d: window refresh", bw, bh);
+            hygiene_or_partial(bx0, by0, bw, bh, true);
+        } else if (!s_sparse && s_work &&
             (int64_t)bw * bh * 100 >=
                 (int64_t)EPD_WIDTH * EPD_HEIGHT * PATCH_FULL_REFRESH_PCT) {
             ESP_LOGI(TAG, "patch bbox %dx%d covers >=%d%% of panel: full refresh",
