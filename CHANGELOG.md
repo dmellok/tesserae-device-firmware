@@ -6,19 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.77.0] - 2026-12-28
+
+The reTerminal Sticky can wake on a button press alone. On the E1003, a dashboard update can now leave unchanged parts of the screen alone. Use Tesserae server 0.582.0 or later for the new device settings.
+
 ### Added
-- Custom waveforms on the reTerminal E1002 (experimental, at your own risk): a faster full refresh and a partial refresh, when the server offers a waveform table and its operator has opted the panel in (Tesserae server "Custom waveforms" switch plus the per-display opt-in). A custom waveform can permanently damage an e-paper panel and voids its warranty. Without an offer the firmware paints exactly as before. With one, it reads the controller temperature and the stock waveform set back from the panel, and uses the offered table only when that set is the one the table was built from, the controller is at 20 to 30 C, fewer than 10 custom refreshes have run since the last stock one, the previous custom refresh finished and, for a partial, the frame on the glass is the one it edits. Every table also has to pass a gate on the device (`src/s6_lut.c`): charge balanced per slot, no pattern that hangs the controller, registers equal to the panel's own stock values, no VCOM swing unless it is the panel's own untouched timeline, no live row after a dead one. Anything else, a power loss included, ends in a stock refresh. Measured on one E1002 at about 22 C, judged by eye: 22.4 s against 29.1 s, held pixels clean. Only the timed and button wake path uses it; Stay awake, decks, albums and the relay paint with the stock waveform. Bench builds `seeed-reterminal-e1002-lutprobe` (read only), `-lutprobe-paint`, `-lutprobe-experiment` and `-lutprobe-counter` (a 0 to 30 counter with 0.95 s two-state updates) are not in the CI or release matrices. Format, recipes and safety rules from "E-paper LUT research" by Jonas Niesner (https://github.com/jonasniesner/epaper-lut-research), with findings by Nic Limper; found here: on this controller a row with a zero repeat count ends its block, and the E1002's stock set swings VCOM in one row, without which an empty slot holds its pixels.
 - Turn off the status LED on reTerminal E1001–E1004 and PaperMono from the next wake. Default is on. Power and charge lamps are separate (#37).
 - reTerminal Sticky can play a short, opt-in Home Assistant buzzer alert on a status check-in (dmellok/tesserae#819).
 - reTerminal Sticky can skip the empty SD slot check on each wake. Probing stays enabled by default (#168).
 - reTerminal Sticky accepts a button-only wake mode. Touch still works in the button wake window and while awake. The touch controller powers down during sleep (#166).
 - Optional `WIFI_TX_POWER_DBM` build setting for panels close to the access point. The default is unchanged. Thanks to Depechie for the diagnosis (#87).
-- The experimental `seeed-reterminal-e1003-native-ble-photo` build lets a reTerminal E1003 switch between a server-managed Native Screen and manual Bluetooth Photo transfers without reflashing. It retains the 64 KiB data cache. Like other Bluetooth Photo builds, it disables automatic OTA.
 
 ### Fixed
 - On the reTerminal E1003, repeated dashboard patches skip pixels already displayed. A volume change can now refresh just the number even if the patch also contains earlier clock or sensor updates. Changes in one patch still share a single refresh.
 - Wi-Fi outages on paired panels use shorter connection attempts on timed retries. A phone that automatically joins the recovery portal can no longer keep it awake indefinitely. Logs include the wait per attempt (dmellok/tesserae#270).
 - Small dashboard changes spread across a reTerminal Sticky can refresh together without a full flash when the controller has a valid shadow and can draw the changed tones. A missing frame, unsupported greys and periodic cleanup still use full refreshes (dmellok/tesserae#821).
+
+### Experimental features
+
+- **E1002 custom waveforms are off by default.** A custom waveform can permanently damage a panel and void its warranty. The E1002 uses its stock waveform unless a compatible server offers a table and confirms the opt-in for that refresh. The firmware also checks the panel, temperature, refresh budget and table before painting.
+- The experimental `seeed-reterminal-e1003-native-ble-photo` build lets a reTerminal E1003 switch between a server-managed Native Screen and manual Bluetooth Photo transfers without reflashing. It retains the 64 KiB data cache. Like other Bluetooth Photo builds, it disables automatic OTA. This manual build is separate from the standard E1003 image in the flasher.
+
+<details>
+<summary>E1002 safety checks, bench results and credits</summary>
+
+Custom waveforms on the reTerminal E1002 (experimental, at your own risk): a faster full refresh and a partial refresh, when the server offers a waveform table and its operator has opted the panel in (Tesserae server "Custom waveforms" switch plus the per-display opt-in). A custom waveform can permanently damage an e-paper panel and voids its warranty. Without an offer the firmware paints exactly as before. With one, it reads the controller temperature and the stock waveform set back from the panel, and uses the offered table only when that set is the one the table was built from, the controller is at 20 to 30 C, fewer than 10 custom refreshes have run since the last stock one, the previous custom refresh finished and, for a partial, the frame on the glass is the one it edits. Every table also has to pass a gate on the device (`src/s6_lut.c`): charge balanced per slot, no pattern that hangs the controller, registers equal to the panel's own stock values, no VCOM swing unless it is the panel's own untouched timeline, no live row after a dead one. Anything else, a power loss included, ends in a stock refresh. Measured on one E1002 at about 22 C, judged by eye: 22.4 s against 29.1 s, held pixels clean. Only the timed and button wake path uses it; Stay awake, decks, albums and the relay paint with the stock waveform. Bench builds `seeed-reterminal-e1002-lutprobe` (read only), `-lutprobe-paint`, `-lutprobe-experiment` and `-lutprobe-counter` (a 0 to 30 counter with 0.95 s two-state updates) are not in the CI or release matrices. Format, recipes and safety rules from "E-paper LUT research" by Jonas Niesner (https://github.com/jonasniesner/epaper-lut-research), with findings by Nic Limper; found here: on this controller a row with a zero repeat count ends its block, and the E1002's stock set swings VCOM in one row, without which an empty slot holds its pixels.
+
+</details>
+
+Thanks to @charmmmz for the E1003 refresh improvements and the combined Bluetooth Photo build.
 
 ## [1.76.0] - 2026-12-28
 
