@@ -4,6 +4,7 @@
 
 #if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
 
+#include "rest_config.h"
 #include "driver/gpio.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -18,6 +19,7 @@ static esp_timer_handle_t s_timer;
 static uint64_t s_on_us;        /* blink phase lengths */
 static uint64_t s_off_us;
 static bool     s_lit;          /* current blink phase */
+static bool     s_disabled;     /* latched per wake, never read NVS from a timer */
 static bool     s_ready;        /* led_init() ran */
 
 #ifdef BOARD_LED_M5PM1
@@ -48,9 +50,10 @@ static void led_blink_stop(void)
 void led_init(void)
 {
     if (s_ready) return;
+    s_disabled = rest_config_get()->status_led_off;
 #ifdef BOARD_LED_M5PM1
     s_ready = true;
-    led_drive(true);
+    led_drive(!s_disabled);
     return;
 #else
     const gpio_config_t io = {
@@ -62,20 +65,22 @@ void led_init(void)
     };
     /* A boot after led_prepare_sleep() may find the pad still held; release it
      * before reconfiguring or the level below never reaches the pin. */
+    /* Preload the off level before enabling an active-low GPIO output. */
+    if (s_disabled) led_drive(false);
     gpio_hold_dis((gpio_num_t)BOARD_LED_PIN);
     if (gpio_config(&io) != ESP_OK) {
         ESP_LOGW(TAG, "GPIO%d config failed", BOARD_LED_PIN);
         return;
     }
     s_ready = true;
-    led_drive(true);
+    led_drive(!s_disabled);
 #endif
 }
 
 void led_set(bool on)
 {
     if (!s_ready) led_init();
-    if (!s_ready) return;
+    if (!s_ready || s_disabled) return;
     led_blink_stop();
     led_drive(on);
 }
@@ -83,7 +88,7 @@ void led_set(bool on)
 void led_blink(uint32_t on_ms, uint32_t period_ms)
 {
     if (!s_ready) led_init();
-    if (!s_ready) return;
+    if (!s_ready || s_disabled) return;
 
     led_blink_stop();
     if (period_ms == 0) {

@@ -38,7 +38,8 @@ provisioning_result_t provisioning_run_blocking(void);
  * down (same return contract as provisioning_run_blocking(), which is now just
  * begin()+serve()). */
 void                  provisioning_begin(void);
-provisioning_result_t provisioning_serve(void);
+/* An automatic outage portal also expires with a client still associated. */
+provisioning_result_t provisioning_serve(bool outage_portal);
 
 /* Always-on LAN settings editor (STA must already be up). Same return
  * contract as provisioning_run_blocking(). */

@@ -84,10 +84,16 @@ typedef struct {
     int32_t  button_wake_s;     /* config.button_wake_s: -1 if absent */
     uint32_t server_time;       /* unix seconds, 0 if absent */
     int      retry_after_s;     /* set on REST_RATELIMIT */
+#if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
+    int status_led_enabled;     /* -1 absent, else 0/1 */
+#endif
 #if BOARD_HAS_TOUCH
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+    int      skip_sd_card;      /* -1 absent, else 0/1 */
+#endif
     int      touch_enabled;     /* config.touch_enabled: -1 absent, else 0/1 */
     int32_t  touch_linger_s;    /* config.touch_linger_s: -1 absent */
-    int      touch_gesture;     /* config.touch_wake: -1 absent/unknown, 0 "tap", 1 "gesture" */
+    int      touch_wake_mode;     /* config.touch_wake: -1 absent/unknown, 0 "tap", 1 "gesture", 2 "button" */
     int      touch_quiet;       /* config.touch_quiet: -1 absent, else 0/1 (quiet hours ask for touch off) */
 #endif
 #ifdef BOARD_FRONTLIGHT_M5PM1

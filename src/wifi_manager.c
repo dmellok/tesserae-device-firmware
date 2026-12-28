@@ -530,6 +530,14 @@ static esp_err_t connect_once(const char *ssid, const char *pass,
     WIFI_STEP(esp_wifi_set_mode(WIFI_MODE_STA));
     WIFI_STEP(esp_wifi_set_config(WIFI_IF_STA, &wc));
     WIFI_STEP(esp_wifi_start());
+#ifdef WIFI_TX_POWER_DBM
+    /* ESP-IDF takes quarter dBm and chooses a supported radio step. */
+    _Static_assert(WIFI_TX_POWER_DBM >= 2 && WIFI_TX_POWER_DBM <= 21,
+                   "WIFI_TX_POWER_DBM must be between 2 and 21 dBm");
+    esp_err_t power_err = esp_wifi_set_max_tx_power((int8_t)(4 * WIFI_TX_POWER_DBM));
+    if (power_err != ESP_OK)
+        ESP_LOGW(TAG, "could not set Wi-Fi transmit power: %s", esp_err_to_name(power_err));
+#endif
 #undef WIFI_STEP
     epd_light_sleep_set_wifi(true);
 
@@ -560,6 +568,20 @@ esp_err_t wifi_sta_connect_credentials_cancellable(const char *ssid, const char 
     if (!ssid || !ssid[0] || !pass) return ESP_ERR_INVALID_ARG;
     wifi_sta_stop();
     return connect_once(ssid, pass, NULL, 0, 1, cancelled);
+}
+
+/* After the first missed wake the AP may be gone for hours. Scan all
+ * channels without spending another timeout on a cached BSSID, and allow
+ * one retry for a lost packet. Subsequent wakes still try indefinitely. */
+esp_err_t wifi_sta_retry_stored(void)
+{
+    char ssid[33] = {0};
+    char pass[65] = {0};
+    esp_err_t err = load_creds(ssid, sizeof(ssid), pass, sizeof(pass));
+    if (err != ESP_OK) return err;
+    err = connect_once(ssid, pass, NULL, 0, 1, NULL);
+    if (err == ESP_OK) save_ap_hint();
+    return err;
 }
 
 esp_err_t wifi_sta_connect_stored(void)
