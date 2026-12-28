@@ -973,8 +973,9 @@ static void sleep_forever_or_until_timer(void)
      * mode and arms ext0 itself, and the mask below stays 0 (#327). Off by
      * default -> touch_wake_mask stays 0 and this is just the buttons. */
     uint64_t touch_wake_mask = 0;
-    if ((rest_config_get()->touch_enabled || s_native_sleep) && !s_touch_quiet) {
-        touch_prepare_sleep(rest_config_get()->touch_gesture);
+    if ((rest_config_get()->touch_enabled || s_native_sleep) && !s_touch_quiet &&
+        rest_config_get()->touch_wake_mode != TOUCH_WAKE_BUTTON) {
+        touch_prepare_sleep(rest_config_get()->touch_wake_mode == TOUCH_WAKE_GESTURE);
         touch_wake_mask = touch_sleep_wake_mask();   /* 0 when INT is armed as ext0 */
     } else {
         /* Touch off is not the same as touch quiet: a digitiser on an ungated
@@ -2691,13 +2692,13 @@ bool native_beat(native_beat_t *out)
         dirty = true;
     }
 #if BOARD_HAS_TOUCH
-    if (so->touch_enabled >= 0 || so->touch_linger_s >= 0 || so->touch_gesture >= 0) {
+    if (so->touch_enabled >= 0 || so->touch_linger_s >= 0 || so->touch_wake_mode >= 0) {
         const rest_config_t *tc = rest_config_get();
         bool    en  = (so->touch_enabled  >= 0) ? (so->touch_enabled != 0) : tc->touch_enabled;
         int32_t lin = (so->touch_linger_s >= 0) ? so->touch_linger_s       : tc->touch_linger_s;
-        bool    ges = (so->touch_gesture  >= 0) ? (so->touch_gesture != 0) : tc->touch_gesture;
-        if (en != tc->touch_enabled || lin != tc->touch_linger_s || ges != tc->touch_gesture) {
-            rest_config_set_touch(en, lin, ges);
+        uint8_t mode = so->touch_wake_mode >= 0 ? (uint8_t)so->touch_wake_mode : tc->touch_wake_mode;
+        if (en != tc->touch_enabled || lin != tc->touch_linger_s || mode != tc->touch_wake_mode) {
+            rest_config_set_touch(en, lin, mode);
             dirty = true;
         }
     }
@@ -4628,16 +4629,17 @@ void app_main(void)
 #if BOARD_HAS_TOUCH
             /* Touch config arrives in the same "config" object as sleep_interval_s.
              * -1 means the field was absent; keep the current value then. */
-            if (so.touch_enabled >= 0 || so.touch_linger_s >= 0 || so.touch_gesture >= 0) {
+            if (so.touch_enabled >= 0 || so.touch_linger_s >= 0 || so.touch_wake_mode >= 0) {
                 const rest_config_t *tc = rest_config_get();
                 bool    en  = (so.touch_enabled  >= 0) ? (so.touch_enabled != 0) : tc->touch_enabled;
                 int32_t lin = (so.touch_linger_s >= 0) ? so.touch_linger_s       : tc->touch_linger_s;
-                bool    ges = (so.touch_gesture  >= 0) ? (so.touch_gesture != 0) : tc->touch_gesture;
-                if (en != tc->touch_enabled || lin != tc->touch_linger_s || ges != tc->touch_gesture) {
-                    rest_config_set_touch(en, lin, ges);
+                uint8_t mode = so.touch_wake_mode >= 0 ? (uint8_t)so.touch_wake_mode : tc->touch_wake_mode;
+                if (en != tc->touch_enabled || lin != tc->touch_linger_s || mode != tc->touch_wake_mode) {
+                    rest_config_set_touch(en, lin, mode);
                     cfg_dirty = true;
                     ESP_LOGI(TAG, "touch config: enabled=%d linger=%lds wake=%s",
-                             en, (long)lin, ges ? "gesture" : "tap");
+                             en, (long)lin, mode == TOUCH_WAKE_BUTTON ? "button" :
+                             mode == TOUCH_WAKE_GESTURE ? "gesture" : "tap");
                 }
             }
 #endif

@@ -1181,7 +1181,7 @@ rest_status_t rest_post_status(int rssi, const char *ip,
 #if BOARD_HAS_TOUCH
     out->touch_enabled = -1;
     out->touch_linger_s = -1;
-    out->touch_gesture = -1;
+    out->touch_wake_mode = -1;
     out->touch_quiet = -1;
 #endif
 #ifdef BOARD_FRONTLIGHT_M5PM1
@@ -1373,8 +1373,11 @@ rest_status_t rest_post_status(int rssi, const char *ip,
          * an older server never flips a panel. */
         char tw[12] = {0};
         json_get_str(cfg, "touch_wake", tw, sizeof tw);
-        if (strcmp(tw, "gesture") == 0)  out->touch_gesture = 1;
-        else if (strcmp(tw, "tap") == 0) out->touch_gesture = 0;
+        if (strcmp(tw, "gesture") == 0)  out->touch_wake_mode = TOUCH_WAKE_GESTURE;
+        else if (strcmp(tw, "tap") == 0) out->touch_wake_mode = TOUCH_WAKE_TAP;
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+        else if (strcmp(tw, "button") == 0) out->touch_wake_mode = TOUCH_WAKE_BUTTON;
+#endif
 #endif
 #ifdef BOARD_FRONTLIGHT_M5PM1
         out->frontlight_pct = json_get_int(cfg, "frontlight_pct", -1);

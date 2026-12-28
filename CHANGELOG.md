@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- reTerminal Sticky accepts a button-only wake mode. Touch still works in the button wake window and while awake. The touch controller powers down during sleep (#166).
 - Optional `WIFI_TX_POWER_DBM` build setting for panels close to the access point. The default is unchanged. Thanks to Depechie for the diagnosis (#87).
 
 ### Fixed
