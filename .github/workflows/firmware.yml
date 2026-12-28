@@ -95,6 +95,12 @@ jobs:
       - name: Touch v3 logic tests
         run: sh tools/test_touch3.sh
 
+      - name: Spectra 6 waveform-table gate tests
+        run: sh tools/test_s6_lut.sh
+
+      - name: Custom waveform decision tests
+        run: sh tools/test_waveform.sh
+
       - name: E1003 Native Screen refresh bounds
         run: |
           cc -std=c11 -Wall -Wextra -Werror -I src \

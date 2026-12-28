@@ -40,6 +40,11 @@
 #define EPD_COL_BLUE    0x5
 #define EPD_COL_GREEN   0x6
 
+/* EXPERIMENTAL: compile the custom waveform-table path into the panel driver
+ * (spectra6_spi_single.h). It adds a register read handle and the functions;
+ * nothing calls them unless a probe build or an opted-in device asks. */
+#define EPD_S6_WAVEFORM 1
+
 /* Board model -> default device id "reTerminal_E1002_<mac-suffix>". */
 #define TESSERAE_DEVICE_MODEL  "reTerminal_E1002"
 #define TESSERAE_BLE_HARDWARE_CODE  2

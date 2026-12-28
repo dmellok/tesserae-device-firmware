@@ -52,6 +52,14 @@ static const char *TAG = "epd_s6single";
 
 static spi_device_handle_t s_spi;
 static bool s_port_inited = false;
+#ifdef EPD_S6_WAVEFORM
+#include "esp_timer.h"
+/* The panel has no data-out pin: it answers a read on the data line itself.
+ * A 3-wire half-duplex device on the same bus reads it there (the SSD1677
+ * driver does the same for its identity read). Slow clock: the line turns
+ * around through whatever sits between the MCU and the FPC. */
+static spi_device_handle_t s_spi_rd;
+#endif
 
 /* Block while BUSY is low (panel busy); UC81xx idle == BUSY high. ~60 s cap. */
 static bool wait_busy(const char *label)
@@ -229,6 +237,19 @@ static esp_err_t s6s_port_init(void)
         s_spi = NULL;
         return err;
     }
+
+#ifdef EPD_S6_WAVEFORM
+    spi_device_interface_config_t rd = {0};
+    rd.clock_speed_hz = 1 * 1000 * 1000;
+    rd.mode = 0;
+    rd.spics_io_num = -1;
+    rd.queue_size = 1;
+    rd.flags = SPI_DEVICE_3WIRE | SPI_DEVICE_HALFDUPLEX;
+    if (spi_bus_add_device(EPD_SPI_HOST, &rd, &s_spi_rd) != ESP_OK) {
+        ESP_LOGW(TAG, "no read handle on the panel bus; custom waveforms unavailable");
+        s_spi_rd = NULL;
+    }
+#endif
 
     s_port_inited = true;
     ESP_LOGI(TAG, "SPI initialized");
@@ -478,6 +499,133 @@ static void s6s_show_palette_sweep(void)
     if (!wait_busy("data")) return;
     trigger_refresh();
 }
+
+#ifdef EPD_S6_WAVEFORM
+/* ---- EXPERIMENTAL: custom waveform tables (see the header) ---- */
+
+/* A register read: opcode with DC low, then `n` bytes clocked in on the data
+ * line with DC high. settle = wait for BUSY between the two, in separate CS
+ * frames (a measurement the controller has to finish first); otherwise the
+ * answer follows the opcode inside one CS frame. */
+static bool wf_read(uint8_t command, uint8_t *out, size_t n, bool settle)
+{
+    if (!s_spi_rd) return false;
+    spi_device_acquire_bus(s_spi_rd, portMAX_DELAY);
+    gpio_set_level(EPD_PIN_DC, 0);
+    gpio_set_level(EPD_PIN_CS, 0);
+
+    spi_transaction_t tx = {0};
+    tx.flags = SPI_TRANS_USE_TXDATA;
+    tx.length = 8;
+    tx.tx_data[0] = command;
+    esp_err_t err = spi_device_polling_transmit(s_spi_rd, &tx);
+
+    bool ready = true;
+    if (settle) {
+        gpio_set_level(EPD_PIN_CS, 1);
+        ready = wait_busy("register read");
+        gpio_set_level(EPD_PIN_CS, 0);
+    }
+    gpio_set_level(EPD_PIN_DC, 1);
+    for (size_t off = 0; ready && err == ESP_OK && off < n; ) {
+        uint8_t chunk[64];
+        const size_t take = (n - off) > sizeof chunk ? sizeof chunk : (n - off);
+        spi_transaction_t rx = {0};
+        rx.rxlength = take * 8;
+        rx.rx_buffer = chunk;
+        err = spi_device_polling_transmit(s_spi_rd, &rx);
+        if (err == ESP_OK) memcpy(out + off, chunk, take);
+        off += take;
+    }
+
+    gpio_set_level(EPD_PIN_CS, 1);
+    gpio_set_level(EPD_PIN_DC, 0);
+    spi_device_release_bus(s_spi_rd);
+    if (err != ESP_OK) ESP_LOGW(TAG, "register 0x%02x read failed: %s", command, esp_err_to_name(err));
+    return ready && err == ESP_OK;
+}
+
+bool s6s_wf_read_temp_raw(uint8_t out[2])
+{
+    /* TSC: the controller measures while BUSY is low, then answers. */
+    return wf_read(0x40, out, 2, true);
+}
+
+int s6s_wf_read_stock(uint8_t *raw)
+{
+    /* 0xA1 returned the table loaded at reset on the research's 7.3in panel. */
+    if (!wf_read(0xa1, raw, S6S_WF_READ_BYTES, false)) return -1;
+    return s6_lut_locate(raw, S6S_WF_READ_BYTES);
+}
+
+uint8_t s6s_wf_pll(void)
+{
+#if defined(EPD_S6_INIT_GDEP073E01_V2)
+    return V2_PLL[0];
+#else
+    return PLL[0];
+#endif
+}
+
+s6s_wf_result_t s6s_wf_display(const uint8_t *table, const s6s_wf_regs_t *regs,
+                               s6_gate_params_t *gate, const uint8_t *image,
+                               s6_gate_t *gate_out, uint32_t *busy_ms)
+{
+    if (busy_ms) *busy_ms = 0;
+
+    /* The gate sees exactly the bytes about to be written. */
+    memcpy(gate->pwr, regs->pwr, sizeof gate->pwr);
+    gate->vdcs = regs->vdcs;
+    gate->cdi = CDI[0];
+    s6_gate_report_t rep;
+    const s6_gate_t verdict = s6_lut_gate(table, gate, &rep);
+    if (gate_out) *gate_out = verdict;
+    if (verdict != S6_GATE_OK) {
+        ESP_LOGE(TAG, "custom table refused: %s (slot %d)", s6_gate_name(verdict), rep.bad_slot);
+        return S6S_WF_REFUSED;
+    }
+
+    /* In custom mode the rails come from PWR, VCOM from VDCS and the frame
+     * time from PLL; the table header is ignored. PSR byte 2 bit 7 selects
+     * the register table over the OTP waveform. From the upload to the
+     * refresh nothing else is sent: no reset, no init, no temperature read. */
+    static const uint8_t PSR_CUSTOM[] = {0x5f, 0xe9};
+    if (!cmd_data(0x01, regs->pwr, sizeof regs->pwr)) return S6S_WF_IO;
+    if (!cmd_data(0x82, &regs->vdcs, 1))              return S6S_WF_IO;
+    /* PLL stays as the init left it (s6s_wf_pll). */
+    if (!cmd_data(0x00, PSR_CUSTOM, sizeof PSR_CUSTOM)) return S6S_WF_IO;
+    if (!cmd_data(0x20, table, S6_LUT_BYTES))         return S6S_WF_IO;
+
+    if (!cmd(0x10)) return S6S_WF_IO;
+#ifdef EPD_ROTATE_180
+    if (!send_buffer_rot180(image, EPD_BUF_BYTES)) return S6S_WF_IO;
+#else
+    if (!send_buffer(image, EPD_BUF_BYTES)) return S6S_WF_IO;
+#endif
+    bool ok = wait_busy("data");
+
+    if (ok) ok = cmd(0x04) && wait_busy("power on");
+    if (ok) {
+        static const uint8_t DRF_V[] = {0x00};
+        const int64_t t0 = esp_timer_get_time();
+        ok = cmd_data(0x12, DRF_V, sizeof DRF_V) && wait_busy("refresh");
+        if (busy_ms) *busy_ms = (uint32_t)((esp_timer_get_time() - t0) / 1000);
+    }
+    /* Power off with its data byte, whatever happened above: a bare 0x02 is
+     * ignored on this controller class and leaves the +-15 V rails up. */
+    static const uint8_t POF_V[] = {0x00};
+    const bool off = cmd_data(0x02, POF_V, sizeof POF_V) && wait_busy("power off");
+    if (!ok || !off) {
+        /* Only a reset ends a refresh that will not finish; it also reloads
+         * the stock waveform, so the next paint is a stock one. */
+        ESP_LOGE(TAG, "custom refresh did not complete; resetting the panel");
+        reset_panel();
+        return S6S_WF_TIMEOUT;
+    }
+    ESP_LOGI(TAG, "custom refresh done: %u frames", (unsigned)rep.refresh_frames);
+    return S6S_WF_OK;
+}
+#endif /* EPD_S6_WAVEFORM */
 
 static void s6s_sleep(void)
 {
