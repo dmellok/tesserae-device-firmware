@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- The experimental `seeed-reterminal-e1003-native-ble-photo` build lets a reTerminal E1003 switch between a server-managed Native Screen and manual Bluetooth Photo transfers without reflashing. It retains the 64 KiB data cache. Like other Bluetooth Photo builds, it disables automatic OTA.
+
 ## [1.76.0] - 2026-12-28
 
 ### Added

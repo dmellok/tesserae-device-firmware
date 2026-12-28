@@ -4,13 +4,35 @@ This is a local development implementation, disabled in normal release builds.
 It has host and build validation; BLE timing, power use and physical panel
 output still require hardware acceptance. It does not require server pairing.
 
-All four `-ble-photo` envs explicitly disable `TESSERAE_OTA_CAPABILITY_ENABLED`,
+All `-ble-photo` envs explicitly disable `TESSERAE_OTA_CAPABILITY_ENABLED`,
 so ordinary server OTA cannot replace an experimental image even after
 switching its screen mode back to Automatic. CI builds them in a separate
 compile-only matrix, without publishing release/OTA artifacts. They reuse the
 normal board kind only for pixel/device identity.
 Returning to a normal OTA-enabled firmware requires an explicit reflash.
 Normal envs retain their existing OTA capability and release behavior.
+
+## E1003 with Native Screen
+
+To keep Native Screen available alongside Bluetooth Photo, build the
+combined image from a clean checkout.
+
+```sh
+git submodule update --init --recursive external/tesserae-native
+pio run -e seeed-reterminal-e1003-native-ble-photo
+python3 tools/check_e1003_native_photo.py .pio/build/seeed-reterminal-e1003-native-ble-photo
+```
+
+In Automatic mode the server chooses Native Screen or ordinary frames.
+Select Bluetooth in Maintenance for manual transfers. This suspends network
+updates and leaves the photo on the display. Switch back to Automatic in
+Maintenance to resume the configured screen. The modes run one at a time.
+
+The combined build keeps the native 64 KiB data cache. It places the
+protocol v2 touch manifest, active page bundle and incoming bundle in
+PSRAM to leave internal RAM for Bluetooth. The check above verifies the
+linked image. Use the hardware checks below to confirm radio startup,
+photo reception and the return to Native Screen on a device.
 
 ## User flow and lifetime
 
@@ -173,12 +195,12 @@ rotate or swap nibbles; rows remain top to bottom. The photo path calls the same
 `epd_display_frame`/full driver used by ordinary frames, without overlay or
 partial refresh composition.
 
-The E1003 experiment inherits its ordinary target's
+Both E1003 photo builds inherit the ordinary target's
 `sdkconfig.e1003-memory.defaults` external-BSS placement, icon font, partitions,
-SPI clocks, panel/rail behavior and `--no-stub` upload setting. It changes only
-the photo feature and OTA capability build flags. See
-[E1003 memory validation](e1003-memory-validation.md) for the established memory
-and flashing constraints; this addition does not redo those hardware results.
+SPI clocks, panel/rail behavior and `--no-stub` upload setting. The existing
+`seeed-reterminal-e1003-ble-photo` build omits the native renderer.
+See [E1003 memory validation](e1003-memory-validation.md) for the established
+memory and flashing constraints.
 
 `digest` is lowercase SHA-256 of the following canonical UTF-8 sequence with
 decimal integers, pipe separators, no escaping, trailing pipe or newline:
@@ -486,6 +508,10 @@ separate acceptance steps.
   during the 1,314,144-byte receive and subsequent IT8951 paint. Offer a normal
   server OTA while in Automatic on the experimental build: it must neither
   advertise OTA capability nor install that image.
+- On the combined E1003 build, start on a saved Native Screen. Enter Maintenance
+  with Refresh, select Bluetooth and send a photo. Check that a timer wake
+  leaves it in place. Re-enter Maintenance and switch to Automatic. Verify
+  that the saved panel returns and its touch controls still respond.
 
 Normal release envs do not enable this feature and must continue their existing
 setup/maintenance and automatic transport behavior. There is no flashing,

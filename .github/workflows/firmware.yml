@@ -262,8 +262,11 @@ jobs:
           - seeed-reterminal-e1001-ble-photo
           - seeed-reterminal-sticky-ble-photo
           - seeed-reterminal-e1003-ble-photo
+          - seeed-reterminal-e1003-native-ble-photo
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: ${{ matrix.env == 'seeed-reterminal-e1003-native-ble-photo' && 'recursive' || 'false' }}
 
       - uses: actions/setup-python@v5
         with:
@@ -291,3 +294,7 @@ jobs:
 
       - name: Build ${{ matrix.env }}
         run: sh tools/ci_retry.sh pio run -e ${{ matrix.env }}
+
+      - name: Check E1003 native and Bluetooth Photo memory placement
+        if: matrix.env == 'seeed-reterminal-e1003-native-ble-photo'
+        run: python3 tools/check_e1003_native_photo.py .pio/build/${{ matrix.env }}
