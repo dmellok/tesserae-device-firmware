@@ -25,7 +25,8 @@ one board (and thus one driver) per PlatformIO environment.
 | [Seeed reTerminal **E1002**](https://www.seeedstudio.com/reTerminal-E1002-p-6533.html) | Spectra-6, single | UC81xx | 800×480, 4bpp | `spectra6_spi_single` | `seeed-reterminal-e1002` |
 | [Seeed reTerminal **E1003**](https://www.seeedstudio.com/reTerminal-E1003-p-6731.html) | Grayscale (10.3") | IT8951 | 1872×1404, 4bpp gray | `it8951_gray` | `seeed-reterminal-e1003` |
 | [Seeed reTerminal **E1004**](https://www.seeedstudio.com/reTerminal-E1004-p-6692.html) | Spectra-6, dual-chip | T133A01 | 1200×1600, 4bpp | `spectra6_t133a01_dual` | `seeed-reterminal-e1004` |
-| [Seeed **XIAO ePaper Kit — EE02**](https://www.seeedstudio.com/XIAO-ePaper-DIY-Kit-EE02-for-13-3-Spectratm-6-E-Ink.html) | Spectra-6, dual-chip | T133A01 | 1200×1600, 4bpp | `spectra6_t133a01_dual` | `seeed-ee02` |
+| [Seeed **XIAO ePaper Kit — 13.3" EE02**](https://www.seeedstudio.com/XIAO-ePaper-DIY-Kit-EE02-for-13-3-Spectratm-6-E-Ink.html) | Spectra-6, dual-chip | T133A01 | 1200×1600, 4bpp | `spectra6_t133a01_dual` | `seeed-ee02` |
+| [Seeed **XIAO ePaper DIY Kit — 7.09" EE02**](https://www.seeedstudio.com/XIAO-ePaper-DIY-Kit-7-09inch-Color-ePaper-Display-p-7074.html) (experimental) | Spectra-6, dual-chip | GDEB0709E01 | 1200×1600, 4bpp | `spectra6_t133a01_dual` | `seeed-ee02-709` |
 | [Good Display **ESP32-133C02**](https://www.good-display.com/product/546.html) | Spectra-6, dual-chip | GDEP133C02 / T133A01 | 1200×1600, 4bpp | `spectra6_t133a01_dual` | `gooddisplay-esp32-133c02` |
 | [Soldered **Inkplate 13SPECTRA**](https://soldered.com/product/inkplate-13spectra/) | Spectra-6, dual-chip | EL133UF1 | 1200×1600, 4bpp | `spectra6_t133a01_dual` | `soldered-inkplate-13spectra` |
 | Huessen 13.3" WiFi frame (**EPF1301**) | Spectra-6, dual-chip, no DC line | EL133UF1 | 1200×1600, 4bpp | `huessen_epf1301_dual` | `huessen-epf1301` |
@@ -52,7 +53,7 @@ one board (and thus one driver) per PlatformIO environment.
 | [**M5Stack PaperMono**](https://docs.m5stack.com/en/core/PaperMono) (Pro and Lite) | Grayscale (3.97") | SSD1677 | 480×800 portrait, 2bpp gray | `ssd1677_gray` | `m5stack-papermono` |
 | **Xteink X4** | Mono B/W (4.26") | SSD1677 | 800×480, 1bpp, or 2bpp gray (4 levels) when set to grey | `ssd1677_gray` (`EPD_MONO`) | `xteink-x4` |
 
-The four reTerminals, the PhotoPainter, the EE02, the TRMNL 7.5" kit, the
+The four reTerminals, the PhotoPainter, the 13.3" EE02, the TRMNL 7.5" kit, the
 Good Display ESP32-133C02, the Waveshare 10.85-inch G, and the M5Stack M5Paper
 have been verified end-to-end on real hardware; the Waveshare 13.3E6 is the
 seed target and builds green. The EE04 pair builds green but is **not yet hardware-verified**
@@ -109,7 +110,15 @@ board header:
   ED2208-GCA init is byte-identical); two board flags tailor it: `EPD_ROTATE_180`
   (panel mounted upside-down) and `BOARD_HAS_PMIC` (panel power + battery from an
   **AXP2101 PMIC over I2C**, not a GPIO gate / ADC divider — see `src/pmic.c`).
-- The **XIAO ePaper Kit — EE02** and **Good Display ESP32-133C02** share the
+- The **7.09" XIAO ePaper DIY Kit** (EE02, Seeed 7074) opened the Wi-Fi
+  setup portal and painted the setup screen on one unit. Its [GDEB0709E01](https://wiki.seeedstudio.com/7inch09_epaper_kit_with_esp_idf/)
+  shares the 13.3" kit's pins and frame format. It releases both chip
+  selects before waiting on BUSY and sleeps through the primary controller.
+  Flashing replaces Seeedash. Try `pio run -e seeed-ee02-709-selftest -t upload`
+  first. Allow about 30 seconds for six horizontal colour bands spanning both
+  halves. Then flash `seeed-ee02-709` and pair over Wi-Fi with a server that
+  knows `seeed_ee02_709`. Check orientation with an asymmetric picture.
+- The **XIAO ePaper Kit — 13.3" EE02** and **Good Display ESP32-133C02** share the
   E1004's `spectra6_t133a01_dual` driver (same T133A01/GDEP133C02-class panel),
   with different pin maps. The Good Display carrier also differs in its
   dedicated SD SPI bus and active-high Ref2 buttons.
@@ -312,7 +321,7 @@ format the firmware expects for that kind:
 
 | Kind | Frame format | Size |
 | --- | --- | --- |
-| `waveshare_133e6`, `seeed_reterminal_e1004`, `seeed_ee02`, `gooddisplay_esp32_133c02`, `soldered_inkplate_13spectra`, `huessen_epf1301` | 4bpp packed Spectra-6 | 960000 B |
+| `waveshare_133e6`, `seeed_reterminal_e1004`, `seeed_ee02`, `seeed_ee02_709`, `gooddisplay_esp32_133c02`, `soldered_inkplate_13spectra`, `huessen_epf1301` | 4bpp packed Spectra-6 | 960000 B |
 | `seeed_reterminal_e1002`, `waveshare_photopainter_73`, `seeed_ee04_73e6` | 4bpp packed Spectra-6 | 192000 B |
 | `seeed_reterminal_e1001`, `xiao_epaper_75`, `seeed_ee04_75`, `seeed_ee05_426`, `xteink_x4` | 1bpp packed mono (bit 1 = white) | 48000 B |
 | `elecrow_crowpanel_579` | 1bpp packed mono (bit 1 = white) | 26928 B |
