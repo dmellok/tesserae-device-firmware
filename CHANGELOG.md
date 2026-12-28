@@ -6,8 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.76.0] - 2026-12-28
+
 ### Added
-- Experimental Seeed XIAO 7.09" ePaper DIY Kit (EE02, GDEB0709E01). Build `seeed-ee02-709` for Wi-Fi setup or `seeed-ee02-709-selftest` for colour bars. The new kind `seeed_ee02_709` keeps firmware updates separate from the 13.3" EE02. Awaiting a hardware test.
+- [Seeed XIAO 7.09" ePaper DIY Kit](https://www.seeedstudio.com/XIAO-ePaper-DIY-Kit-7-09inch-Color-ePaper-Display-p-7074.html) (EE02, GDEB0709E01). Choose `seeed-ee02-709` in the [browser flasher](https://tesserae.ink/flash/?device=seeed-ee02-709) and pair over Wi-Fi with a server that supports `seeed_ee02_709`. The 13.3" EE02 uses a different build. Flashing replaces Seeedash.
+- The setup portal and first 1200×1600 Spectra 6 refresh were confirmed on one kit. For further testing, the source includes a separate `seeed-ee02-709-selftest` target for developers to check all six colours without a network.
 
 ## [1.75.0] - 2026-12-26
 

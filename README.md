@@ -110,8 +110,8 @@ board header:
   ED2208-GCA init is byte-identical); two board flags tailor it: `EPD_ROTATE_180`
   (panel mounted upside-down) and `BOARD_HAS_PMIC` (panel power + battery from an
   **AXP2101 PMIC over I2C**, not a GPIO gate / ADC divider — see `src/pmic.c`).
-- The **7.09" XIAO ePaper DIY Kit** (EE02, Seeed 7074) is awaiting a
-  hardware test. Its [GDEB0709E01](https://wiki.seeedstudio.com/7inch09_epaper_kit_with_esp_idf/)
+- The **7.09" XIAO ePaper DIY Kit** (EE02, Seeed 7074) opened the Wi-Fi
+  setup portal and painted the setup screen on one unit. Its [GDEB0709E01](https://wiki.seeedstudio.com/7inch09_epaper_kit_with_esp_idf/)
   shares the 13.3" kit's pins and frame format. It releases both chip
   selects before waiting on BUSY and sleeps through the primary controller.
   Flashing replaces Seeedash. Try `pio run -e seeed-ee02-709-selftest -t upload`
