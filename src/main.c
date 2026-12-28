@@ -1054,6 +1054,11 @@ static void show_wifi_unavailable_screen(void)
 static void run_provisioning_then_reboot(const char *note)
 {
     const char *portal_note = note;
+    /* An automatically offered setup AP should not stay awake all night
+     * when a nearby phone rejoins it. Manual and first setup stay idle-based. */
+    bool outage_portal = s_wifi_fail_count >= WIFI_FAIL_AP_THRESHOLD &&
+                         !s_outage_user_reopen &&
+                         (rest_config_get()->device_token[0] || relay_ready());
     /* The portal is being offered now; outage mode starts again only if it
      * expires unused (below). */
     outage_clear();
@@ -1074,7 +1079,7 @@ static void run_provisioning_then_reboot(const char *note)
         if (portal_note) splash_show_portal_note(portal_note);
         else             splash_show_portal();
 #endif
-        provisioning_result_t result = provisioning_serve();
+        provisioning_result_t result = provisioning_serve(outage_portal);
         led_set(false);
         if (result == PROVISIONING_RESULT_SAVED) {
             ESP_LOGI(TAG, "creds saved; rebooting to use them");
@@ -1082,6 +1087,7 @@ static void run_provisioning_then_reboot(const char *note)
             /* not reached */
         }
         if (result == PROVISIONING_RESULT_BLE_REQUESTED) {
+            outage_portal = false;  /* physical setup request */
             ble_setup_result_t ble_result = ble_setup_run(
                 setup_ble_mode(), BLE_SETUP_TIMEOUT_S);
             if (apply_ble_result(ble_result)) return;
@@ -4085,7 +4091,17 @@ void app_main(void)
         return;
     }
 
-    esp_err_t err = wifi_sta_connect_stored();
+    const bool onboarded = bc->device_token[0] != '\0' || relay_ready();
+    const bool retry = onboarded && (s_wifi_fail_count || s_outage_portal_fp) &&
+                       !woke_by_button && !s_outage_user_reopen &&
+                       esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER;
+    int64_t join_start = esp_timer_get_time();
+    esp_err_t err = retry ? wifi_sta_retry_stored() : wifi_sta_connect_stored();
+    if (retry || err != ESP_OK)
+        ESP_LOGI(TAG, "Wi-Fi %s: %s in %lld ms (misses=%lu outage retries=%lu)",
+                 retry ? "timed retry" : "join", esp_err_to_name(err),
+                 (long long)((esp_timer_get_time() - join_start) / 1000),
+                 (unsigned long)s_wifi_fail_count, (unsigned long)s_outage_retries);
     if (err != ESP_OK) {
 #if BOARD_HAS_TOUCH
         /* Couldn't send this wake's touch -- queue it (RTC) to replay once WiFi
@@ -4107,8 +4123,6 @@ void app_main(void)
          * successful connect, never here. A never-onboarded device goes
          * straight to the portal, since there the creds themselves are the
          * likely problem. */
-        bool onboarded = rest_config_get()->device_token[0] != '\0' ||
-                         relay_ready();
         if (s_outage_portal_fp && s_outage_portal_fp != wifi_creds_fingerprint()) {
             ESP_LOGI(TAG, "Wi-Fi credentials changed since the portal expired; "
                           "leaving outage retry mode");

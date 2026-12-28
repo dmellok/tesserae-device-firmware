@@ -562,6 +562,20 @@ esp_err_t wifi_sta_connect_credentials_cancellable(const char *ssid, const char 
     return connect_once(ssid, pass, NULL, 0, 1, cancelled);
 }
 
+/* After the first missed wake the AP may be gone for hours. Scan all
+ * channels without spending another timeout on a cached BSSID, and allow
+ * one retry for a lost packet. Subsequent wakes still try indefinitely. */
+esp_err_t wifi_sta_retry_stored(void)
+{
+    char ssid[33] = {0};
+    char pass[65] = {0};
+    esp_err_t err = load_creds(ssid, sizeof(ssid), pass, sizeof(pass));
+    if (err != ESP_OK) return err;
+    err = connect_once(ssid, pass, NULL, 0, 1, NULL);
+    if (err == ESP_OK) save_ap_hint();
+    return err;
+}
+
 esp_err_t wifi_sta_connect_stored(void)
 {
     return wifi_sta_connect_stored_cancellable(NULL);

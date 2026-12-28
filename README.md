@@ -271,7 +271,10 @@ never a black box:
   device sleeps and retries (it does **not** reopen the portal).
 - **Wi-Fi drops on a set-up panel** (router off overnight, out of range) —
   the panel retries every minute for about 12 minutes, then opens the setup
-  portal once (15 minutes). If nobody uses it, the panel shows *"Wi-Fi
+  portal once. On automatic retries it scans all channels and allows one
+  retry per wake (up to 30 seconds of connection waiting). The automatic
+  portal closes after 15 minutes even if a nearby phone joins and stays
+  connected. If no settings are saved, the panel shows *"Wi-Fi
   unavailable"* and from then on retries the stored network every 12 minutes
   (every 30 after about two hours) with the radio off in between, and does
   not reopen the portal for that outage. It rejoins on its own when the
