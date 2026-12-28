@@ -418,7 +418,7 @@ static bool patch_rect_ok(const overlay_patch_rect_t *r, int pw, int ph,
                           int bpp, uint32_t blob_bytes)
 {
     if (r->w <= 0 || r->h <= 0) return false;
-    if (r->x < 0 || r->y < 0 || r->x + r->w > pw || r->y + r->h > ph)
+    if (r->x < 0 || r->y < 0 || r->x > pw - r->w || r->y > ph - r->h)
         return false;                          /* hard rule: never clip */
     int px_per_byte = 8 / bpp;
     if (r->x % px_per_byte || r->w % px_per_byte)
@@ -562,6 +562,47 @@ bool overlay_patch_apply_rect(uint8_t *fb, int fb_w, int fb_h, int bpp,
         memcpy(dst, src, row_bytes);
         src += row_bytes;
         dst += fb_pitch;
+    }
+    return true;
+}
+
+void overlay_patch_include(overlay_patch_rect_t *window, int x, int y, int w, int h)
+{
+    if (!window->w) {
+        *window = (overlay_patch_rect_t){ .x = x, .y = y, .w = w, .h = h };
+        return;
+    }
+    int right = window->x + window->w, bottom = window->y + window->h;
+    if (x < window->x) window->x = x;
+    if (y < window->y) window->y = y;
+    window->w = (right > x + w ? right : x + w) - window->x;
+    window->h = (bottom > y + h ? bottom : y + h) - window->y;
+}
+
+bool overlay_patch_sync_4bpp(const overlay_patch_doc_t *doc, uint8_t *work,
+                             const uint8_t *base, int width, int height,
+                             overlay_patch_rect_t *window)
+{
+    if (!doc || !work || !base || !window || width <= 0 || width % 2 || height <= 0 ||
+        doc->n_rects < 1 || doc->n_rects > OVERLAY_MAX_PATCH_RECTS)
+        return false;
+
+    /* A cumulative patch can repeat pixels from earlier updates to the
+     * same frame. Compare against work, including any pending tap inversion.
+     * Base already contains the final pixels even where rects overlap. */
+    *window = (overlay_patch_rect_t){0};
+    for (int i = 0; i < doc->n_rects; i++) {
+        const overlay_patch_rect_t *r = &doc->rects[i];
+        if (!patch_rect_ok(r, width, height, 4, doc->bytes)) return false;
+        for (int y = r->y; y < r->y + r->h; y++) {
+            size_t off = (size_t)y * (width / 2) + r->x / 2;
+            int left = 0, right = r->w / 2;
+            if (memcmp(work + off, base + off, right) == 0) continue;
+            while (left < right && work[off + left] == base[off + left]) left++;
+            while (right > left && work[off + right - 1] == base[off + right - 1]) right--;
+            memcpy(work + off + left, base + off + left, right - left);
+            overlay_patch_include(window, r->x + 2 * left, y, 2 * (right - left), 1);
+        }
     }
     return true;
 }

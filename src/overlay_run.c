@@ -446,7 +446,7 @@ bool overlay_try_echo(int x, int y)
     return true;
 }
 
-static void redraw_changed_slots(uint32_t changed)
+static void redraw_changed_slots(uint32_t changed, overlay_patch_rect_t *pending)
 {
     if (!changed || !s_work) return;
     /* Slot redraw needs the pristine background: on a sparse buffer the
@@ -461,7 +461,10 @@ static void redraw_changed_slots(uint32_t changed)
         int64_t t0 = esp_timer_get_time();
         overlay_draw_slot(s_work, base, EPD_WIDTH, EPD_HEIGHT,
                           epd_active_driver()->info.bpp, sl, a);
-        hygiene_or_partial(sl->x, sl->y, sl->w, sl->h, true);
+        if (pending)
+            overlay_patch_include(pending, sl->x, sl->y, sl->w, sl->h);
+        else
+            hygiene_or_partial(sl->x, sl->y, sl->w, sl->h, true);
         ESP_LOGI(TAG, "slot '%s' = \"%s\" in %lld ms", sl->id, sl->value,
                  (esp_timer_get_time() - t0) / 1000);
     }
@@ -473,7 +476,7 @@ void overlay_ingest_values(const char *json, size_t len)
     uint32_t changed = overlay_values_apply(&s_spec, json, len, &s_values_seq);
     if (changed && epd_port_init() == ESP_OK) {
         epd_init();
-        redraw_changed_slots(changed);
+        redraw_changed_slots(changed, NULL);
     }
 }
 
@@ -580,17 +583,27 @@ void overlay_ingest_patches(const char *json, size_t len)
         overlay_patch_fast_2bpp(&doc, s_work, EPD_WIDTH, EPD_HEIGHT,
                                 img.data, img.len, ssd1677_gray_partial_greys());
 #endif
+    overlay_patch_rect_t window = {0};
+#ifdef TESSERAE_BOARD_SEEED_E1003
+    const bool trim = EPD_BPP_NUM == 4 && s_base;
+#else
+    const bool trim = false;
+#endif
     bool applied = true;
     for (int i = 0; i < doc.n_rects; i++) {
-        applied &= overlay_patch_apply_rect(s_work, EPD_WIDTH, EPD_HEIGHT,
-                                            EPD_BPP_NUM, &doc.rects[i],
-                                            img.data, img.len);
+        const overlay_patch_rect_t *r = &doc.rects[i];
+        if (!trim) {
+            applied &= overlay_patch_apply_rect(s_work, EPD_WIDTH, EPD_HEIGHT,
+                                                EPD_BPP_NUM, r, img.data, img.len);
+            overlay_patch_include(&window, r->x, r->y, r->w, r->h);
+        }
         if (s_base)
-            overlay_patch_apply_rect(s_base, EPD_WIDTH, EPD_HEIGHT,
-                                     EPD_BPP_NUM, &doc.rects[i],
-                                     img.data, img.len);
+            applied &= overlay_patch_apply_rect(s_base, EPD_WIDTH, EPD_HEIGHT,
+                                                EPD_BPP_NUM, r, img.data, img.len);
     }
     free(img.data);
+    if (trim && applied)
+        applied = overlay_patch_sync_4bpp(&doc, s_work, s_base, EPD_WIDTH, EPD_HEIGHT, &window);
     if (!applied) {   /* blob-bounds refusal: buffers may be half-patched */
         rest_config_set_frame_etag("");
         rest_config_save();
@@ -604,10 +617,12 @@ void overlay_ingest_patches(const char *json, size_t len)
      * is strictly NEWER than this patch's render -- both seqs come from the
      * same server wall clock. */
     uint32_t slots_hit = 0;
-    if (s_values_seq > doc.seq &&
+    if (window.w && s_values_seq > doc.seq &&
         s_have_spec && overlay_spec_matches(&s_spec, glass)) {
         for (int si = 0; si < s_spec.n_slots; si++) {
             const overlay_slot_t *sl = &s_spec.slots[si];
+            if (trim && !overlay_patch_rect_intersects(&window, sl->x, sl->y, sl->w, sl->h))
+                continue;
             for (int i = 0; i < doc.n_rects; i++)
                 if (overlay_patch_rect_intersects(&doc.rects[i],
                                                   sl->x, sl->y, sl->w, sl->h)) {
@@ -617,9 +632,20 @@ void overlay_ingest_patches(const char *json, size_t len)
         }
     }
 
-    if (epd_port_init() == ESP_OK) {
+    /* Even an identical patch advances the sequence and confirms the
+     * original rects below. Leave the panel and hygiene counter alone. */
+    bool ready = window.w && epd_port_init() == ESP_OK;
+    if (trim && window.w && !ready) {
+        /* RAM moved ahead of the panel. A retry could look unchanged. */
+        rest_config_set_frame_etag("");
+        rest_config_save();
+        s_refetch = true;
+        return;
+    }
+    if (ready) {
         epd_init();
-        redraw_changed_slots(slots_hit);   /* draws + refreshes slot rects */
+        /* Fold any newer slot values into the same E1003 refresh. */
+        redraw_changed_slots(slots_hit, trim ? &window : NULL);
         /* One refresh over the union bounding box, not one per rect: 8-10
          * rects serialized at ~1 s of waveform each cost 10+ s and trip the
          * hygiene limit mid-patch (bench 2026-07-25: 16-22 s per apply).
@@ -633,16 +659,7 @@ void overlay_ingest_patches(const char *json, size_t len)
          * repaint (#274). On the E1003 GC16 is only ~20% slower than DU
          * (1564 vs 1330 ms, mode sweep 2026-07-27) and matches the quality
          * of the periodic full refresh. */
-        int bx0 = doc.rects[0].x, by0 = doc.rects[0].y;
-        int bx1 = bx0 + doc.rects[0].w, by1 = by0 + doc.rects[0].h;
-        for (int i = 1; i < doc.n_rects; i++) {
-            const overlay_patch_rect_t *r = &doc.rects[i];
-            if (r->x < bx0) bx0 = r->x;
-            if (r->y < by0) by0 = r->y;
-            if (r->x + r->w > bx1) bx1 = r->x + r->w;
-            if (r->y + r->h > by1) by1 = r->y + r->h;
-        }
-        int bw = bx1 - bx0, bh = by1 - by0;
+        int bx0 = window.x, by0 = window.y, bw = window.w, bh = window.h;
         /* A bbox spanning most of the panel is a wholesale content change
          * (dashboard swapped by a pushed update, #274). The GC16 window pass
          * transitions pixels without an inversion flash, so it can leave

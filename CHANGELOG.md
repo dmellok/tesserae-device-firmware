@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Optional `WIFI_TX_POWER_DBM` build setting for panels close to the access point. The default is unchanged. Thanks to Depechie for the diagnosis (#87).
 
 ### Fixed
+- On the reTerminal E1003, repeated dashboard patches skip pixels already displayed. A volume change can now refresh just the number even if the patch also contains earlier clock or sensor updates. Changes in one patch still share a single refresh.
 - Wi-Fi outages on paired panels use shorter connection attempts on timed retries. A phone that automatically joins the recovery portal can no longer keep it awake indefinitely. Logs include the wait per attempt (dmellok/tesserae#270).
 - Small dashboard changes spread across a reTerminal Sticky can refresh together without a full flash when the controller has a valid shadow and can draw the changed tones. A missing frame, unsupported greys and periodic cleanup still use full refreshes (dmellok/tesserae#821).
 
