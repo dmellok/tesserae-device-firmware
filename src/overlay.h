@@ -186,6 +186,15 @@ bool overlay_patch_apply_rect(uint8_t *fb, int fb_w, int fb_h, int bpp,
                               const overlay_patch_rect_t *r,
                               const uint8_t *blob, size_t blob_len);
 
+/* Grow one refresh window from an initially zeroed rect. */
+void overlay_patch_include(overlay_patch_rect_t *window, int x, int y, int w, int h);
+
+/* E1003: copy only changed bytes of a validated patch from the updated
+ * base into the visible 4 bpp frame. An empty window needs no waveform. */
+bool overlay_patch_sync_4bpp(const overlay_patch_doc_t *doc, uint8_t *work,
+                             const uint8_t *base, int width, int height,
+                             overlay_patch_rect_t *window);
+
 /* Sticky: decide before applying a validated 2 bpp document. A missing
  * previous frame, a large patch, or greys the partial cannot draw require
  * a quality refresh. */

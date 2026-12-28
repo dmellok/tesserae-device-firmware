@@ -363,6 +363,45 @@ int main(void)
         CHECK(!overlay_patch_rect_intersects(&ir, 100, 150, 10, 10));
     }
 
+    /* A cumulative patch repeats the clock and humidity on a volume tap.
+     * Two changed areas share one window. A replay needs no waveform. */
+    {
+        enum { W = 32, H = 8, PITCH = W / 2 };
+        uint8_t work[H * PITCH] = {0}, base[H * PITCH] = {0};
+        overlay_patch_doc_t doc = {
+            .n_rects = 3, .bytes = 24,
+            .rects = {{24, 0, 8, 2, 0, 8}, {0, 2, 8, 2, 8, 8}, {12, 6, 8, 2, 16, 8}},
+        };
+        overlay_patch_rect_t window;
+        base[15] = 0x0F;
+        base[2 * PITCH] = 0xF0;
+        work[4 * PITCH] = 0x77;   /* an unrelated local change between the rects */
+        CHECK(overlay_patch_sync_4bpp(&doc, work, base, W, H, &window));
+        CHECK(window.x == 0 && window.y == 0 && window.w == W && window.h == 3);
+        CHECK(work[15] == 0x0F && work[2 * PITCH] == 0xF0 && work[4 * PITCH] == 0x77);
+
+        base[7 * PITCH + 7] = 0x05;
+        CHECK(overlay_patch_sync_4bpp(&doc, work, base, W, H, &window));
+        CHECK(window.x == 14 && window.y == 7 && window.w == 2 && window.h == 1);
+        CHECK(work[7 * PITCH + 7] == 0x05);
+        CHECK(overlay_patch_sync_4bpp(&doc, work, base, W, H, &window));
+        CHECK(window.w == 0 && window.h == 0);
+
+        /* The server value hasn't changed, but a tap inverted the work copy. */
+        overlay_invert_rect(work, W, H, 4, 12, 6, 8, 2);
+        CHECK(overlay_patch_sync_4bpp(&doc, work, base, W, H, &window));
+        CHECK(window.x == 12 && window.y == 6 && window.w == 8 && window.h == 2);
+        CHECK(work[7 * PITCH + 7] == 0x05);
+        overlay_patch_include(&window, 10, 4, 12, 3);   /* newer value slot */
+        CHECK(window.x == 10 && window.y == 4 && window.w == 12 && window.h == 4);
+
+        doc.rects[0].x = 25;
+        CHECK(!overlay_patch_sync_4bpp(&doc, work, base, W, H, &window));
+        doc.rects[0].x = 24;
+        doc.bytes--;
+        CHECK(!overlay_patch_sync_4bpp(&doc, work, base, W, H, &window));
+    }
+
     /* ---- stale-frame signal (server #242) ---- */
     {
         char d[OVERLAY_DIGEST_HEX + 1];
