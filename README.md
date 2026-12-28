@@ -287,6 +287,15 @@ never a black box:
 To avoid re-refreshing the slow panel on every retry, these status splashes
 paint only on a cold / post-setup boot, not on timer wakes.
 
+### A panel very close to its access point
+
+If the panel repeatedly reports `auth expired` with a strong signal and
+the correct credentials, try moving it farther from the access point.
+For a fixed installation, add `-DWIFI_TX_POWER_DBM=10` to the board's
+PlatformIO build flags and rebuild. This limits station transmit power
+after Wi-Fi starts. The driver selects a supported power step. A low
+limit can reduce range. Omit the flag for the normal driver setting.
+
 ## Tesserae REST protocol
 
 The device talks to `<server_url>/api/v1/device/`:

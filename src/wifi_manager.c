@@ -530,6 +530,14 @@ static esp_err_t connect_once(const char *ssid, const char *pass,
     WIFI_STEP(esp_wifi_set_mode(WIFI_MODE_STA));
     WIFI_STEP(esp_wifi_set_config(WIFI_IF_STA, &wc));
     WIFI_STEP(esp_wifi_start());
+#ifdef WIFI_TX_POWER_DBM
+    /* ESP-IDF takes quarter dBm and chooses a supported radio step. */
+    _Static_assert(WIFI_TX_POWER_DBM >= 2 && WIFI_TX_POWER_DBM <= 21,
+                   "WIFI_TX_POWER_DBM must be between 2 and 21 dBm");
+    esp_err_t power_err = esp_wifi_set_max_tx_power((int8_t)(4 * WIFI_TX_POWER_DBM));
+    if (power_err != ESP_OK)
+        ESP_LOGW(TAG, "could not set Wi-Fi transmit power: %s", esp_err_to_name(power_err));
+#endif
 #undef WIFI_STEP
     epd_light_sleep_set_wifi(true);
 
