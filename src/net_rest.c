@@ -1179,6 +1179,9 @@ rest_status_t rest_post_status(int rssi, const char *ip,
     out->next_poll_s = -1;
     out->sleep_interval_s = -1;
     out->button_wake_s = -1;
+#if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
+    out->status_led_enabled = -1;
+#endif
 #if BOARD_HAS_TOUCH
 #ifdef TESSERAE_BOARD_SEEED_STICKY
     out->skip_sd_card = -1;
@@ -1361,6 +1364,10 @@ rest_status_t rest_post_status(int rssi, const char *ip,
     if (cfg) {
         out->sleep_interval_s = json_get_int(cfg, "sleep_interval_s", -1);
         out->button_wake_s    = json_get_int(cfg, "button_wake_s", -1);
+#if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
+        cJSON *led = cJSON_GetObjectItemCaseSensitive(cfg, "status_led_enabled");
+        if (cJSON_IsBool(led)) out->status_led_enabled = cJSON_IsTrue(led) ? 1 : 0;
+#endif
 #if BOARD_HAS_TOUCH
 #ifdef TESSERAE_BOARD_SEEED_STICKY
         cJSON *skip = cJSON_GetObjectItemCaseSensitive(cfg, "skip_sd_card");

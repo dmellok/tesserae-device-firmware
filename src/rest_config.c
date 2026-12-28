@@ -123,6 +123,10 @@ void rest_config_load(void)
         load_str(h, NVS_KEY_ETAG,    s_cfg.last_frame_etag,sizeof s_cfg.last_frame_etag);
         int32_t s = 0;
         if (nvs_get_i32(h, NVS_KEY_SLEEP_S, &s) == ESP_OK && s > 0) s_cfg.sleep_s = s;
+#if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
+        uint8_t off = 0;
+        if (nvs_get_u8(h, "led_off", &off) == ESP_OK) s_cfg.status_led_off = (off == 1);
+#endif
         int32_t bw = 0;
         if (nvs_get_i32(h, NVS_KEY_BTN_WAKE, &bw) == ESP_OK && bw >= 0) s_cfg.button_wake_s = bw;
 #if BOARD_HAS_TOUCH
@@ -247,6 +251,9 @@ esp_err_t rest_config_save(void)
     if (err == ESP_OK) err = nvs_set_str(h, NVS_KEY_DEVID,   s_cfg.device_id);
     if (err == ESP_OK) err = nvs_set_str(h, NVS_KEY_ETAG,    s_cfg.last_frame_etag);
     if (err == ESP_OK) err = nvs_set_i32(h, NVS_KEY_SLEEP_S, s_cfg.sleep_s);
+#if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
+    if (err == ESP_OK) err = nvs_set_u8(h, "led_off", s_cfg.status_led_off ? 1 : 0);
+#endif
     if (err == ESP_OK) err = nvs_set_i32(h, NVS_KEY_BTN_WAKE, s_cfg.button_wake_s);
 #if BOARD_HAS_TOUCH
 #ifdef TESSERAE_BOARD_SEEED_STICKY
@@ -366,6 +373,15 @@ void rest_config_set_device_token(const char *tok) { set_str(s_cfg.device_token,
 void rest_config_set_frame_etag(const char *etag)  { set_str(s_cfg.last_frame_etag, sizeof s_cfg.last_frame_etag, etag); }
 void rest_config_set_sleep_s(int32_t s)            { if (s > 0) s_cfg.sleep_s = s; }
 
+#if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
+bool rest_config_update_status_led(int enabled)
+{
+    if (enabled < 0 || s_cfg.status_led_off == (enabled == 0)) return false;
+    s_cfg.status_led_off = (enabled == 0);
+    return true;
+}
+
+#endif
 void rest_config_set_button_wake_s(int32_t s)
 {
     if (s < 0)  s = 0;

@@ -84,6 +84,9 @@ typedef struct {
     int32_t  button_wake_s;     /* config.button_wake_s: -1 if absent */
     uint32_t server_time;       /* unix seconds, 0 if absent */
     int      retry_after_s;     /* set on REST_RATELIMIT */
+#if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
+    int status_led_enabled;     /* -1 absent, else 0/1 */
+#endif
 #if BOARD_HAS_TOUCH
 #ifdef TESSERAE_BOARD_SEEED_STICKY
     int      skip_sd_card;      /* -1 absent, else 0/1 */

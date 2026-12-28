@@ -2685,6 +2685,9 @@ bool native_beat(native_beat_t *out)
         return false;
     }
     bool dirty = false;
+#if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
+    if (rest_config_update_status_led(so->status_led_enabled)) dirty = true;
+#endif
     if (so->logs_upload) log_capture_upload();
     ota_log_flush_if_due();
     if (so->sleep_interval_s > 0 && so->sleep_interval_s != rest_config_get()->sleep_s) {
@@ -2877,7 +2880,6 @@ void app_main(void)
     /* Log capture next, so the uploadable log covers as much of the wake as
      * it can. UART output is unchanged. */
     log_capture_init();
-    led_init();   /* on: "booting" (off again below unless this is a cold boot) */
 
     /* Park the SD card's chip-select before ANY code touches the shared SPI
      * bus (selftests included) -- a floating CS with a card fitted disturbs
@@ -2899,6 +2901,8 @@ void app_main(void)
     if (nvs_early != ESP_OK)
         ESP_LOGW(TAG, "early nvs init: %s (config reads defaults until wifi init)",
                  esp_err_to_name(nvs_early));
+    /* Read the saved LED preference before driving the pin, even at boot. */
+    led_init();
     /* Setup over the console port (serial_setup.h): a flasher or the cloud
      * console can hand the board its Wi-Fi and server right after writing the
      * firmware, and any time it is plugged in. Needs NVS, hence here. */
@@ -4613,6 +4617,9 @@ void app_main(void)
             /* A confirmed / rolled_back resolved at boot went out with this
              * heartbeat; its OTA log follows. */
             ota_log_flush_if_due();
+#if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
+            if (rest_config_update_status_led(so.status_led_enabled)) cfg_dirty = true;
+#endif
             if (so.sleep_interval_s > 0 && so.sleep_interval_s != rest_config_get()->sleep_s) {
                 rest_config_set_sleep_s(so.sleep_interval_s);
                 cfg_dirty = true;

@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- Turn off the status LED on reTerminal E1001–E1004 and PaperMono from the next wake. Default is on. Power and charge lamps are separate (#37).
 - reTerminal Sticky can play a short, opt-in Home Assistant buzzer alert on a status check-in (dmellok/tesserae#819).
 - reTerminal Sticky can skip the empty SD slot check on each wake. Probing stays enabled by default (#168).
 - reTerminal Sticky accepts a button-only wake mode. Touch still works in the button wake window and while awake. The touch controller powers down during sleep (#166).

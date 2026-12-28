@@ -27,6 +27,9 @@ typedef struct {
     char    device_id[33];        /* canonical id (server-assigned, MAC-matched) */
     char    last_frame_etag[80];  /* cached across wakes for If-None-Match */
     int32_t sleep_s;              /* deep-sleep interval, seconds */
+#if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
+    bool    status_led_off;         /* default false, so older installs retain the indicator */
+#endif
     int32_t button_wake_s;        /* server config: stay awake N s after a button
                                      press listening for more (0-60, 0 = off) */
 #if BOARD_HAS_TOUCH
@@ -168,6 +171,9 @@ void rest_config_set_sleep_s(int32_t s);
 /* Post-button stay-awake window (issue #123), delivered in the /frame 200 body
  * and the register/status "config" objects. Clamped to 0-60 s. Persist with
  * rest_config_save. */
+#if defined(BOARD_LED_PIN) || defined(BOARD_LED_M5PM1)
+bool rest_config_update_status_led(int enabled);
+#endif
 void rest_config_set_button_wake_s(int32_t s);
 
 #if BOARD_HAS_TOUCH
