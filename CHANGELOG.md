@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- reTerminal Sticky can play a short, opt-in Home Assistant buzzer alert on a status check-in (dmellok/tesserae#819).
 - reTerminal Sticky can skip the empty SD slot check on each wake. Probing stays enabled by default (#168).
 - reTerminal Sticky accepts a button-only wake mode. Touch still works in the button wake window and while awake. The touch controller powers down during sleep (#166).
 - Optional `WIFI_TX_POWER_DBM` build setting for panels close to the access point. The default is unchanged. Thanks to Depechie for the diagnosis (#87).

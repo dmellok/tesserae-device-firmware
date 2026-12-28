@@ -203,6 +203,14 @@ widgets (touch v3), tap echo and frame patches: the E1003's IT8951 has hardware
 DU and GC16 partial modes, and the Sticky's SSD1677 driver paints two-tone
 windowed partials from a shadow of the 4-gray frame.
 
+On Sticky, **Button only** parks the touch controller during sleep.
+Enable touch and set a nonzero button wake window for follow-up taps.
+**Skip SD card** skips the slot probe on future wakes until turned off.
+Leave it off for offline albums. **Home Assistant buzzer alerts** allows
+a double beep on a REST check-in within 30 seconds of a Play alert press.
+The alarm does not wake the board. Set volume to zero to silence it.
+These options require a matching server and are off by default.
+
 ## Architecture
 
 ```

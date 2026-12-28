@@ -15,6 +15,7 @@
 #include "rest_config.h"
 #include "app_config.h"
 #include "battery.h"
+#include "buzzer.h"
 #include "button_report.h"
 #include "diag_run.h"     /* detected-failure report on /status */
 #include "log_capture.h"  /* logs capability on /status */
@@ -1395,6 +1396,15 @@ rest_status_t rest_post_status(int rssi, const char *ip,
         else if (cJSON_IsNumber(be)) out->beep_enabled = be->valueint ? 1 : 0;
         out->beep_volume = json_get_int(cfg, "beep_volume", -1);
         json_get_str(cfg, "beep_pattern", out->beep_pattern, sizeof out->beep_pattern);
+#ifdef TESSERAE_BOARD_SEEED_STICKY
+        /* Only this heartbeat. Never persist the command or play a
+         * missed alert later, and honour a muted volume. */
+        if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(r, "buzzer_alert")) &&
+            cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cfg, "ha_alert_enabled"))) {
+            int volume = out->beep_volume >= 0 ? out->beep_volume : c->beep_volume;
+            if (volume > 0) buzzer_play("1800:80,0:70,2200:80", volume);
+        }
+#endif
 #endif
         char tz[40] = {0};
         json_get_str(cfg, "tz", tz, sizeof tz);
