@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - reTerminal Sticky can skip the empty SD slot check on each wake. Probing stays enabled by default (#168).
 - reTerminal Sticky accepts a button-only wake mode. Touch still works in the button wake window and while awake. The touch controller powers down during sleep (#166).
 - Optional `WIFI_TX_POWER_DBM` build setting for panels close to the access point. The default is unchanged. Thanks to Depechie for the diagnosis (#87).
+- The experimental `seeed-reterminal-e1003-native-ble-photo` build lets a reTerminal E1003 switch between a server-managed Native Screen and manual Bluetooth Photo transfers without reflashing. It retains the 64 KiB data cache. Like other Bluetooth Photo builds, it disables automatic OTA.
 
 ### Fixed
 - Wi-Fi outages on paired panels use shorter connection attempts on timed retries. A phone that automatically joins the recovery portal can no longer keep it awake indefinitely. Logs include the wait per attempt (dmellok/tesserae#270).

@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "cJSON.h"
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "image_fetcher.h"
@@ -41,7 +42,18 @@ static void bundle_track_page(const char *frame_digest);   /* fwd */
 
 /* ---- state (statics: the linger call chain must stay off the stack) ---- */
 
-static p2_manifest_t s_man;
+/* The native renderer's 64 KiB data cache leaves less internal RAM for
+ * Bluetooth. These CPU-only tables can live in PSRAM on the combined E1003. */
+#if defined(TESSERAE_BOARD_SEEED_E1003) && defined(NATIVE_UI) && TESSERAE_BLE_PHOTO_ENABLED
+#if !defined(CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY) || !defined(CONFIG_ESP32S3_DATA_CACHE_64KB)
+#error "E1003 Native Screen with Bluetooth Photo needs external BSS and a 64 KiB data cache"
+#endif
+#define P2_METADATA_ATTR EXT_RAM_BSS_ATTR
+#else
+#define P2_METADATA_ATTR
+#endif
+
+P2_METADATA_ATTR static p2_manifest_t s_man;
 static bool          s_have_man;
 static char         *s_raw_man;         /* raw JSON kept for the SD cache */
 static size_t        s_raw_man_len;
@@ -63,7 +75,7 @@ static int s_epoch;
  * tmp+rename writes, mtime for ttl). */
 #define P2_BUNDLE_DECK "p2bundle"
 #define P2_BUNDLE_JSON SDCARD_MOUNT_POINT "/tesserae/decks/" P2_BUNDLE_DECK                        "/manifest.json"
-static p2_bundle_t s_bundle;
+P2_METADATA_ATTR static p2_bundle_t s_bundle;
 static bool s_have_bundle;
 static bool s_bundle_sync;              /* sync envelope requested a resync */
 static char s_cur_page[P2_ID_CAP];      /* bundle state id on glass, "" unknown */
@@ -459,7 +471,7 @@ static void bundle_sync(void)
         free(buf);
         return;
     }
-    static p2_bundle_t nb;
+    P2_METADATA_ATTR static p2_bundle_t nb;
     if (!p2_bundle_parse(buf, len, EPD_BUF_BYTES, &nb)) { free(buf); return; }
 
     int fetched = 0, kept = 0;
