@@ -15,8 +15,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/task.h"
-/* JPEG pictures: a lit glass with PSRAM. Paper takes its pictures as pixels
- * cut to its inks, and has no use for it. */
+/* JPEG pictures: a lit glass with PSRAM. Paper takes L8 pixels. */
 #if CONFIG_SPIRAM && defined(BOARD_LIT_GLASS)
 #define NATIVE_JPEG 1
 #include "esp_jpeg_dec.h"

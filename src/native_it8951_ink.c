@@ -10,6 +10,13 @@ static inline void include_changed_span(native_ink_area_t *bounds, int left, int
     if (y > bounds->y2) bounds->y2 = y;
 }
 
+/* Nearest multiple of 17, identical to tn_ink_level(luma, 16).
+ * Keep the hot loop inline, with no position-dependent table. */
+static inline uint8_t level(uint8_t luma)
+{
+    return (uint8_t)((luma + 8) / 17);
+}
+
 static inline bool pair_has_gray(uint8_t inks)
 {
     return inks != 0x00 && inks != 0xff && inks != 0x0f && inks != 0xf0;
@@ -18,21 +25,6 @@ static inline bool pair_has_gray(uint8_t inks)
 native_it8951_update_t native_it8951_pack(const native_it8951_frame_t *frame,
                                          native_ink_area_t redraw)
 {
-    static const uint8_t BAYER[4][4] = {
-        {0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}
-    };
-    static uint8_t level[16][256];
-    static bool made;
-    if (!made) {
-        for (int t = 0; t < 16; t++) {
-            for (int l = 0; l < 256; l++) {
-                const int v = l * 15;
-                level[t][l] = (uint8_t)(v / 255 + ((v % 255) * 16 > (t * 2 + 1) * 255 / 2));
-            }
-        }
-        made = true;
-    }
-
     native_it8951_update_t result = {.changed = {frame->width, frame->height, -1, -1}};
     const int stride = frame->width / 2;
     if (frame->turn == 0) {
@@ -44,11 +36,8 @@ native_it8951_update_t native_it8951_pack(const native_it8951_frame_t *frame,
             const uint8_t *row = frame->luma + (size_t)y * frame->width;
             uint8_t *gray = frame->gray + (size_t)y * stride + redraw.x1 / 2;
             uint8_t *mono = frame->mono ? frame->mono + (size_t)y * stride + redraw.x1 / 2 : NULL;
-            const uint8_t *th = BAYER[y & 3];
-            const uint8_t *l0 = level[th[0]], *l1 = level[th[1]], *l2 = level[th[2]], *l3 = level[th[3]];
             for (int x = redraw.x1; x <= redraw.x2; x += 2, gray++) {
-                const uint8_t now = (x & 2) ? (uint8_t)(l2[row[x]] << 4 | l3[row[x + 1]])
-                                            : (uint8_t)(l0[row[x]] << 4 | l1[row[x + 1]]);
+                const uint8_t now = (uint8_t)(level(row[x]) << 4 | level(row[x + 1]));
                 const uint8_t was = *gray;
                 const uint8_t diff = was ^ now;
                 if (diff) {
@@ -72,7 +61,7 @@ native_it8951_update_t native_it8951_pack(const native_it8951_frame_t *frame,
             const size_t offset = (size_t)fy * stride + fx / 2;
             const int shift = (fx & 1) ? 0 : 4;
             const uint8_t was = (uint8_t)((frame->gray[offset] >> shift) & 15);
-            const uint8_t now = level[BAYER[y & 3][x & 3]][row[x]];
+            const uint8_t now = level(row[x]);
             frame->gray[offset] = (uint8_t)((frame->gray[offset] & ~(15 << shift)) | (now << shift));
             if (frame->mono) {
                 frame->mono[offset] = (uint8_t)((frame->mono[offset] & ~(15 << shift)) |

@@ -2,21 +2,9 @@
  *
  * The parts, top to bottom:
  *   tesserae-native   a scene (native_scene.h) drawn by LVGL into 8-bit luma
- *   print()           the part LVGL changed, cut to four greys and turned into
- *                     the panel's frame, then a partial or a whole refresh
- *   epd_driver        the board's own panel driver, unchanged
- *
- * When the panel refreshes
- *   - The first picture, and any change of more than half the glass, is a whole
- *     refresh in four greys.
- *   - A smaller change is a partial refresh of its rectangle. On this panel a
- *     partial refresh is black and white, so a grey inside the rectangle comes
- *     out as the nearer of the two until the next whole refresh.
- *   - A whole refresh flashes the glass, so one follows partials only where it
- *     is owed: when an AREA of grey changed (a gauge's track, not the soft edge
- *     of a letter, which reads the same cut to black and white), once the glass
- *     has been still for SETTLE_MS; or after CLEAN_AFTER partials, to clear
- *     what they leave behind. A clock that changes its minute owes none.
+ *   print()           quantise changed pixels to the panel's native depth
+ *   epd_driver        first frame full, then aligned dirty rectangles.
+ * The IT8951 defaults to GC16. Sticky may owe a whole refresh after mono partials.
  */
 #include "app_config.h"
 #ifndef BOARD_LIT_GLASS   /* a lit glass has its own loop: native_run_lit.c */
@@ -57,7 +45,7 @@
 #include "sy6974.h"
 
 /* The frame the panel takes: two bits a pixel (the reTerminal Sticky) or four
- * (the reTerminal E1003). Either way the UI prints the renderer's four inks. */
+ * (the reTerminal E1003). */
 #if !defined(BOARD_HAS_TOUCH)
 #error "NATIVE_UI needs a board with touch"
 #elif EPD_BUF_BYTES == (EPD_WIDTH * EPD_HEIGHT) / 4
@@ -103,39 +91,21 @@ static const char *TAG = "native";
 
 static uint8_t *s_luma;   /* UI_W x UI_H, what LVGL draws */
 static uint8_t *s_frame;  /* EPD_BUF_BYTES, what the panel takes */
-/* Quick waveform first, greys after. OFF: tried on an E1003 (2026-12-03) and
- * the driver's own note held, its A2 ghosts too heavily on this glass to use.
- * Pages came out one on top of another and the glass went dark. Every partial
- * now goes out in the grey waveform the driver names as its interactive one,
- * and a page turn is a whole refresh, which is clean. The code stays for a
- * panel whose quick waveform is fit to use. */
-#define IT8951_QUICK_FIRST 0
 #ifdef PANEL_DRIVER_IT8951_GRAY
 /* Only the A2 waveform needs a black-and-white copy of the picture. */
 static uint8_t *s_bw;
-#define GREYS_AFTER_MS 700
-#endif
-#ifdef PANEL_DRIVER_IT8951_GRAY
-/* This glass has a waveform that is quick and one that is clean, and no one
- * that is both (seen on an E1003, 2026-12-03: its quick greys leave a box
- * round what they printed, and ghosts). So what a finger is waiting for goes
- * out quickly and is printed again, cleanly, once the glass is at rest; and
- * what no one is waiting for is printed cleanly the once. */
+/* GC16 is the default. Explicit fast touch previews can leave ghosting,
+ * so coalesce the affected windows for a GC16 pass at rest. */
 static bool s_tidy_owed;
-/* "glass" on the scene, for trying this panel's waveforms without a flash:
- * "quick" (the default: quick greys, then clean), "quick-only" (quick greys
- * and nothing after), "quickest" (A2, then clean), "quickest-only" (A2, and
- * clean only where greys were cut), "clean" (the clean waveform always). */
-enum { GLASS_QUICK = 0, GLASS_QUICK_ONLY, GLASS_QUICKEST, GLASS_QUICKEST_ONLY, GLASS_CLEAN };
-static int s_glass = GLASS_QUICK;
+static int s_glass = GLASS_CLEAN;
 static int s_owed_x1, s_owed_y1, s_owed_x2, s_owed_y2;   /* in the frame: what is owed the clean waveform */
 #define TIDY_AFTER_MS 900     /* at rest this long, and no finger: the clean print */
 #define WAITED_FOR_MS 2500    /* a change this soon after a finger is one someone is waiting for */
 #endif
 static tn_t *s_tn;
-/* The inks the glass prints with: four greys, or black and white alone on a
- * unit whose partial refresh cannot keep a grey (the SSD2677). */
-static int s_inks = 4;
+static int s_inks = 1 << FRAME_BITS;
+
+int native_grayscale_levels(void) { return s_inks; }
 
 /* What LVGL changed since the last print, in its own coordinates. */
 static bool s_dirty, s_round_done;
@@ -220,7 +190,7 @@ static void glass_for(const char *json)
 {
     static const char *NAMES[] = {"\"quick\"", "\"quick-only\"", "\"quickest\"", "\"quickest-only\"", "\"clean\""};
     const char *at = json ? strstr(json, "\"glass\"") : NULL;
-    int glass = GLASS_QUICK;
+    int glass = GLASS_CLEAN;
     if (at) {
         at += strlen("\"glass\"");
         while (*at == ' ' || *at == ':' || *at == '\n' || *at == '\t') at++;
@@ -233,8 +203,8 @@ static void glass_for(const char *json)
         s_bw = heap_caps_malloc(EPD_BUF_BYTES, TESSERAE_FB_CAPS);
         if (s_bw) memset(s_bw, 0xff, EPD_BUF_BYTES);
         else {
-            ESP_LOGW(TAG, "no memory for the A2 preview; using quick greys");
-            glass = GLASS_QUICK;
+            ESP_LOGW(TAG, "no memory for the A2 preview; using GC16");
+            glass = GLASS_CLEAN;
         }
     } else if (!a2 && s_bw) {
         free(s_bw);
@@ -273,12 +243,7 @@ static int s_pictures_out;
 static void on_image_wanted(const char *key, int32_t w, int32_t h, void *ctx)
 {
     (void)ctx;
-#if FRAME_BITS == 4
-    const int greys = 16;   /* the panel prints sixteen: a picture is asked for in all of them */
-#else
-    const int greys = s_inks;
-#endif
-    if (native_net_image(key, (int)w, (int)h, greys)) s_pictures_out++;
+    if (native_net_image(key, (int)w, (int)h, s_inks)) s_pictures_out++;
 }
 
 static void flush(lv_display_t *display, const lv_area_t *area, uint8_t *px)
@@ -328,14 +293,12 @@ static lv_area_t ink_rect(int x1, int y1, int x2, int y2)
             const uint8_t was = (uint8_t)((*byte >> shift) & 3);
             *byte = (uint8_t)((*byte & ~(3 << shift)) | (now << shift));
 #else
-            /* All sixteen of the panel's greys, dithered between: a soft
-             * shadow stays soft. For the count of grey areas below, a pixel
-             * is the nearest of the four inks. */
+            /* Other 4-bit drivers also keep all 16 levels. */
             uint8_t *byte = s_frame + (size_t)fy * (EPD_WIDTH / 2) + fx / 2;
             int shift = (fx & 1) ? 0 : 4;
-            const uint8_t was16 = (uint8_t)((*byte >> shift) & 15), now16 = tn_ink_dither(row[x], 16, x, y);
+            const uint8_t was16 = (uint8_t)((*byte >> shift) & 15), now16 = tn_ink_level(row[x], 16);
             *byte = (uint8_t)((*byte & ~(15 << shift)) | (now16 << shift));
-            const uint8_t was = (uint8_t)(was16 / 5), now = (uint8_t)(now16 / 5);
+            const uint8_t was = was16, now = now16;
             any_grey |= (now16 != 0 && now16 != 15) || (was16 != 0 && was16 != 15);
 #endif
 #if FRAME_BITS == 2
@@ -345,8 +308,8 @@ static lv_area_t ink_rect(int x1, int y1, int x2, int y2)
             const bool differs = was != now;
             if (now == last_new) { run_new++; changed_new += differs; } else { run_new = 1; changed_new = differs; last_new = now; }
             if (was == last_old) { run_old++; changed_old += differs; } else { run_old = 1; changed_old = differs; last_old = was; }
-            if ((now == 1 || now == 2) && run_new >= GREY_RUN) { grey += changed_new; changed_new = 0; }
-            if ((was == 1 || was == 2) && run_old >= GREY_RUN) { grey += changed_old; changed_old = 0; }
+            if (now > 0 && now < (1 << FRAME_BITS) - 1 && run_new >= GREY_RUN) { grey += changed_new; changed_new = 0; }
+            if (was > 0 && was < (1 << FRAME_BITS) - 1 && run_old >= GREY_RUN) { grey += changed_old; changed_old = 0; }
         }
     }
     s_grey_changed = grey;
@@ -396,11 +359,8 @@ static void print(void)
     long area = (long)(x2 - x1 + 1) * (y2 - y1 + 1);
     bool large = area * 2 > (long)UI_W * UI_H;
 #ifdef PANEL_DRIVER_IT8951_GRAY
-    /* A whole refresh is five seconds on this glass (measured), which is no
-     * way to turn a page. A turn goes out in the grey waveform like any other
-     * change, in a second and a half, and the glass is owed a whole refresh
-     * for when it has been left alone a while. */
-    large = false;   /* a page turn is printed like any other change: see s_tidy_owed */
+    /* Even a page change can use an aligned GC16 window. */
+    large = false;
 #endif
     if (s_first || large || !epd_supports_partial() || !epd_partial_is_rect_safe(EPD_RF_DU)) {
         print_whole(s_first ? "first picture" : large ? "most of the glass changed" : "no partial now");
@@ -417,18 +377,11 @@ static void print(void)
              * glass_for): what a finger waits for goes out by a quick
              * waveform and may be printed again cleanly at rest; the rest
              * goes out cleanly the once. */
-            const bool waited = now_ms() - s_last_down_ms < WAITED_FOR_MS;
-            bool tidy = false;
-            if (!waited || s_glass == GLASS_CLEAN) {
-                epd_display_partial_mode(s_frame, fx, fy, fw, fh, EPD_RF_GC16);
-            } else if (s_glass == GLASS_QUICKEST || s_glass == GLASS_QUICKEST_ONLY) {
-                epd_display_partial_mode(s_rect_grey ? s_bw : s_frame, fx, fy, fw, fh, EPD_RF_A2);
-                tidy = s_glass == GLASS_QUICKEST || s_rect_grey;   /* greys cut to black and white are always owed */
-            } else {
-                epd_display_partial_mode(s_frame, fx, fy, fw, fh, EPD_RF_GRAY);
-                tidy = s_glass == GLASS_QUICK;
-            }
-            if (tidy) {
+            const bool waited = s_last_down_ms >= 0 && now_ms() - s_last_down_ms < WAITED_FOR_MS;
+            const native_wave_t wave = native_it8951_wave(s_glass, waited, s_rect_grey);
+            epd_display_partial_mode(wave.a2 ? s_bw : s_frame, fx, fy, fw, fh,
+                                     wave.a2 ? EPD_RF_A2 : wave.quick ? EPD_RF_GRAY : EPD_RF_GC16);
+            if (wave.tidy) {
                 if (!s_tidy_owed) { s_owed_x1 = fx; s_owed_y1 = fy; s_owed_x2 = fx + fw - 1; s_owed_y2 = fy + fh - 1; }
                 else {
                     if (fx < s_owed_x1) s_owed_x1 = fx;
@@ -786,7 +739,7 @@ bool native_run(int woke_key)
         ESP_LOGW(TAG, "SSD2677: black and white, so its partial refresh can be used");
     }
 #endif
-    s_tn = tn_create(display, s_inks == 4 ? TN_GLASS_INK4 : TN_GLASS_INK2, &host);
+    s_tn = tn_create(display, s_inks == 16 ? TN_GLASS_INK16 : s_inks == 4 ? TN_GLASS_INK4 : TN_GLASS_INK2, &host);
     char err[96];
     int64_t t0 = now_ms();
     /* The scene: the one kept in flash; failing that, with a server, a line
@@ -837,20 +790,9 @@ bool native_run(int woke_key)
         } else if (s_dirty && s_round_done) {
             ESP_LOGI(TAG, "drawn in %lld ms", now_ms() - d0);
             print();
-#if defined(PANEL_DRIVER_IT8951_GRAY) && IT8951_QUICK_FIRST
-        } else if (s_greys_owed && now_ms() - s_last_print_ms > GREYS_AFTER_MS && now_ms() - s_last_down_ms > GREYS_AFTER_MS) {
-            /* The glass is at rest and no finger is on it: the greys of what
-             * was printed quickly, in the waveform that keeps them. */
-            int64_t g0 = now_ms();
-            epd_display_partial_mode(s_frame, s_owed_x1, s_owed_y1, s_owed_x2 - s_owed_x1 + 1, s_owed_y2 - s_owed_y1 + 1, EPD_RF_GRAY);
-            s_greys_owed = false;
-            ESP_LOGI(TAG, "greys of %dx%d in %lld ms", s_owed_x2 - s_owed_x1 + 1, s_owed_y2 - s_owed_y1 + 1, now_ms() - g0);
-            s_last_print_ms = now_ms();
-#else
         } else if (s_greys_owed && now_ms() - s_last_print_ms > SETTLE_MS) {
             print_whole("greys owed, and the glass came to rest");
             s_last_print_ms = now_ms();
-#endif
 #ifdef PANEL_DRIVER_IT8951_GRAY
         } else if (s_tidy_owed && now_ms() - s_last_print_ms > TIDY_AFTER_MS && now_ms() - s_last_down_ms > TIDY_AFTER_MS) {
             int64_t g0 = now_ms();

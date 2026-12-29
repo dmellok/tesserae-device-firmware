@@ -15,8 +15,8 @@
  * from what was put away and, if that is what the glass shows, nothing is
  * printed until something changes.
  *
- * It needs a board with touch, a partial refresh and a 2bpp grey frame (the
- * reTerminal Sticky).
+ * It needs a board with touch, a partial refresh and a 2bpp (Sticky) or 4bpp
+ * (E1003) grey frame.
  */
 #pragma once
 
@@ -29,6 +29,10 @@
  * false when the panel's port would not come up: the caller then runs the
  * frame cycle, which reports the failure on /status and sleeps as usual. */
 bool native_run(int woke_key);
+
+#ifndef BOARD_LIT_GLASS
+int native_grayscale_levels(void);
+#endif
 
 /* What a heartbeat brought back that the UI uses. */
 typedef struct {

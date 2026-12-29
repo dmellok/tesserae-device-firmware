@@ -22,6 +22,7 @@
 #if defined(PANEL_DRIVER_IT8951_GRAY)
 
 #include "drivers/it8951_gray.h"
+#include "it8951_row.h"
 #include "../busy_sleep.h"
 #include "diag_run.h"           /* timeouts latch a report for the next status */
 
@@ -614,10 +615,7 @@ static void stream_row(const uint8_t *row, uint8_t *scratch)
 {
     const int iPitch = EPD_WIDTH / 2;   /* 936 on the E1003, 480 on the M5Paper */
 #if EPD_IT8951_MIRROR_X
-    for (int x = 0; x < iPitch; x++) {
-        uint8_t b = row[x];
-        scratch[iPitch - 1 - x] = (uint8_t)((b >> 4) | (b << 4));
-    }
+    it8951_mirror_row(row, scratch, iPitch);
 #else
     memcpy(scratch, row, iPitch);
 #endif
@@ -731,10 +729,7 @@ static void it8951_partial_wave(const uint8_t *fb, int x, int y, int w,
     for (int yy = y; yy < y + h; yy++) {
         const uint8_t *row = fb + (size_t)yy * iPitch + x0 / 2;
 #if EPD_IT8951_MIRROR_X
-        for (int i = 0; i < seg; i++) {
-            uint8_t b = row[seg - 1 - i];
-            scratch[i] = (uint8_t)((b >> 4) | (b << 4));
-        }
+        it8951_mirror_row(row, scratch, seg);
 #else
         memcpy(scratch, row, seg);
 #endif

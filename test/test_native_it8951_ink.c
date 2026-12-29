@@ -1,4 +1,5 @@
 #include "native_it8951_ink.h"
+#include "panel/drivers/it8951_row.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -86,7 +87,7 @@ static void test_portrait_gray_step(void)
     luma[2 * HEIGHT + 1] = 128;
     const native_it8951_update_t update = native_it8951_pack(&frame, redraw);
     expect_area(update.changed, (native_ink_area_t){13, 1, 13, 1});
-    assert(update.has_gray && gray[packed] == 0xf7 && mono[packed] == 0xff);
+    assert(update.has_gray && gray[packed] == 0xf8 && mono[packed] == 0xff);
 
     luma[2 * HEIGHT + 1] = 129;
     const native_it8951_update_t repeat = native_it8951_pack(&frame, redraw);
@@ -110,7 +111,7 @@ static void test_monochrome_then_gray(void)
     apply_window(panel, mono, update.changed);
     assert(panel[3 * (WIDTH / 2)] == 0xff);
     apply_window(panel, gray, update.changed);
-    assert(panel[3 * (WIDTH / 2)] == 0xf9);
+    assert(panel[3 * (WIDTH / 2)] == 0xf8);
     assert(memcmp(panel, gray, sizeof panel) == 0);
 
     luma[3 * WIDTH + 1] = 255;
@@ -144,14 +145,51 @@ static void test_gray_only(int turn)
     }
 }
 
+static void test_levels_and_order(void)
+{
+    uint8_t luma[WIDTH * HEIGHT], gray[FRAME_BYTES] = {0}, wire[WIDTH / 2];
+    const native_it8951_frame_t frame = {luma, gray, NULL, WIDTH, HEIGHT, 0};
+    const native_ink_area_t full = {0, 0, WIDTH - 1, HEIGHT - 1};
+    for (int i = 0; i < WIDTH * HEIGHT; ++i) luma[i] = (uint8_t)((i % WIDTH) * 17);
+    const uint8_t expected[] = {0x01,0x23,0x45,0x67,0x89,0xab,0xcd,0xef};
+    const uint8_t mirrored[] = {0xfe,0xdc,0xba,0x98,0x76,0x54,0x32,0x10};
+    assert(native_it8951_pack(&frame, full).has_gray);
+    assert(!memcmp(gray, expected, sizeof expected));
+    it8951_mirror_row(gray, wire, sizeof wire);
+    assert(!memcmp(wire, mirrored, sizeof wire));
+    for (int v = 0; v < 256; ++v) {
+        memset(luma, v, sizeof luma);
+        native_it8951_pack(&frame, full);
+        const int level = (v * 15 + 127) / 255;
+        for (int i = 0; i < FRAME_BYTES; ++i) assert(gray[i] == level * 17);
+        assert(15 - level == ((255 - v) * 15 + 127) / 255);
+    }
+}
+
+static void test_refresh(void)
+{
+    for (int mode = GLASS_QUICK; mode <= GLASS_CLEAN; ++mode) {
+        native_wave_t idle = native_it8951_wave(mode, false, true);
+        assert(!idle.quick && !idle.a2 && !idle.tidy);
+        native_wave_t touch = native_it8951_wave(mode, true, true);
+        assert(touch.tidy == (mode != GLASS_CLEAN));
+        assert(touch.a2 == (mode == GLASS_QUICKEST || mode == GLASS_QUICKEST_ONLY));
+        assert(touch.quick == (mode == GLASS_QUICK || mode == GLASS_QUICK_ONLY));
+    }
+    assert(!native_it8951_wave(GLASS_QUICK_ONLY, true, false).tidy);
+    assert(native_it8951_wave(GLASS_QUICKEST_ONLY, true, false).tidy);
+}
+
 int main(void)
 {
+    test_levels_and_order();
+    test_refresh();
     test_changed_digit();
     test_portrait_gray_step();
     test_monochrome_then_gray();
     test_gray_only(0);
     test_gray_only(90);
     test_gray_only(270);
-    puts("native_it8951_ink: digit, portrait, monochrome and grey-only checks passed");
+    puts("native_it8951_ink: levels, mirror, refresh, digit, portrait, monochrome and grey-only checks passed");
     return 0;
 }

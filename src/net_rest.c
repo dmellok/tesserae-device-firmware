@@ -53,6 +53,7 @@
 #include "esp_log.h"
 #ifdef NATIVE_UI
 #include "native_store.h"
+#include "native_run.h"
 #endif
 #include "esp_system.h"
 #include "freertos/task.h"
@@ -1320,6 +1321,9 @@ rest_status_t rest_post_status(int rssi, const char *ip,
     /* This build can draw its own screen: the scene format it reads, and
      * whether this device can keep a scene over a restart (native_store.h). */
     cJSON_AddNumberToObject(o, "native", 0);
+#ifndef BOARD_LIT_GLASS
+    cJSON_AddNumberToObject(o, "native_grayscale_levels", native_grayscale_levels());
+#endif
     cJSON_AddBoolToObject(o, "native_store", native_store_available());
 #endif
 #if BOARD_OVERLAY_PARTIAL

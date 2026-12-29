@@ -4,6 +4,19 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+enum { GLASS_QUICK = 0, GLASS_QUICK_ONLY, GLASS_QUICKEST, GLASS_QUICKEST_ONLY, GLASS_CLEAN };
+typedef struct { bool quick, a2, tidy; } native_wave_t;
+
+/* Mode 5 is not guaranteed to reproduce every level. A2 is binary and
+ * its aligned window can include grey neighbours even on a mono edit. */
+static inline native_wave_t native_it8951_wave(int glass, bool touch, bool gray)
+{
+    if (!touch || glass == GLASS_CLEAN) return (native_wave_t){false, false, false};
+    if (glass == GLASS_QUICKEST || glass == GLASS_QUICKEST_ONLY)
+        return (native_wave_t){false, true, true};
+    return (native_wave_t){true, false, glass == GLASS_QUICK || gray};
+}
+
 typedef struct {
     int x1, y1, x2, y2;
 } native_ink_area_t;
