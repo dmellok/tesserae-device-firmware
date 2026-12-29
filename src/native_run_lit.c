@@ -387,12 +387,15 @@ static void lab_mode(lv_display_t *display, bool direct)
 }
 
 #ifdef LIT_GLASS_ROWS
+static void straight_step(int64_t t0, int64_t took, int64_t px);
 static void glass_rows(int32_t x, int32_t y, int32_t w, int32_t rows, const uint16_t *px, int32_t stride, void *ctx)
 {
     (void)ctx;
     const int64_t t0 = esp_timer_get_time();
     glass_turned(x, y, x + w - 1, y + rows - 1, (const uint8_t *)px, stride, true);
-    s_cost.rows_us += esp_timer_get_time() - t0;
+    const int64_t took = esp_timer_get_time() - t0;
+    s_cost.rows_us += took;
+    straight_step(t0, took, (int64_t)w * rows);
 }
 #endif
 
@@ -1302,10 +1305,63 @@ static void motion_frame(int64_t began_us)
     if (now - s_motion.first_us > MOTION_LONGEST_MS * 1000) motion_say();
 }
 
+#ifdef LIT_GLASS_ROWS
+/* What goes straight onto the glass (glass_rows: a page or the sheet that
+ * slides, a playing camera) is no repaint of LVGL's, and the motion line
+ * never sees it. Its steps are counted here the same way: the rows written in
+ * one turn of the loop are one step (a slide writes the two pages' parts, one
+ * after the other), and a run of steps each within MOTION_GAP_MS of the last
+ * is said in a line when it ends. */
+static uint32_t s_turn;   /* turns of the loop, counted up for ever */
+static struct {
+    int n;
+    uint32_t turn;
+    int64_t first_us, last_us, step_us, copy_us, worst_us, px;
+    uint32_t first_ref, last_ref, shown;
+} s_straight_run;
+
+static void straight_say(void)
+{
+    if (s_straight_run.n >= 4) {
+        const int64_t span_us = s_straight_run.last_us - s_straight_run.first_us;
+        const uint32_t readings = s_straight_run.last_ref - s_straight_run.first_ref;
+        ESP_LOGI(TAG, "straight: %d steps onto the glass in %lld ms (%.1f a second); the panel read %u frames, %u of them new%s; "
+                      "a step copying %lld us, worst %lld; %lld px a step",
+                 s_straight_run.n, span_us / 1000, (s_straight_run.n - 1) * 1e6 / (span_us ? span_us : 1),
+                 (unsigned)readings, (unsigned)s_straight_run.shown, readings ? "" : " (no count on this board)",
+                 s_straight_run.copy_us / s_straight_run.n, s_straight_run.worst_us, s_straight_run.px / s_straight_run.n);
+    }
+    memset(&s_straight_run, 0, sizeof s_straight_run);
+}
+
+static void straight_step(int64_t t0, int64_t took, int64_t px)
+{
+    if (s_straight_run.n && t0 - s_straight_run.last_us > MOTION_GAP_MS * 1000) straight_say();
+    const uint32_t ref = lit_glass_refreshes();
+    if (!s_straight_run.n || s_turn != s_straight_run.turn) {   /* a new step */
+        s_straight_run.turn = s_turn;
+        if (!s_straight_run.n) { s_straight_run.first_us = t0; s_straight_run.first_ref = ref; }
+        else if (ref != s_straight_run.last_ref) s_straight_run.shown++;
+        s_straight_run.n++;
+        s_straight_run.step_us = 0;
+        s_straight_run.last_ref = ref;
+    }
+    s_straight_run.last_us = t0 + took;
+    s_straight_run.step_us += took;
+    s_straight_run.copy_us += took;
+    s_straight_run.px += px;
+    if (s_straight_run.step_us > s_straight_run.worst_us) s_straight_run.worst_us = s_straight_run.step_us;
+    if (s_straight_run.last_us - s_straight_run.first_us > MOTION_LONGEST_MS * 1000) straight_say();
+}
+#endif
+
 /* From the loop: a motion that has ended is said now, not at the next one. */
 static void motion_idle(void)
 {
     if (s_motion.n && esp_timer_get_time() - s_motion.last_us > MOTION_GAP_MS * 1000) motion_say();
+#ifdef LIT_GLASS_ROWS
+    if (s_straight_run.n && esp_timer_get_time() - s_straight_run.last_us > MOTION_GAP_MS * 1000) straight_say();
+#endif
 }
 
 /* How long a repaint took, said when it was long enough to be felt: what a
@@ -1886,6 +1942,9 @@ bool native_run(int woke_key)
         static int64_t turned_us;
         const int64_t turn_us = esp_timer_get_time();
         gesture_tick(turned_us ? turn_us - turned_us : 0);
+#ifdef LIT_GLASS_ROWS
+        s_turn++;
+#endif
         motion_idle();
         turned_us = turn_us;
         uint32_t wait = lv_timer_handler();

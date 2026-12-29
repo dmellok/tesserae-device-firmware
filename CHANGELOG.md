@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- Guition ESP32-S3-4848S040: the backlight is driven at 20 kHz, not 150 Hz. At 150 Hz a camera pointed at a dimmed glass saw a dark band across it (at 6 percent the top two fifths were a quarter darker than the rest); at 20 kHz the glass is even and still dims step by step down to 3 percent. Seen on one unit through a camera. The same unit, read through its serial log and that camera, settled the rest of what the board file had left open: the picture is the right way up, the colours are in the right order, each colour's ramp rises evenly, the touch controller answers, and the board joins Wi-Fi, checks in and draws its scene from flash. Whether a touch lands under the finger has not been tried by hand. The panel's clock stays at 12 MHz (45.6 pictures a second): at 16 MHz the picture was as clean but lists, slides and small animations were slower or less even, because the panel then reads more out of the memory the page is copied through. The board file has the numbers.
+- A lit glass says in its log how what is written straight onto its panel went (the sheet, a playing camera, and a page's slide on a board whose panel does not move the slide itself): `straight: N steps onto the glass in M ms (R a second)`, with how many of the panel's readings showed a new step and what a step cost to copy. These steps are no repaint of LVGL's, so the `motion:` and `gesture:` lines counted none of them and a slide could not be measured from the log.
+
 ## [1.77.0] - 2026-12-28
 
 The reTerminal Sticky can wake on a button press alone. On the E1003, a dashboard update can now leave unchanged parts of the screen alone. Use Tesserae server 0.582.0 or later for the new device settings.
