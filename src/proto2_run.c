@@ -43,8 +43,13 @@ static void bundle_track_page(const char *frame_digest);   /* fwd */
 /* ---- state (statics: the linger call chain must stay off the stack) ---- */
 
 /* The native renderer's 64 KiB data cache leaves less internal RAM for
- * Bluetooth. These CPU-only tables can live in PSRAM on the combined E1003. */
-#if defined(TESSERAE_BOARD_SEEED_E1003) && defined(NATIVE_UI) && TESSERAE_BLE_PHOTO_ENABLED
+ * Bluetooth. The manifest and both bundles are CPU-only, never DMA buffers. */
+#if defined(TESSERAE_BOARD_SEEED_STICKY) && defined(NATIVE_UI)
+#if !defined(CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY)
+#error "reTerminal Sticky with Native Screen needs external BSS"
+#endif
+#define P2_METADATA_ATTR EXT_RAM_BSS_ATTR
+#elif defined(TESSERAE_BOARD_SEEED_E1003) && defined(NATIVE_UI) && TESSERAE_BLE_PHOTO_ENABLED
 #if !defined(CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY) || !defined(CONFIG_ESP32S3_DATA_CACHE_64KB)
 #error "E1003 Native Screen with Bluetooth Photo needs external BSS and a 64 KiB data cache"
 #endif
