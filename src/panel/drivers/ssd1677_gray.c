@@ -1375,10 +1375,14 @@ static void set_ram_window(int cx0, int cx1, int cy0, int cy1)
  * two bits a frame, 01 towards black and 10 towards white on this panel; ten
  * groups of five timing bytes; five frame rates), the voltages and the update
  * byte 0xCF are those of the open-x4-epaper community SDK's grey pass for
- * this controller (MIT). The frame counts of both steps were set by camera
- * on a reTerminal Sticky, against the levels the panel's own waveform prints;
- * the numbers are below. The waveform itself is put together by
- * fast_lut_build().
+ * this controller (MIT). Making greys as a second step after a black-and-white
+ * one, and the two pulse lengths (five frames for the light grey, four for
+ * the dark one), follow Tessera's SSD1677 grey-parts driver
+ * (github.com/MaxGramser/homeassistant_espscreen,
+ * components/paper_glass/grey_parts.h, AGPL-3.0). The frame counts of step 1
+ * are this driver's own, and all four counts were checked by camera on a
+ * reTerminal Sticky against the levels the panel's own waveform prints; the
+ * numbers are below. The waveform itself is put together by fast_lut_build().
  *
  * What a code drives in a waveform's LAST frame it goes on driving after the
  * waveform, for as long as the controller keeps its voltages up: until the
