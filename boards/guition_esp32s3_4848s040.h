@@ -13,16 +13,21 @@
  *   - Backlight: a pin, dimmed by PWM
  *   - Relays on GPIO40, GPIO2 and GPIO1 (low is on). Not used.
  *
- * NOT SEEN ON A UNIT. This was written without the board on the desk. The
- * pins, the timing and the start-up commands are ESPHome's: its model
- * GUITION-4848S040 (esphome/components/mipi_rgb/models/guition.py, on the
- * shared ST7701S table in st7701s.py) and the device page
+ * Written without the board on the desk. The pins, the timing and the
+ * start-up commands are ESPHome's: its model GUITION-4848S040
+ * (esphome/components/mipi_rgb/models/guition.py, on the shared ST7701S
+ * table in st7701s.py) and the device page
  * devices.esphome.io/devices/guition-esp32-s3-4848s040, both read on
- * 2026-12-14. Where the two disagree it is said below. What a first unit
- * has to settle: which way up the picture is, whether a touch lands where
- * the finger is, the colours (a negative picture means the inversion
- * command is the wrong one), and whether the backlight dims without
- * flicker.
+ * 2026-12-14. Where the two disagree it is said below.
+ *
+ * Seen on one unit on 2026-12-18, through its serial log and a camera
+ * pointed at the glass: the chip, its 8 MB of octal PSRAM and 16 MB of
+ * flash are as said above, the GT911 answers at 0x5D, the picture is the
+ * right way up, the colours are in the right order and not negative, each
+ * colour's ramp rises evenly, and the backlight dims down to 3 percent.
+ * Not settled: whether a touch lands where the finger is (no hand has
+ * touched it for this; played touches go past the touch layer), and the
+ * relays, which that unit was not checked for.
  *
  * The board draws its own screen (the native UI, native_run_lit.c). For the
  * frame path it stands in as a panel of four bits a pixel, as the Waveshare
@@ -49,8 +54,23 @@
 #define LCD_PIN_PCLK    21
 #define LCD_PINS_DATA   { 4, 5, 6, 7, 15,   8, 20, 3, 46, 9, 10,   11, 12, 13, 14, 0 }
 /* The timing on ESPHome's device page for this board: about 46 pictures a
- * second. Its newer model keeps the 12 MHz clock but takes the porches of
- * its shared table (pulse 10, back 10, front 20 across; pulse 10 down). */
+ * second (45.6 by the driver's count). Its newer model keeps the 12 MHz
+ * clock but takes the porches of its shared table (pulse 10, back 10, front
+ * 20 across; pulse 10 down).
+ *
+ * 12 MHz is kept on purpose. At 16 MHz (61 pictures a second, the Waveshare
+ * 4 inch's clock) the picture was as clean, but the panel then reads a third
+ * more out of the PSRAM the page is copied through, and on the unit
+ * everything large was slower for it: a dragged list 26 pictures a second
+ * for 29, a page's slide 34 steps a second for 36, with a new picture at six
+ * of ten of the panel's readings where 12 MHz has one at about eight of
+ * ten. A small animation that takes 15 ms to draw missed every other reading
+ * at 61 (34 a second, uneven) and makes every one at 45.6. Only a finger
+ * reading along a graph and the sheet's pull were a twentieth quicker at 16.
+ * With the PSRAM at 120 MHz the faster clock wins by a wide margin (a slide
+ * 53 steps a second, a drag 38 pictures), but ESP-IDF calls that speed
+ * experimental on octal PSRAM, and its retuning as the chip warms does not
+ * know this board's flash (Boya), so it is not built. */
 #define LCD_PCLK_HZ     (12 * 1000 * 1000)
 #define LCD_HSYNC_PULSE 8
 #define LCD_HSYNC_BACK  20
@@ -74,11 +94,12 @@
 #define LCD_PIN_SPI_SCL 48
 #define LCD_PIN_SPI_SDA 47
 
-/* The backlight, on a pin. ESPHome's device page drives it at 150 Hz, which
- * is slow for a backlight; it is kept because that is what is known to dim
- * this board. */
+/* The backlight, on a pin. ESPHome's device page drives it at 150 Hz. At
+ * that a camera saw a dark band across the dimmed glass (at 6 percent the
+ * top two fifths were a quarter darker than the rest). At 20 kHz the unit's
+ * glass is even, and it still dims step by step down to 3 percent. */
 #define LCD_PIN_BL      38
-#define LCD_BL_HZ       150
+#define LCD_BL_HZ       20000
 
 /* The touch bus. GPIO19 is one of the chip's USB pins (GPIO20, the other,
  * carries a green line), so the chip's USB port is never used: the console
