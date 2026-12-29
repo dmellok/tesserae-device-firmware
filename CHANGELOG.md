@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- Fixed Bluetooth setup and Wi-Fi repair failing to verify a self-hosted HTTPS server when the display started without a valid clock.
+
 ## [1.77.0] - 2026-12-28
 
 The reTerminal Sticky can wake on a button press alone. On the E1003, a dashboard update can now leave unchanged parts of the screen alone. Use Tesserae server 0.582.0 or later for the new device settings.
