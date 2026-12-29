@@ -6,10 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.78.0] - 2026-12-30
+
+Control panels can draw a widget's native face: list items placed freely that ease and fade on a lit screen, with cut-out pictures. The reTerminal E1003 draws its Native Screen in 16 solid greys. Use Tesserae server 0.586.0 or later to add native faces.
+
 ### Added
 - Control panels can place the items of a list freely, by position or by bearing and distance, keep each item by its identity, and on a lit screen ease it to a new place and fade a new one in and an old one out; paper takes each change at once. Pictures can be drawn as cut-outs, and digits can share one width. This is what a widget's native face is drawn with: the renderer is at tesserae-native ac45d2e. All of it is opt-in, and a scene without it is drawn as before. Not yet seen on a glass.
 
 ### Changed
+- reTerminal E1003: a Native Screen is drawn in 16 solid greys, and a change made by touch settles with the panel's full-quality refresh. The board tells the server how many greys it draws.
 - Guition ESP32-S3-4848S040: the backlight is driven at 20 kHz, not 150 Hz. At 150 Hz a camera pointed at a dimmed glass saw a dark band across it (at 6 percent the top two fifths were a quarter darker than the rest); at 20 kHz the glass is even and still dims step by step down to 3 percent. Seen on one unit through a camera. The same unit, read through its serial log and that camera, settled the rest of what the board file had left open: the picture is the right way up, the colours are in the right order, each colour's ramp rises evenly, the touch controller answers, and the board joins Wi-Fi, checks in and draws its scene from flash. Whether a touch lands under the finger has not been tried by hand. The panel's clock stays at 12 MHz (45.6 pictures a second): at 16 MHz the picture was as clean but lists, slides and small animations were slower or less even, because the panel then reads more out of the memory the page is copied through. The board file has the numbers.
 - A lit glass says in its log how what is written straight onto its panel went (the sheet, a playing camera, and a page's slide on a board whose panel does not move the slide itself): `straight: N steps onto the glass in M ms (R a second)`, with how many of the panel's readings showed a new step and what a step cost to copy. These steps are no repaint of LVGL's, so the `motion:` and `gesture:` lines counted none of them and a slide could not be measured from the log.
 
