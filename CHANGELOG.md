@@ -7,7 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Fixed
-- On reTerminal Sticky, Bluetooth could show a QR code without becoming discoverable in Companion. The firmware now keeps the touch manifest and page bundles in PSRAM, leaving more internal memory for Bluetooth setup and maintenance.
+- The standard reTerminal Sticky and E1003 firmware now leaves 36,120 more bytes of internal RAM available for Bluetooth setup and maintenance. On Sticky this fixes a failure where the QR code appeared but Companion could not find the display.
 
 ## [1.77.0] - 2026-12-28
 
