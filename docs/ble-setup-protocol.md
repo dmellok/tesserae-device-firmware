@@ -143,7 +143,11 @@ App operations:
 - `stage`: stage SSID, password, server URL, and one-time firmware pairing code
   in RAM.
 - `apply`: connect with staged Wi-Fi, verify the Tesserae Companion capability
-  endpoint, then persist configuration and reboot.
+  endpoint, then persist configuration and reboot. For self-hosted HTTPS,
+  builds that check certificate dates first use the normal wake clock check.
+  If necessary, the display tries its RTC and then waits up to eight seconds
+  for network time. If the clock is still unusable, it reports `server_failed`
+  without saving the configuration. Plain HTTP needs no time source.
 - `diagnostics`: return firmware, current SSID, IP, RSSI, heap, and recent
   maintenance events. Never return passwords or device tokens.
 - `reboot`: reboot without changing configuration.
