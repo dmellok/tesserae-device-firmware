@@ -645,6 +645,21 @@ static void apply_config(auth_mode_t auth)
     add_log("Staged Wi-Fi connected");
     send_simple(auth, "wifi_connected", NULL);
     send_simple(auth, "testing_server", NULL);
+#ifdef CONFIG_MBEDTLS_HAVE_TIME_DATE
+    /* Setup can run before the normal wake path sets the clock. The server's
+     * Date header arrives too late for the first certificate check. */
+    if (time_ready_needed(s_staged.server_url, NULL)) {
+        bool clock_ok = time_ready_ensure(TIME_READY_TIMEOUT_MS, NULL);
+        if (session_cancelled()) return;
+        if (!clock_ok) {
+            add_log("Could not set the clock for HTTPS");
+            wifi_sta_stop();
+            send_simple(auth, "server_failed",
+                        "Could not set the display clock. Check network time access and try again");
+            return;
+        }
+    }
+#endif
     bool server_ok = rest_probe_server_url(s_staged.server_url, 10000);
     if (session_cancelled()) return;
     if (!server_ok) {
