@@ -1,8 +1,10 @@
 #include "image_fetcher.h"
 #include "app_config.h"
+#include "memory_diag.h"
 
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
@@ -288,8 +290,53 @@ esp_err_t image_fetch_auth(const char *url, const char *bearer_token,
     return image_fetch_split(url, bearer_token, out, 0, NULL, NULL, NULL);
 }
 
+#ifdef TESSERAE_BOARD_PAPERLESSPAPER_OPENPAPER_7
+/* The OpenPaper 7 has no PSRAM. Reserve its one raw frame before the
+ * HTTP client and TCP receive buffers can split the largest free block.
+ * The decoder takes ownership on success, without a second copy. */
+static esp_err_t op7_receive(void *user, const uint8_t *data, size_t len,
+                             int64_t content_length)
+{
+    fetched_image_t *out = user;
+    if ((content_length >= 0 && content_length != EPD_BUF_BYTES) ||
+        len > EPD_BUF_BYTES - out->len)
+        return ESP_ERR_INVALID_SIZE;
+    memcpy(out->data + out->len, data, len);
+    out->len += len;
+    return ESP_OK;
+}
+
+static esp_err_t op7_fetch(const char *url, fetched_image_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->data = heap_caps_malloc(EPD_BUF_BYTES, TESSERAE_FB_CAPS);
+    if (!out->data) {
+        ESP_LOGW(TAG, "frame reservation failed, trying normal fetch");
+        return image_fetch_auth(url, NULL, out);
+    }
+    esp_err_t err = image_fetch_to_sink(url, NULL, op7_receive, out, NULL);
+    if (err == ESP_OK && out->len != EPD_BUF_BYTES) err = ESP_ERR_INVALID_SIZE;
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "op7 fetch failed: %s after %u bytes",
+                 esp_err_to_name(err), (unsigned)out->len);
+        free(out->data);
+        memset(out, 0, sizeof(*out));
+    }
+    return err;
+}
+#endif
+
 esp_err_t image_fetch(const char *url, fetched_image_t *out)
 {
+#ifdef TESSERAE_BOARD_PAPERLESSPAPER_OPENPAPER_7
+    if (!out) return ESP_ERR_INVALID_ARG;
+    if (!url) {
+        memset(out, 0, sizeof(*out));
+        return ESP_ERR_INVALID_ARG;
+    }
+    /* Leave room for the TLS handshake on HTTPS connections. */
+    if (strncasecmp(url, "http://", 7) == 0) return op7_fetch(url, out);
+#endif
     return image_fetch_auth(url, NULL, out);
 }
 
@@ -337,6 +384,9 @@ esp_err_t image_fetch_to_sink(const char *url, const char *bearer_token,
         .buffer_size = 4096,
         .buffer_size_tx = 1024,
     };
+#ifdef TESSERAE_BOARD_PAPERLESSPAPER_OPENPAPER_7
+    if (sink == op7_receive) cfg.buffer_size = 2048;
+#endif
     esp_http_client_handle_t cli = esp_http_client_init(&cfg);
     if (!cli) return ESP_FAIL;
 
@@ -346,7 +396,13 @@ esp_err_t image_fetch_to_sink(const char *url, const char *bearer_token,
         esp_http_client_set_header(cli, "Authorization", auth);
     }
 
+#ifdef TESSERAE_BOARD_PAPERLESSPAPER_OPENPAPER_7
+    if (sink == op7_receive) memory_diag("HTTP ready");
+#endif
     esp_err_t err = esp_http_client_perform(cli);
+#ifdef TESSERAE_BOARD_PAPERLESSPAPER_OPENPAPER_7
+    if (sink == op7_receive) memory_diag("HTTP complete");
+#endif
     int status = esp_http_client_get_status_code(cli);
     esp_http_client_cleanup(cli);
     if (received) *received = ctx.received;

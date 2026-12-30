@@ -217,6 +217,11 @@ esp_err_t wifi_manager_init(void)
     if (err != ESP_OK) ESP_LOGE(TAG, "the Wi-Fi chip did not answer: %s", esp_err_to_name(err));
 #endif
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+#ifdef TESSERAE_BOARD_PAPERLESSPAPER_OPENPAPER_7
+    /* Reserve room for the frame while keeping the receive window covered. */
+    if (cfg.rx_ba_win <= 6) cfg.static_rx_buf_num = 6;
+    ESP_LOGD(TAG, "wifi static_rx=%d ba_win=%d", cfg.static_rx_buf_num, cfg.rx_ba_win);
+#endif
     memory_diag("before wifi init");
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
     memory_diag("after wifi init");

@@ -40,6 +40,7 @@
 #include "freertos/task.h"
 
 #include "app_config.h"
+#include "memory_diag.h"
 #include "nvs_flash.h"      /* factory-reset erase (20 s refresh-button hold) */
 #include "buttons.h"          /* front-button wake/report (header-only; no-op if none) */
 #include "power_latch.h"      /* battery self-latch (header-only; no-op if none) */
@@ -958,6 +959,9 @@ static void sleep_forever_or_until_timer(void)
          * No-op without a target; a collection-shortened interval wins. */
         interval = wake_align_sleep_s(interval);
     }
+#ifdef TESSERAE_BOARD_PAPERLESSPAPER_OPENPAPER_7
+    memory_diag("sleep");
+#endif
     ESP_LOGI(TAG, "on battery; deep sleep for %d s%s",
              interval,
              s_sleep_override_s > 0 ? " (retry backoff)"
@@ -2936,6 +2940,9 @@ void app_main(void)
      * save) vs a timer wake from deep sleep. Connect-feedback splashes that we
      * only want to show once (not on every 30 s retry wake) key off this. */
     bool first_boot = (reset_reason != ESP_RST_DEEPSLEEP);
+#ifdef TESSERAE_BOARD_PAPERLESSPAPER_OPENPAPER_7
+    memory_diag("boot");
+#endif
     ESP_LOGI(TAG, "boot; reset_reason=%d wakeup_cause=%d settings_mode=%d first_boot=%d",
              reset_reason, esp_sleep_get_wakeup_cause(), settings_mode, first_boot);
 #if defined(TESSERAE_STREAM_FRAMES) && defined(TESSERAE_BOARD_PAPERLESSPAPER_OPENPAPER_L)
@@ -4555,6 +4562,9 @@ void app_main(void)
             streamed = true;   /* nothing to decode */
         } else if (gf == GRAY_FETCH_BUFFERED) {
 #else
+#ifdef TESSERAE_BOARD_PAPERLESSPAPER_OPENPAPER_7
+        memory_diag("before fetch");
+#endif
         if (image_fetch(fullurl, &img) == ESP_OK) {
 #endif
             if (image_decode_to_frame(&img, fullurl, &frame, &frame_len) != ESP_OK) frame = NULL;
@@ -4619,6 +4629,9 @@ void app_main(void)
                                 now < EPOCH_REASONABLE_MAX && interval > 0)
                                    ? (uint32_t)(now + interval) : 0;
         rest_status_out_t so;
+#ifdef TESSERAE_BOARD_PAPERLESSPAPER_OPENPAPER_7
+        memory_diag("before status");
+#endif
         rest_status_t ss = rest_post_status(current_rssi(), ip, pw, ph,
                                             interval, sleep_until, FW_VERSION, &so, 8000);
         if (ss == REST_OK) {
@@ -4855,6 +4868,9 @@ void app_main(void)
         led_set(false);
         free(frame);
     } else if (frame != NULL) {
+#ifdef TESSERAE_BOARD_PAPERLESSPAPER_OPENPAPER_7
+        memory_diag("before paint");
+#endif
         ESP_LOGI(TAG, "painting downloaded frame (~30 s)...");
         led_set(false);
         epd_init();
@@ -4896,6 +4912,9 @@ void app_main(void)
         proto2_frame_painted(new_etag);   /* server-wins: full frame clears the ledger */
         touch3_after_paint(new_etag);
         free(frame);   /* AFTER after_paint: it memcpys the frame into its buffers */
+#ifdef TESSERAE_BOARD_PAPERLESSPAPER_OPENPAPER_7
+        memory_diag("frame freed");
+#endif
         deck_network_painted();   /* SD-paint report no longer describes the display */
         /* Tesserae currently uses the 16-lower-hex frame content digest as its
          * ETag. Only infer an Album slot while that equivalence is explicit;
