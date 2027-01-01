@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- The original 10.1-inch Guition JC8012P4A1 V1 can receive signed firmware updates over Wi-Fi. Install the V1 release once over USB, then use **Settings → Firmware** or enable automatic updates for the screen. Check the panel version first. V2 and V3 use different displays.
+
 ### Fixed
 - Fixed Bluetooth setup and Wi-Fi repair failing to verify a self-hosted HTTPS server when the display started without a valid clock.
 - The standard reTerminal Sticky and E1003 firmware now leaves 36,120 more bytes of internal RAM available for Bluetooth setup and maintenance. On Sticky this fixes a failure where the QR code appeared but Companion could not find the display.

@@ -81,6 +81,9 @@ jobs:
           # ESP32-C6 for Wi-Fi (ESP-Hosted). Seen on one sample; experimental.
           # The P4's bootloader sits at 0x2000 (see Merge + hash).
           - { env: seeed-reterminal-d1001,    kind: seeed_reterminal_d1001, chip: esp32p4 }
+          # Original 10.1" panel on pre-v3 silicon. V3 and the two USB
+          # diagnostics stay out of the flasher and the signing job.
+          - { env: guition-jc8012p4a1-v1,     kind: guition_jc8012p4a1_v1, chip: esp32p4 }
           - { env: xiao-epaper-75,            kind: xiao_epaper_75, chip: esp32s3 }
           - { env: xiao-epaper-75-bwr,        kind: xiao_epaper_75_bwr, chip: esp32s3 }
           - { env: xiao-epaper-75-c3,         kind: xiao_epaper_panel_75_c3, chip: esp32c3 }
@@ -129,7 +132,7 @@ jobs:
           # The renderer and its LVGL, for the envs that build them: the
           # Sticky's and the E1003's firmware carry the native UI, and the lit
           # glasses draw nothing else.
-          submodules: ${{ (matrix.env == 'seeed-reterminal-sticky' || matrix.env == 'seeed-reterminal-e1003' || matrix.env == 'waveshare-esp32s3-touch-lcd-4' || matrix.env == 'guition-esp32s3-4848s040' || matrix.env == 'elecrow-crowpanel-advance-70' || matrix.env == 'elecrow-crowpanel-70' || matrix.env == 'seeed-reterminal-d1001') && 'recursive' || 'false' }}
+          submodules: ${{ (matrix.env == 'seeed-reterminal-sticky' || matrix.env == 'seeed-reterminal-e1003' || matrix.env == 'waveshare-esp32s3-touch-lcd-4' || matrix.env == 'guition-esp32s3-4848s040' || matrix.env == 'elecrow-crowpanel-advance-70' || matrix.env == 'elecrow-crowpanel-70' || matrix.env == 'seeed-reterminal-d1001' || matrix.env == 'guition-jc8012p4a1-v1') && 'recursive' || 'false' }}
 
       - uses: actions/setup-python@v5
         with:
@@ -175,6 +178,10 @@ jobs:
         env:
           PLATFORMIO_BUILD_FLAGS: '-DFW_VERSION=\"${{ steps.ver.outputs.fw_version }}\"'
         run: sh tools/ci_retry.sh pio run -e ${{ matrix.env }}
+
+      - name: Check Guition V1 panel, P4 revision and OTA image
+        if: matrix.env == 'guition-jc8012p4a1-v1'
+        run: python tools/check_guition_v1.py ".pio/build/${{ matrix.env }}" --ota-kind "${{ matrix.kind }}"
 
       # Merge the built images into one factory image flashed at offset 0, and
       # stage the same images as individual parts (offset-addressed) so the

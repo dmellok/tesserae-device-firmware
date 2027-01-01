@@ -230,8 +230,12 @@ jobs:
         # that fails on its own now and then (idf_tools.py rc=1).
         run: sh tools/ci_retry.sh pio run -e ${{ matrix.env }}
 
-      - name: Check original Guition display and P4 revision
-        if: startsWith(matrix.env, 'guition-jc8012p4a1-v1')
+      - name: Check Guition V1 panel, P4 revision and OTA image
+        if: matrix.env == 'guition-jc8012p4a1-v1'
+        run: python tools/check_guition_v1.py ".pio/build/${{ matrix.env }}" --ota-kind guition_jc8012p4a1_v1
+
+      - name: Check original Guition display and P4 revision on USB tests
+        if: startsWith(matrix.env, 'guition-jc8012p4a1-v1-')
         run: python tools/check_guition_v1.py ".pio/build/${{ matrix.env }}"
 
       # PlatformIO emits three flashable images per build (no combined factory
