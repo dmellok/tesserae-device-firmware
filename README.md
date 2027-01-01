@@ -320,15 +320,15 @@ version with no leading `v` (for example `1.2.0`; untagged builds report
 `0.0.<build>` or `0.0.0-dev`). The server compares it against the latest
 available build to decide whether an update can be offered.
 
-**Wi-Fi OTA**: every board env builds with `TESSERAE_OTA_CAPABILITY_ENABLED`
-on an A/B slot layout (`partitions_ota.csv`; the E1004 has its own identical
-table). The heartbeat advertises `{"ota": {"schema": 1}}`; the server may
+**Wi-Fi OTA**: builds with `TESSERAE_OTA_CAPABILITY_ENABLED=1` use two app
+slots, including the native layout in `partitions_native.csv`.
+The heartbeat advertises `{"ota": {"schema": 1}}` and the server may
 answer with a signed descriptor, which the firmware verifies against its
 baked-in Ed25519 public key before streaming the image into the inactive slot,
 rebooting, and self-confirming (ESP-IDF rollback reverts a bad image). Devices
 flashed before their board's OTA-enabled release need a one-time USB or
-webflasher migration to the A/B layout; NVS (credentials + registration)
-survives when flashing via the catalog's offset-addressed `parts`.
+webflasher migration. The catalog's offset-addressed `parts` preserve credentials
+and registration only when the old and new layouts agree on the NVS region.
 
 Seeed reTerminal E1001-E1004 boards also report the onboard SHT4x reading as
 **`temperature_c`** (degrees Celsius) and **`humidity_pct`** (relative humidity
@@ -559,8 +559,8 @@ pio run -e seeed-reterminal-e1002              # or any env from the table
 ```
 
 The first build fetches the ESP-IDF toolchain (a few minutes); later builds take
-~15–50 s. Output is under `.pio/build/<env>/`: `firmware.bin` (app, flashed at
-`0x10000`) alongside `bootloader.bin` (`0x0`) and `partitions.bin` (`0x8000`).
+~15–50 s. Output is under `.pio/build/<env>/`. Check `flasher_args.json` there
+for the board's offsets. Both the bootloader and app offsets vary by target.
 Every push is built for all targets in CI (see
 `.github/workflows/firmware.yml`), which stamps an auto-incrementing
 `0.0.<build>` version (starting at `0.0.0`) into `FW_VERSION` and the uploaded
@@ -594,13 +594,28 @@ This V1 profile targets C6 firmware 3.1.0 and uses ESP-Hosted 3.1.0 on
 the P4. The existing P4 targets keep ESP-Hosted 2.12.3. Build one target
 at a time per checkout because ESP-IDF shares its managed components.
 
-The `guition-jc8012p4a1-v1` build needs a matching server hardware profile
-(`guition_jc8012p4a1_v1`, esp32_client, 1280×800 landscape, rgb16, touch).
-Automatic firmware updates are disabled. Before migrating, back up the
-whole flash and inspect the installed partition table. A full native
-installation uses the P4 bootloader at `0x2000`, the table at `0x8000`
-and the first app at `0x20000`. Follow the build's flash arguments for
-that layout. EspControl installations can have entirely different offsets.
+**First installation.** Earlier V1 builds cannot receive an update over the
+air. Back up the whole flash and check the partition table before installing
+the `guition-jc8012p4a1-v1` release over USB. Moving from EspControl replaces
+its layout and may require Wi-Fi setup and pairing again. Use the complete
+V1 installation for that migration. Writing the app alone leaves the old
+bootloader and partition table in place.
+
+The 16 MB Tesserae layout puts the P4 bootloader at `0x2000`, the partition
+table at `0x8000`, OTA selection data at `0x10000` and the first app at
+`0x20000`. To check a local build before flashing, run
+
+```sh
+pio run -e guition-jc8012p4a1-v1
+python3 tools/check_guition_v1.py .pio/build/guition-jc8012p4a1-v1 --ota-kind guition_jc8012p4a1_v1
+```
+
+**Later updates.** Select **Guition JC8012P4A1 V1** (`guition_jc8012p4a1_v1`)
+in Tesserae. Use **Settings → Firmware** or enable **Automatic updates** for
+the device. The server needs online features enabled to discover new releases.
+On check-in the screen verifies the signed V1 update and writes the P4 app to
+the inactive 4 MiB slot. The C6 firmware stays in place. The self-test, link
+test and V3 build remain USB-only.
 
 ## Flash
 
